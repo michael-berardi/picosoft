@@ -62,6 +62,15 @@ int main(int argc, char **argv) {
         "call :sub \"x y\" z\r\necho back %errorlevel% %~n0\r\nshift\r\necho %1\r\nif not exist no_such echo gone\r\ncall ps_b.cmd in\r\necho %errorlevel%\r\n"
         "if errorlevel 9 exit /b 300\r\necho never\r\n:sub\r\necho sub %*\r\nexit /b 4\r\n");
     CHECK(GetFileAttributesA("C:\\windows\\system32\\cmd.exe") != INVALID_FILE_ATTRIBUTES);
+    WIN32_FILE_ATTRIBUTE_DATA file;
+    WIN32_FIND_DATAA found;
+    char shell[MAX_PATH];
+    CHECK(SearchPathA(NULL, "cmd", ".exe", MAX_PATH, shell, NULL) > 0);
+    CHECK(GetFileAttributesExA(shell, GetFileExInfoStandard, &file));
+    HANDLE search = FindFirstFileA(shell, &found);
+    CHECK(search != INVALID_HANDLE_VALUE && FindClose(search));
+    HANDLE f = CreateFileA(shell, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(f != INVALID_HANDLE_VALUE && CloseHandle(f));
     CHECK(CreateDirectoryA("ps_target", NULL));
     CHECK(start(NULL, "cmd.exe /c mklink /J ps_link ps_target", NULL, 0) == 0);
     CHECK(GetFileAttributesA("ps_link") & FILE_ATTRIBUTE_REPARSE_POINT);

@@ -45,6 +45,20 @@ fn make(path: &str) -> Result<(), String> {
     std::fs::create_dir_all(path).map_err(|e| format!("cannot create {}: {}", path, e))
 }
 
+// Create a directory entry for the built-in interpreter so every Windows file API
+// sees the same command. CreateProcess dispatches it to the Clack shell.
+fn interpreter(dir: &str) -> Result<(), String> {
+    let folder = format!("{}/drive_c/windows/system32", dir);
+    let file = format!("{}/cmd.exe", folder);
+    if std::path::Path::new(file.as_str()).is_file() { return Ok(()); }
+    make(folder.as_str())?;
+    match std::fs::File::create_new(file.as_str()) {
+        Ok(_) => Ok(()),
+        Err(_) if std::path::Path::new(file.as_str()).is_file() => Ok(()),
+        Err(e) => Err(format!("cannot create the command interpreter entry: {}", e)),
+    }
+}
+
 fn fill(dir: &str) -> Result<(), String> {
     for f in FOLDERS.iter() {
         make(format!("{}/drive_c/{}", dir, f).as_str())?;
@@ -56,6 +70,7 @@ fn fill(dir: &str) -> Result<(), String> {
     if !std::path::Path::new(registry.as_str()).exists() {
         crate::registry::save(dir, &crate::registry::fresh())?;
     }
+    interpreter(dir)?;
     // Written last: its presence marks a complete bottle.
     let about = json!({"version": 1, "windows": "10.0.19045"});
     let file = format!("{}/bottle.json", dir);
@@ -75,6 +90,7 @@ pub fn create(name: &str) -> Result<String, String> {
 pub fn open(name: &str) -> Result<String, String> {
     let d = dir(name)?;
     if exists(d.as_str()) {
+        interpreter(d.as_str())?;
         return Ok(d);
     }
     if name != "default" {
@@ -197,6 +213,6 @@ fn a_new_bottle_is_small_and_complete() {
     fill(d.as_str()).unwrap();
     assert!(exists(d.as_str()));
     let (bytes, files) = usage(d.as_str());
-    assert!(bytes < 4096 && files == 2);
+    assert!(bytes < 4096 && files == 3);
     std::fs::remove_dir_all(std::path::Path::new(d.as_str())).unwrap();
 }

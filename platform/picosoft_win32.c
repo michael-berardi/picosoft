@@ -924,12 +924,7 @@ AW(CreateSymbolicLink) {
     if (abs) t = host_path(c, t); else for (char *p = t; *p; p++) if (*p == '\\') *p = '/';
     return symlink(t, PATHARG(0)) ? fail_errno(c) : 1;
 }
-/* The command interpreter is built in, not a file in the bottle. Let PATH lookups find it. */
-static bool shell_path(Cpu *c, const char *w) {
-    const char *path = full_path(c, w);
-    return path && !strcasecmp(path, "C:\\windows\\system32\\cmd.exe");
-}
-AW(GetFileAttributes) { if (shell_path(c, str_in(c, W, A(0)))) return FA_NORMAL; char *p = PATHARG(0); struct stat st; if (!p || lstat(p, &st)) { fail(c, errno == ENOTDIR ? E_NOPATH : err_of(errno)); return 0xffffffff; } u32 a = attrs_of(&st, p); struct stat t; if ((a & FA_LINK) && !stat(p, &t) && S_ISDIR(t.st_mode)) a |= FA_DIR; return a; }
+AW(GetFileAttributes) { char *p = PATHARG(0); struct stat st; if (!p || lstat(p, &st)) { fail(c, errno == ENOTDIR ? E_NOPATH : err_of(errno)); return 0xffffffff; } u32 a = attrs_of(&st, p); struct stat t; if ((a & FA_LINK) && !stat(p, &t) && S_ISDIR(t.st_mode)) a |= FA_DIR; return a; }
 AW(GetFileAttributesEx) { char *p = PATHARG(0); struct stat st; if (!p || lstat(p, &st)) return fail(c, errno == ENOTDIR ? E_NOPATH : err_of(errno)); put_attr(P(u8, 2), &st, p); return 1; }
 AW(SetFileAttributes) { char *p = PATHARG(0); struct stat st; if (stat(p, &st)) return fail_errno(c); return chmod(p, U(1) & FA_RO ? st.st_mode & 0555 : st.st_mode | 0200) ? fail_errno(c) : 1; }
 static bool glob(const char *m, const char *s) { /* case-insensitive * and ? */

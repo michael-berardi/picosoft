@@ -1788,10 +1788,38 @@ API(GetProcessTimes) {
     return 1;
 }
 API(GetThreadTimes) { struct timespec t; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t); PUT(u64, 1, now_ft()); PUT(u64, 2, 0); PUT(u64, 3, 0); PUT(u64, 4, (u64)t.tv_sec * 10000000 + (u64)t.tv_nsec / 100); return 1; }
+/* --timeout holds for everything that the run starts: each program gets the time of the end, on a clock that all processes share, and ends itself then.
+ * That also reaches a program whose parent is gone. g_kids are the programs of this process that still run. */
+static u64 g_deadline; /* ms; 0: none */
+static pid_t *g_kids;
+static int g_kidn;
+static pthread_mutex_t g_kid_lock = PTHREAD_MUTEX_INITIALIZER;
+static u64 clock_ms(void) { /* like nanosleep, it stands still while the computer sleeps */
+    struct timespec t;
+#ifdef __APPLE__
+    clock_gettime(CLOCK_UPTIME_RAW, &t);
+#else
+    clock_gettime(CLOCK_MONOTONIC, &t);
+#endif
+    return (u64)t.tv_sec * 1000 + (u64)t.tv_nsec / 1000000;
+}
+static void kid_add(pid_t pid) {
+    pthread_mutex_lock(&g_kid_lock);
+    g_kids = need(realloc(g_kids, (size_t)(g_kidn + 1) * sizeof *g_kids));
+    g_kids[g_kidn++] = pid;
+    pthread_mutex_unlock(&g_kid_lock);
+}
+static void kid_gone(pid_t pid) {
+    pthread_mutex_lock(&g_kid_lock);
+    for (int i = 0; i < g_kidn; i++) if (g_kids[i] == pid) { g_kids[i] = g_kids[--g_kidn]; break; }
+    pthread_mutex_unlock(&g_kid_lock);
+}
 static u32 proc_end(pid_t pid, int from) { /* waits for a program that we started; its 32-bit exit code */
     int st = 0;
     u32 code = 0;
     while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    kid_gone(pid);
+    if (g_deadline && clock_ms() >= g_deadline) for (;;) pause(); /* the time is up for this program too: it must not go on with the next step */
     if (!WIFEXITED(st)) code = 0xC0000005;
     else if (read(from, &code, 4) != 4) code = (u32)WEXITSTATUS(st);
     close(from);
@@ -1822,11 +1850,12 @@ static int start_self(const char *exe, const char *cmdline, char **e, const char
     posix_spawnattr_t at;
     int n = 0;
     while (e && e[n]) n++;
-    char **ev = need(calloc((size_t)n + 3, sizeof *ev)), mark[] = "PICOSOFT_GUEST_ENV=1", tell[] = "PICOSOFT_EXIT_FD=3";
+    char **ev = need(calloc((size_t)n + 4, sizeof *ev)), mark[] = "PICOSOFT_GUEST_ENV=1", tell[] = "PICOSOFT_EXIT_FD=3", until[48];
     int k = 0;
     ev[k++] = mark;
     ev[k++] = tell;
-    for (int i = 0; i < n; i++) if (strncmp(e[i], "PICOSOFT_GUEST_ENV=", 19) && strncmp(e[i], "PICOSOFT_EXIT_FD=", 17)) ev[k++] = e[i];
+    if (g_deadline) { snprintf(until, sizeof until, "PICOSOFT_DEADLINE=%llu", (unsigned long long)g_deadline); ev[k++] = until; }
+    for (int i = 0; i < n; i++) if (strncmp(e[i], "PICOSOFT_GUEST_ENV=", 19) && strncmp(e[i], "PICOSOFT_EXIT_FD=", 17) && strncmp(e[i], "PICOSOFT_DEADLINE=", 18)) ev[k++] = e[i];
     posix_spawn_file_actions_init(&fa);
     posix_spawnattr_init(&at);
     int hi[3];
@@ -1844,7 +1873,7 @@ static int start_self(const char *exe, const char *cmdline, char **e, const char
     posix_spawn_file_actions_destroy(&fa);
     posix_spawnattr_destroy(&at);
     free(ev);
-    if (r) close(told[0]); else *from = told[0];
+    if (r) close(told[0]); else { *from = told[0]; kid_add(*pid); }
     return r;
 }
 static Obj *spawn(Cpu *c, const char *exe, const char *cmdline, char **env, const char *cwd, const int fds[3]) {
@@ -6078,13 +6107,43 @@ _Noreturn void ps_exit(u32 code) {
     exit_tell(code);
     _exit(code & 255 ? (int)(code & 255) : code ? 1 : 0);
 }
-static void *watchdog(void *a) {
-    u64 ms = (u64)(uintptr_t)a;
-    struct timespec t = {(time_t)(ms / 1000), (long)(ms % 1000) * 1000000};
-    while (nanosleep(&t, &t) && errno == EINTR) {}
+static void *last_output(void *a) {
     flush_all();
     shot_write();
-    ps_fatal(124, "stopped after %llu ms (--timeout)", (unsigned long long)ms);
+    atomic_store((atomic_int *)a, 1);
+    return NULL;
+}
+static void *watchdog(void *a) {
+    static atomic_int wrote;
+    for (u64 now; (now = clock_ms()) < g_deadline;) {
+        struct timespec t = {(time_t)((g_deadline - now) / 1000), (long)((g_deadline - now) % 1000) * 1000000};
+        nanosleep(&t, NULL);
+    }
+    if (!atomic_exchange(&g_ending, 1)) g_ender = pthread_self(); /* an exit of the program itself waits from here on */
+    pthread_t w;
+    if (pthread_create(&w, NULL, last_output, &wrote)) atomic_store(&wrote, 1); else pthread_detach(w);
+    /* A second for the output of this program and of those that it started. Whatever is left then ends by force. */
+    for (u64 end = clock_ms() + 1000; clock_ms() < end; usleep(2000)) {
+        pthread_mutex_lock(&g_kid_lock);
+        int n = g_kidn;
+        pthread_mutex_unlock(&g_kid_lock);
+        if (!n && atomic_load(&wrote)) break;
+    }
+    pthread_mutex_lock(&g_kid_lock);
+    for (int i = 0; i < g_kidn; i++) kill_tree(g_kids[i]);
+    if (a) ps_fatal(124, "stopped after %d ms (--timeout)", ps_opt.timeout_ms);
+    _exit(124); /* only the program that got --timeout reports it */
+}
+static void watch(bool first) {
+    pthread_t t;
+    if (pthread_create(&t, NULL, watchdog, first ? &g_deadline : NULL)) ps_fatal(1, "cannot start the timer for --timeout");
+    pthread_detach(t);
+}
+__attribute__((constructor)) static void deadline_init(void) { /* also in the command shell, which runs no program itself */
+    const char *v = getenv("PICOSOFT_DEADLINE");
+    if (!v) return;
+    if (getenv("PICOSOFT_GUEST_ENV") && (g_deadline = strtoull(v, NULL, 10))) watch(false);
+    unsetenv("PICOSOFT_DEADLINE");
 }
 static void quote_arg(Out *o, const char *a) {
     if (*a && !strpbrk(a, " \t\"")) { out_text(o, a, strlen(a)); return; }
@@ -6150,8 +6209,8 @@ static _Noreturn void start(void) {
     if (win && !ps_opt.headless && !ps_opt.screenshot && ps_gui_available()) ps_opt.gui = true;
     if (!ps_opt.gui) ps_opt.headless = true;
     if (ps_opt.gui && !ps_gui_available()) ps_fatal(1, "this build has no window support here; use --headless");
+    if (ps_opt.timeout_ms > 0 && !g_deadline) { g_deadline = clock_ms() + (u64)ps_opt.timeout_ms; watch(true); }
     pthread_t t;
-    if (ps_opt.timeout_ms > 0 && !pthread_create(&t, NULL, watchdog, (void *)(uintptr_t)ps_opt.timeout_ms)) pthread_detach(t);
     if (ps_opt.gui) { /* the host wants its window work on the main thread */
         pthread_attr_t at;
         pthread_attr_init(&at);

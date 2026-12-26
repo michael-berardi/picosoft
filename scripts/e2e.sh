@@ -60,6 +60,22 @@ echo "ok   inspect"
 code=0
 "$PS" run --timeout 300 "$T/w/language.exe" --version >/dev/null || code=$?
 [ "$code" = 0 ]
+"$CC" -O2 -Wall "$W/timeout.c" -o "$T/timeout.exe"
+mkdir "$T/timeout"
+code=0
+(cd "$T/timeout" && exec "$PS" run --timeout 6000 "$T/timeout.exe") >"$T/timeout.out" 2>"$T/timeout.err" || code=$?
+[ "$code" = 124 ] || { echo "timeout.exe ended with $code, not 124" >&2; exit 1; }
+[ "$(cat "$T/timeout.err")" = "picosoft: stopped after 6000 ms (--timeout)" ] || { echo "unexpected errors:" >&2; cat "$T/timeout.err" >&2; exit 1; }
+for i in child shell orphan batch; do [ -s "$T/timeout/$i" ] || { echo "timeout.exe did not get to start: $i" >&2; exit 1; }; done
+for i in $(seq 30); do # one whose parent is gone ends by itself, at the same time
+  left="$(ps -axo pid=,args= | grep -F "$T/" | grep -vF 'grep -F' || true)"
+  [ -z "$left" ] && break
+  sleep 0.1
+done
+[ -z "$left" ] || { echo "still running after --timeout:" >&2; echo "$left" >&2; echo "$left" | awk '{print $1}' | xargs kill -9 2>/dev/null; exit 1; }
+for i in root child shell orphan; do grep -q "$i " "$T/timeout.out" || { echo "the output of $i is lost" >&2; exit 1; }; done
+! grep -q "went on" "$T/timeout.out" || { echo "timeout.exe went on after its time" >&2; exit 1; }
+echo "ok   timeout.exe (nothing runs on after --timeout)"
 "$PS" reg set 'HKCU\Software\E2E' Name REG_SZ value
 [ "$("$PS" reg query 'HKCU\Software\E2E' name)" = "REG_SZ  value" ]
 "$PS" bottle create second >/dev/null && "$PS" bottle delete second >/dev/null

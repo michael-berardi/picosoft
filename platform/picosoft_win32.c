@@ -44,6 +44,7 @@
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/uio.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -250,6 +251,7 @@ typedef struct Obj {
     u32 exit, id;               /* threads and processes */
     pthread_t pt;
     Cpu *cpu;
+    struct Obj *next;           /* the next running thread */
     u64 fn, arg;
     int suspended;
     pid_t pid;
@@ -261,7 +263,24 @@ typedef struct Obj {
     u64 size;
     char *name;
     u8 *sd;                     /* the security descriptor it was made with, self-relative */
+    struct Pipe *pipe;          /* a named pipe; its socket is fd */
+    struct Named *shared;       /* what other programs see of a named object */
+    bool abandoned;             /* a mutex whose last owner ended without giving it back */
 } Obj;
+typedef struct Pipe Pipe;
+static void obj_drop(Obj *o);
+static u64 pipe_open(Cpu *c, const char *w, u32 acc, u32 disp, u32 fl);
+static u64 pipe_io(Cpu *c, u64 h, bool wr, u64 buf, u32 n, u64 count, u64 ov);
+static u64 pipe_peek(Cpu *c, u64 h, u64 buf, u32 n, u64 got, u64 avail, u64 left);
+static void pipe_free(Obj *o);
+static u32 shared_open(Cpu *c, Obj *o, const char *name, bool create);
+static void shared_free(Obj *o);
+static bool shared_ready(Cpu *c, Obj *o, bool take);
+static void shared_undo(Obj *o);
+static void shared_signal(Obj *o, bool on);
+static void shared_leave(Obj *o, bool lost);
+static bool shared_release(Obj *o, i32 k, i32 *was);
+static void ipc_end(void);
 #define SOCK0 0x200000ull
 static Obj **g_h;
 static u32 g_hn;
@@ -309,6 +328,8 @@ static const char *obj_path(Obj *o, char *buf) { /* where an open file is now; N
     return !lstat(buf, &b) && a.st_ino == b.st_ino && a.st_dev == b.st_dev ? buf : NULL;
 }
 static void obj_free(Obj *o) {
+    if (o->pipe) pipe_free(o);
+    if (o->shared) shared_free(o);
     if (o->type == T_FILE && o->fd > 2) {
         char t[PATH_MAX];
         const char *p = o->del ? obj_path(o, t) : NULL;
@@ -521,7 +542,7 @@ static u64 open_file(Cpu *c, char *w, u32 acc, u32 disp, u32 fl) {
     if (!w) { fail(c, E_PARAM); return ~0ull; }
     if (!strcasecmp(w, "CONIN$")) { int fd = open("/dev/tty", O_RDWR | O_CLOEXEC); if (fd < 0) fd = dup(0); return file_obj(fd, NULL); }
     if (!strcasecmp(w, "CONOUT$") || !strcasecmp(w, "CON")) { int fd = open("/dev/tty", O_RDWR | O_CLOEXEC); if (fd < 0) fd = dup(1); return file_obj(fd, NULL); }
-    if (!strncasecmp(w, "\\\\.\\pipe\\", 9)) { fail(c, E_NOFILE); return ~0ull; }
+    if (!strncasecmp(w, "\\\\.\\pipe\\", 9) || !strncasecmp(w, "\\\\?\\pipe\\", 9)) return pipe_open(c, w, acc, disp, fl);
     char *p = host_path(c, w);
     bool rd = acc & 0x80000000u || acc & 0x10000000u || acc & 1, wr = acc & 0x40000000u || acc & 0x10000000u || acc & 6;
     int f = wr ? (rd ? O_RDWR : O_WRONLY) : O_RDONLY;
@@ -705,6 +726,7 @@ API(WriteFile) {
     Obj *o = h_get(c, A(0), 0);
     int fd = o ? o->fd : -1;
     if (!o || (o->type != T_FILE)) return fail(c, E_HANDLE);
+    if (o->pipe) return pipe_io(c, A(0), true, A(1), n, A(3), ov);
     if (ov && !o->tty) {
         u64 off = ((u64 *)ov)[2];
         ssize_t k = off == ~0ull ? write(fd, P(void, 1), n) : pwrite(fd, P(void, 1), n, (off_t)off);
@@ -723,6 +745,7 @@ API(ReadFile) {
     PUT(u32, 3, 0);
     Obj *o = h_get(c, A(0), T_FILE);
     if (!o) return 0;
+    if (o->pipe) return pipe_io(c, A(0), false, A(1), U(2), A(3), ov);
     ssize_t k;
     struct stat st;
     do k = ov && !o->tty ? pread(o->fd, P(void, 1), U(2), (off_t)((u64 *)ov)[2]) : read(o->fd, P(void, 1), U(2)); while (k < 0 && errno == EINTR);
@@ -733,7 +756,7 @@ API(ReadFile) {
     if (!k && U(2) && !fstat(o->fd, &st) && (S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode))) return fail(c, E_PIPE);
     return 1;
 }
-API(FlushFileBuffers) { Obj *o = h_get(c, A(0), T_FILE); if (!o) return 0; if (fsync(o->fd) && errno != EINVAL && errno != ENOTSUP) return fail_errno(c); return 1; }
+API(FlushFileBuffers) { Obj *o = h_get(c, A(0), T_FILE); if (!o) return 0; if (o->pipe) return 1; /* what was written is with the reader's end already and stays there */ if (fsync(o->fd) && errno != EINVAL && errno != ENOTSUP) return fail_errno(c); return 1; }
 API(SetFilePointerEx) {
     Obj *o = h_get(c, A(0), T_FILE);
     if (!o) return 0;
@@ -1171,13 +1194,13 @@ API(ReadConsoleInputW) { /* one key press per character */
     if (n) { u8 *r = P(u8, 1); memset(r, 0, 20); r[0] = 1; r[4] = 1; r[8] = 1; u16 vk = b == '\n' ? 13 : (u16)up(b), ch = b == '\n' ? 13 : b; memcpy(r + 10, &vk, 2); memcpy(r + 14, &ch, 2); }
     return 1;
 }
-API(PeekNamedPipe) { Obj *o = h_get(c, A(0), T_FILE); int n = 0; if (!o || ioctl(o->fd, FIONREAD, &n)) return fail(c, E_HANDLE); struct pollfd p = {o->fd, POLLIN, 0}; if (!n && poll(&p, 1, 0) > 0 && (p.revents & POLLHUP)) return fail(c, E_PIPE); PUT(u32, 3, 0); PUT(u32, 4, n); PUT(u32, 5, 0); return 1; }
+API(PeekNamedPipe) { Obj *o = h_get(c, A(0), T_FILE); int n = 0; if (o && o->pipe) return pipe_peek(c, A(0), A(1), U(2), A(3), A(4), A(5)); if (!o || ioctl(o->fd, FIONREAD, &n)) return fail(c, E_HANDLE); struct pollfd p = {o->fd, POLLIN, 0}; if (!n && poll(&p, 1, 0) > 0 && (p.revents & POLLHUP)) return fail(c, E_PIPE); PUT(u32, 3, 0); PUT(u32, 4, n); PUT(u32, 5, 0); return 1; }
 API(CreatePipe) { int f[2]; if (pipe(f)) return fail_errno(c); fcntl(f[0], F_SETFD, FD_CLOEXEC); fcntl(f[1], F_SETFD, FD_CLOEXEC); *P(u64, 0) = file_obj(f[0], NULL); *P(u64, 1) = file_obj(f[1], NULL); return 1; }
 static u64 dup_handle(Cpu *c) {
     u64 h = A(1);
     Obj *o = h_get(c, h, 0);
     if (!o) return 0;
-    if (o->type == T_FILE) { int fd = fcntl(o->fd, F_DUPFD_CLOEXEC, 3); if (fd < 0) return fail_errno(c); PUT(u64, 3, file_obj(fd, o->path)); }
+    if (o->type == T_FILE && !o->pipe) { int fd = fcntl(o->fd, F_DUPFD_CLOEXEC, 3); if (fd < 0) return fail_errno(c); PUT(u64, 3, file_obj(fd, o->path)); }
     else if (o == &g_self_proc) PUT(u64, 3, ~0ull);
     else PUT(u64, 3, h_add(o));
     if (U(6) & 1) h_close(h);
@@ -1441,6 +1464,7 @@ static void cond_wait_ns(pthread_cond_t *cv, pthread_mutex_t *m, u64 ns) { /* ~0
 }
 static u32 tid(Cpu *c) { u32 v; memcpy(&v, c->teb + 0x48, 4); return v; }
 static bool ready(Cpu *c, Obj *o, bool take, u64 *due) { /* with g_lock held */
+    if (o->shared) { if (shared_ready(c, o, take)) return true; u64 t = now_ns() + 5000000; if (t < *due) *due = t; return false; }
     switch (o->type) {
     case T_EVENT: if (!o->signaled) return false; if (take && !o->manual) o->signaled = false; return true;
     case T_SEM: if (o->count <= 0) return false; if (take) o->count--; return true;
@@ -1464,11 +1488,19 @@ static u32 wait_objs(Cpu *c, Obj **o, u32 n, bool all, u32 ms) {
         if (all) {
             u32 k = 0;
             while (k < n && ready(c, o[k], false, &due)) k++;
-            if (k == n) { for (k = 0; k < n; k++) ready(c, o[k], true, &due); r = 0; break; }
+            if (k == n) { /* first what another program can still take away */
+                for (k = 0; k < n && (!o[k]->shared || ready(c, o[k], true, &due)); k++) {}
+                if (k == n) {
+                    r = 0;
+                    for (k = 0; k < n; k++) { if (!o[k]->shared) ready(c, o[k], true, &due); if (o[k]->abandoned) r = 128; o[k]->abandoned = false; }
+                    break;
+                }
+                while (k--) if (o[k]->shared) shared_undo(o[k]);
+            }
         } else {
             u32 k = 0;
             while (k < n && !ready(c, o[k], true, &due)) k++;
-            if (k < n) { r = k; break; }
+            if (k < n) { r = k | (o[k]->abandoned ? 128 : 0); o[k]->abandoned = false; break; }
         }
         u64 t = now_ns();
         if (end != ~0ull && t >= end) break;
@@ -1488,7 +1520,6 @@ API(WaitForMultipleObjects) {
     return wait_objs(c, o, n, I(2), U(3));
 }
 ALIAS(WaitForMultipleObjectsEx, WaitForMultipleObjects)
-static void signal_obj(Obj *o, bool on) { pthread_mutex_lock(&g_lock); o->signaled = on; if (on) pthread_cond_broadcast(&g_cond); pthread_mutex_unlock(&g_lock); }
 /* ---- who runs the program, and who may use what it makes ---- */
 /* The user and group are the host's: S-1-22-1-uid and S-1-22-2-gid, the way Samba writes Unix accounts. A program is an ordinary user
  * unless the host runs it as root. Everything here only tells; what the user may do is up to the host. */
@@ -1895,54 +1926,78 @@ API(GetSecurityInfo) { /* returns its error. Tells what is known for certain: th
     return 0;
 }
 
-static u64 named(Cpu *c, int type, const char *name, Obj **out) { /* names reach across the threads of one program */
-    u8 *sd;
-    u32 e = sd_from_attr(A(0), &sd);
-    if (e) { *out = NULL; return fail(c, e); }
+static void event_set(Obj *o, bool on) { if (o->shared) shared_signal(o, on); else o->signaled = on; } /* with g_lock held */
+static void signal_obj(Obj *o, bool on) { pthread_mutex_lock(&g_lock); event_set(o, on); if (on) pthread_cond_broadcast(&g_cond); pthread_mutex_unlock(&g_lock); }
+/* Makes an object with the state in `first`, or opens the one that has the name. Names of mutexes, events and semaphores reach every program
+ * of the bottle, those of timers the threads of one. signaled of a mutex: its maker owns it. */
+static pthread_mutex_t g_named = PTHREAD_MUTEX_INITIALIZER;
+static u64 named(Cpu *c, int type, const char *name, Obj first, bool create) {
     set_err(c, 0);
+    if (name && !strncasecmp(name, "Local\\", 6)) name += 6; /* the names of a session, which a bottle is one of */
+    if (!name || !*name) { if (!create) return fail(c, E_PARAM); name = NULL; }
+    Obj *o = NULL;
+    u32 e = 0;
+    pthread_mutex_lock(&g_named);
     if (name) {
         pthread_mutex_lock(&g_lock);
-        for (u32 i = 0; i < g_hn; i++) if (g_h[i] && g_h[i]->name && g_h[i]->type == type && !strcmp(g_h[i]->name, name)) {
-            Obj *o = g_h[i]; pthread_mutex_unlock(&g_lock); free(sd); *out = NULL; set_err(c, E_AEXISTS); return h_add(o);
-        }
+        for (u32 i = 0; i < g_hn && !o; i++) if (g_h[i] && g_h[i]->name && !strcmp(g_h[i]->name, name)) o = g_h[i];
+        if (o && o->type == type) o->refs++; else if (o) { o = NULL; e = E_HANDLE; }
         pthread_mutex_unlock(&g_lock);
     }
-    Obj *o = obj_new(type);
-    o->sd = sd;
+    if (e) { pthread_mutex_unlock(&g_named); return fail(c, e); }
+    if (o) {
+        u64 h = h_add(o);
+        obj_drop(o);
+        pthread_mutex_unlock(&g_named);
+        if (create) set_err(c, E_AEXISTS);
+        return h;
+    }
+    o = obj_new(type);
+    if (create && (e = sd_from_attr(A(0), &o->sd))) { obj_free(o); pthread_mutex_unlock(&g_named); return fail(c, e); }
+    o->manual = first.manual; o->signaled = first.signaled; o->count = first.count; o->max = first.max;
+    if (name && type != T_TIMER) e = shared_open(c, o, name, create);
+    if (e && e != E_AEXISTS) { obj_free(o); pthread_mutex_unlock(&g_named); return fail(c, e); }
+    if (type == T_MUTEX && !name && o->signaled) { o->owner = tid(c); o->depth = 1; }
     if (name) o->name = strdup(name);
-    *out = o;
-    return h_add(o);
+    u64 h = h_add(o);
+    pthread_mutex_unlock(&g_named);
+    if (create) set_err(c, e);
+    return h;
 }
-AW(CreateEvent) { Obj *o; u64 h = named(c, T_EVENT, str_in(c, W, A(3)), &o); if (o) { o->manual = I(1); o->signaled = I(2); } return h; }
-AW(CreateEventEx) { Obj *o; u64 h = named(c, T_EVENT, str_in(c, W, A(1)), &o); if (o) { o->manual = U(2) & 1; o->signaled = U(2) & 2; } return h; }
+AW(CreateEvent) { return named(c, T_EVENT, str_in(c, W, A(3)), (Obj){.manual = I(1), .signaled = I(2)}, true); }
+AW(CreateEventEx) { return named(c, T_EVENT, str_in(c, W, A(1)), (Obj){.manual = U(2) & 1, .signaled = U(2) & 2}, true); }
+AW(CreateMutex) { return named(c, T_MUTEX, str_in(c, W, A(2)), (Obj){.signaled = I(1)}, true); }
+AW(CreateMutexEx) { return named(c, T_MUTEX, str_in(c, W, A(1)), (Obj){.signaled = U(2) & 1}, true); }
+AW(OpenEvent) { return named(c, T_EVENT, str_in(c, W, A(2)), (Obj){0}, false); }
+AW(OpenMutex) { return named(c, T_MUTEX, str_in(c, W, A(2)), (Obj){0}, false); }
+AW(OpenSemaphore) { return named(c, T_SEM, str_in(c, W, A(2)), (Obj){0}, false); }
 API(SetEvent) { Obj *o = h_get(c, A(0), T_EVENT); if (!o) return 0; signal_obj(o, true); return 1; }
 API(ResetEvent) { Obj *o = h_get(c, A(0), T_EVENT); if (!o) return 0; signal_obj(o, false); return 1; }
-API(PulseEvent) { Obj *o = h_get(c, A(0), T_EVENT); if (!o) return 0; signal_obj(o, true); sched_yield(); signal_obj(o, false); return 1; }
-AW(CreateMutex) { Obj *o; u64 h = named(c, T_MUTEX, str_in(c, W, A(2)), &o); if (o && I(1)) { o->owner = tid(c); o->depth = 1; } return h; }
-AW(CreateMutexEx) { Obj *o; u64 h = named(c, T_MUTEX, str_in(c, W, A(1)), &o); if (o && (U(2) & 1)) { o->owner = tid(c); o->depth = 1; } return h; }
+API(PulseEvent) { Obj *o = h_get(c, A(0), T_EVENT); if (!o) return 0; signal_obj(o, true); if (o->shared) usleep(10000); else sched_yield(); signal_obj(o, false); return 1; }
 API(ReleaseMutex) {
     Obj *o = h_get(c, A(0), T_MUTEX);
     if (!o) return 0;
     pthread_mutex_lock(&g_lock);
     bool ok = o->depth && o->owner == tid(c);
-    if (ok && !--o->depth) { o->owner = 0; pthread_cond_broadcast(&g_cond); }
+    if (ok && !--o->depth) { if (o->shared) shared_leave(o, false); o->owner = 0; pthread_cond_broadcast(&g_cond); }
     pthread_mutex_unlock(&g_lock);
     return ok ? 1 : fail(c, 288);
 }
-AW(CreateSemaphore) { Obj *o; u64 h = named(c, T_SEM, str_in(c, W, A(3)), &o); if (o) { o->count = I(1); o->max = I(2); } return h; }
+AW(CreateSemaphore) { return I(1) < 0 || I(2) <= 0 || I(1) > I(2) ? fail(c, E_PARAM) : named(c, T_SEM, str_in(c, W, A(3)), (Obj){.count = I(1), .max = I(2)}, true); }
 AW(CreateSemaphoreEx) { return aw_CreateSemaphore(c, W); }
 API(ReleaseSemaphore) {
     Obj *o = h_get(c, A(0), T_SEM);
     if (!o) return 0;
     pthread_mutex_lock(&g_lock);
-    bool ok = I(1) > 0 && o->count <= o->max - I(1);
-    PUT(i32, 2, o->count);
-    if (ok) { o->count += I(1); pthread_cond_broadcast(&g_cond); }
+    i32 was = o->count;
+    bool ok = o->shared ? shared_release(o, I(1), &was) : I(1) > 0 && o->count <= o->max - I(1);
+    PUT(i32, 2, was);
+    if (ok) { if (!o->shared) o->count += I(1); pthread_cond_broadcast(&g_cond); }
     pthread_mutex_unlock(&g_lock);
     return ok ? 1 : fail(c, 298);
 }
-AW(CreateWaitableTimer) { Obj *o; u64 h = named(c, T_TIMER, str_in(c, W, A(2)), &o); if (o) o->manual = I(1); return h; }
-AW(CreateWaitableTimerEx) { Obj *o; u64 h = named(c, T_TIMER, str_in(c, W, A(1)), &o); if (o) o->manual = U(2) & 1; return h; }
+AW(CreateWaitableTimer) { return named(c, T_TIMER, str_in(c, W, A(2)), (Obj){.manual = I(1)}, true); }
+AW(CreateWaitableTimerEx) { return named(c, T_TIMER, str_in(c, W, A(1)), (Obj){.manual = U(2) & 1}, true); }
 API(SetWaitableTimer) {
     Obj *o = h_get(c, A(0), T_TIMER);
     if (!o) return 0;
@@ -2064,6 +2119,8 @@ API(InitOnceComplete) { __atomic_store_n(P(u32, 0), U(1) & 4 ? 0 : 2, __ATOMIC_S
 static atomic_uint g_tid;
 static atomic_int g_threads = 1;
 static void fls_run(Cpu *c);
+static Obj *g_running;          /* every thread that has not ended, with or without a handle; under g_lock */
+static void thread_gone(Obj *o) { for (Obj **p = &g_running; *p; p = &(*p)->next) if (*p == o) { *p = o->next; break; } }
 static void thread_done(Cpu *c, u32 code) {
     Obj *o = c->thread;
     fls_run(c);
@@ -2072,7 +2129,8 @@ static void thread_done(Cpu *c, u32 code) {
     atomic_fetch_sub(&g_threads, 1);
     pthread_mutex_lock(&g_lock);
     o->exit = code; o->signaled = true; o->cpu = NULL;
-    for (u32 i = 0; i < g_hn; i++) if (g_h[i] && g_h[i]->type == T_MUTEX && g_h[i]->depth && g_h[i]->owner == tid(c)) { g_h[i]->depth = 0; g_h[i]->owner = 0; }
+    thread_gone(o);
+    for (u32 i = 0; i < g_hn; i++) if (g_h[i] && g_h[i]->type == T_MUTEX && g_h[i]->depth && g_h[i]->owner == tid(c)) { if (g_h[i]->shared) shared_leave(g_h[i], true); else g_h[i]->abandoned = true; g_h[i]->depth = 0; g_h[i]->owner = 0; }
     pthread_cond_broadcast(&g_cond);
     bool last = o->refs <= 0;
     pthread_mutex_unlock(&g_lock);
@@ -2094,7 +2152,7 @@ static void *thread_main(void *a) {
     thread_free(c);
     return NULL;
 }
-static Obj *thread_new(Cpu *c, u32 id) { Obj *o = obj_new(T_THREAD); o->id = id; o->exit = 259; o->cpu = c; c->thread = o; u64 t = id; memcpy(c->teb + 0x48, &t, 8); return o; }
+static Obj *thread_new(Cpu *c, u32 id) { Obj *o = obj_new(T_THREAD); o->id = id; o->exit = 259; o->cpu = c; c->thread = o; u64 t = id; memcpy(c->teb + 0x48, &t, 8); pthread_mutex_lock(&g_lock); o->next = g_running; g_running = o; pthread_mutex_unlock(&g_lock); return o; }
 static u64 thread_start(Cpu *c, u64 stack, u64 fn, u64 arg, u32 flags, u32 *id) {
     if (!(flags & 0x10000) || !stack) stack = stack > ps_exe->stack_reserve ? stack : ps_exe->stack_reserve;
     if (stack > 256u << 20) stack = 256u << 20;
@@ -2112,7 +2170,7 @@ static u64 thread_start(Cpu *c, u64 stack, u64 fn, u64 arg, u32 flags, u32 *id) 
     atomic_fetch_add(&g_threads, 1);
     int e = pthread_create(&o->pt, &at, thread_main, o);
     pthread_attr_destroy(&at);
-    if (e) { atomic_fetch_sub(&g_threads, 1); h_close(h); ps_cpu_free(n); return fail(c, E_MEM); }
+    if (e) { atomic_fetch_sub(&g_threads, 1); pthread_mutex_lock(&g_lock); thread_gone(o); pthread_mutex_unlock(&g_lock); h_close(h); ps_cpu_free(n); return fail(c, E_MEM); }
     return h;
 }
 API(CreateThread) { u32 id; u64 h = thread_start(c, A(1), A(2), A(3), U(4), &id); if (h) PUT(u32, 5, id); return h; }
@@ -4051,12 +4109,13 @@ typedef struct Port { pthread_mutex_t m; pthread_cond_t cv; Packet *first, *last
 typedef struct Tie { Port *port; u64 key; bool quiet; } Tie; /* quiet: no packet for a call that finished at once */
 static Tie g_ties[65536];                                     /* by host descriptor */
 typedef struct WBuf { u32 n, pad; u64 p; } WBuf;
-enum { OV_RECV, OV_SEND, OV_ACCEPT, OV_CONNECT };
+enum { OV_RECV, OV_SEND, OV_ACCEPT, OV_CONNECT, OV_PIPE_READ, OV_PIPE_WRITE, OV_PIPE_CONNECT };
 typedef struct Pend {
     int kind, fd, flags, other;     /* other: the socket that AcceptEx fills, or the flags to restore after ConnectEx */
     u64 ov, addr, addrn;            /* where the sender's address goes, or AcceptEx' buffer and sizes */
     struct sockaddr_storage to; socklen_t ton;
     WBuf *b; u32 bn; u64 done;
+    Obj *pipe;
     struct Pend *next;
 } Pend;
 static Pend *g_pend;
@@ -4079,15 +4138,17 @@ static void ov_done(int fd, u64 ov, u64 st, u64 n, bool at_once) {
     ((u64 *)ov)[1] = n;
     __atomic_store_n((u64 *)ov, st, __ATOMIC_RELEASE);
     Obj *e = NULL;
-    if (ev & ~1ull) { pthread_mutex_lock(&g_lock); e = h_raw(ev & ~1ull); if (e && e->type == T_EVENT) e->signaled = true; pthread_mutex_unlock(&g_lock); }
+    if (ev & ~1ull) { pthread_mutex_lock(&g_lock); e = h_raw(ev & ~1ull); if (e && e->type == T_EVENT) event_set(e, true); pthread_mutex_unlock(&g_lock); }
     if (t.port && !(ev & 1) && !(at_once && t.quiet)) port_post(t.port, t.key, ov, (u32)n, st);
     pthread_mutex_lock(&g_lock);
     pthread_cond_broadcast(&g_cond);
     pthread_mutex_unlock(&g_lock);
 }
 static void pend_free(Pend *p) { free(p->b); free(p); }
+static bool pipe_step(Pend *p, u32 *err);
 /* Goes as far as the socket allows. 1 finished, 0 has to wait; *err is a Winsock error. */
 static bool pend_step(Pend *p, u32 *err) {
+    if (p->pipe) return pipe_step(p, err);
     *err = 0;
     ssize_t r;
     if (p->kind == OV_RECV || p->kind == OV_SEND) {
@@ -4151,7 +4212,7 @@ static void *pend_main(void *u) {
         q = need(realloc(q, n * sizeof *q));
         q[0] = (struct pollfd){g_wake[0], POLLIN, 0};
         nfds_t i = 1;
-        for (Pend *p = g_pend; p; p = p->next) q[i++] = (struct pollfd){p->fd, p->kind == OV_SEND || p->kind == OV_CONNECT ? POLLOUT : POLLIN, 0};
+        for (Pend *p = g_pend; p; p = p->next) q[i++] = (struct pollfd){p->fd, p->kind == OV_SEND || p->kind == OV_CONNECT || p->kind == OV_PIPE_WRITE ? POLLOUT : POLLIN, 0};
         pthread_mutex_unlock(&g_pm);
         if (poll(q, n, -1) < 0 && errno != EINTR) usleep(1000);
         if (q[0].revents) { char b[64]; while (read(g_wake[0], b, sizeof b) == sizeof b) {} }
@@ -4161,7 +4222,9 @@ static void *pend_main(void *u) {
             u32 err;
             bool ready_ = false;
             for (i = 1; i < n; i++) if (q[i].fd == k->fd && q[i].revents) { ready_ = true; break; }
+            if (k->pipe) for (Pend *e = g_pend; ready_ && e != k; e = e->next) if (e->pipe == k->pipe && e->kind == k->kind) ready_ = false; /* one after the other */
             if (!ready_ || !pend_step(k, &err)) { p = &k->next; continue; }
+            for (p = &g_pend; *p != k;) p = &(*p)->next; /* the step may have ended calls before this one */
             *p = k->next;
             ov_done(k->fd, k->ov, nt_of(err), k->done, false);
             pend_free(k);
@@ -4203,21 +4266,22 @@ static u64 pend_start(Cpu *c, Pend *k, u64 count) { /* takes k */
     set_err(c, 997);
     return 0xffffffffu;
 }
-static u32 pend_cancel(int fd, u64 ov) { /* ov 0: every call on this socket */
+static u32 pend_end_locked(int fd, u64 ov, u64 st) { /* with g_pm held; ov 0: every call on this socket */
     u32 n = 0;
-    pthread_mutex_lock(&g_pm);
     for (Pend **p = &g_pend; *p;) {
         Pend *k = *p;
         if (k->fd != fd || (ov && k->ov != ov)) { p = &k->next; continue; }
         *p = k->next;
         if (k->kind == OV_CONNECT) fcntl(fd, F_SETFL, k->other);
-        ov_done(k->fd, k->ov, CANCELLED, k->done, false);
+        ov_done(k->fd, k->ov, st, k->done, false);
         pend_free(k);
         n++;
     }
-    pthread_mutex_unlock(&g_pm);
+    if (n) (void)!write(g_wake[1], "", 1); /* the helper lets go of the descriptor */
     return n;
 }
+static u32 pend_end(int fd, u64 ov, u64 st) { pthread_mutex_lock(&g_pm); u32 n = pend_end_locked(fd, ov, st); pthread_mutex_unlock(&g_pm); return n; }
+static u32 pend_cancel(int fd, u64 ov) { return pend_end(fd, ov, CANCELLED); }
 static Pend *pend_new(int kind, int fd, u64 ov) { Pend *k = need(calloc(1, sizeof *k)); k->kind = kind; k->fd = fd; k->ov = ov; return k; }
 static void pend_bufs(Pend *k, u64 b, u32 n) { k->bn = n; k->b = need(calloc(n ? n : 1, sizeof *k->b)); if (n) memcpy(k->b, (void *)b, n * sizeof *k->b); }
 static u64 sock_io(Cpu *c, int kind, u32 flags, u64 count, u64 addr, u64 addrn, u64 ov) {
@@ -4307,8 +4371,9 @@ static u64 ov_result(Cpu *c, u64 ov, u64 n, bool wait) {
 API(GetOverlappedResult) { return ov_result(c, A(1), A(2), I(3)); }
 API(GetOverlappedResultEx) { return ov_result(c, A(1), A(2), U(3) != 0); }
 API(WSAGetOverlappedResult) { PUT(u32, 4, 0); return ov_result(c, A(1), A(2), I(3)); }
-API(CancelIoEx) { return is_sock(A(0)) && pend_cancel(S(0), A(1)) ? 1 : fail(c, E_NOTFOUND); }
-API(CancelIo) { if (is_sock(A(0))) pend_cancel(S(0), 0); return 1; }
+static int io_fd(u64 h) { pthread_mutex_lock(&g_lock); Obj *o = is_sock(h) ? NULL : h_raw(h); int fd = o ? o->pipe ? o->fd : -1 : sock_fd(h); pthread_mutex_unlock(&g_lock); return fd; }
+API(CancelIoEx) { int fd = io_fd(A(0)); return fd >= 0 && pend_cancel(fd, A(1)) ? 1 : fail(c, E_NOTFOUND); }
+API(CancelIo) { int fd = io_fd(A(0)); if (fd >= 0) pend_cancel(fd, 0); return 1; }
 API(closesocket) { int fd = S(0); if (fd < 0) { errno = ENOTSOCK; RETS(-1); } pend_cancel(fd, 0); if (fd < 65536) memset(&g_ties[fd], 0, sizeof *g_ties); RETS(close(fd)); }
 API(CreateIoCompletionPort) {
     Obj *o;
@@ -4456,6 +4521,646 @@ API(BCryptFinishHash) { Obj *o = h_get(c, A(0), T_HASH); if (!o) return ST_HANDL
 API(BCryptDuplicateHash) { Obj *o = h_get(c, A(0), T_HASH); if (!o) return ST_HANDLE; Obj *n = obj_new(T_HASH); n->data = need(malloc(sizeof(Hash))); memcpy(n->data, o->data, sizeof(Hash)); *P(u64, 1) = h_add(n); return 0; }
 API(BCryptDestroyHash) { return h_close(A(0)) ? 0 : ST_HANDLE; }
 API(BCryptHash) { Obj *a = h_get(c, A(0), T_ALG); Hash h = {0}; if (!a || a->max < 32) return ST_HANDLE; if (U(6) != (u32)a->max) return ST_PARAM; sha_init(&h.s, a->max); if (a->count) mac_init(&h, P(u8, 1), U(2)); sha_add(&h.s, P(u8, 3), U(4)); hash_end(&h, P(u8, 5)); return 0; }
+
+/* ==== named pipes and named objects between programs ==== */
+/* The programs of a bottle meet in its folder `ipc`, which only the user can enter. What a program made there it keeps locked with flock, so the
+ * host tells at any time whether it still exists, also after a crash; the file `lock` is held while the folder changes. Lock order: g_named, ipc_lock,
+ * g_pm, g_lock.
+ *   o<hash>       a named mutex, event or semaphore: its state, mapped by everyone who has it open and locked by them as readers
+ *   o<hash>.o     locked by the owner of a mutex
+ *   p<hash>.<n>   one instance of a pipe, locked by its server
+ *   p<hash>.<n>.s its socket, there only while the instance waits for a client: the client that connects takes the name away */
+typedef struct Shared { u32 magic, type, manual, signaled, held; i32 count, max; u32 sdn; } Shared;
+typedef struct Named { Shared *s; int fd, own; char file[72]; } Named;
+#define IPC_MAGIC 0x31495350u
+#define PIPE_SD_MAX 4096
+typedef struct PipeInfo { u32 magic, pid, access, type, max, out, in, ms, sdn; } PipeInfo; /* the server's descriptor follows in the file */
+enum { P_LISTEN, P_OPEN, P_OFF };
+struct Pipe { bool server, overlapped; int state, mark; u32 access; char file[72]; PipeInfo i; }; /* access: 1 this end reads, 2 it writes */
+static pthread_mutex_t g_ipc = PTHREAD_MUTEX_INITIALIZER;
+static int g_ipc_dir = -1;
+#ifdef __APPLE__
+int pthread_fchdir_np(int fd);
+#endif
+static void ipc_drop(const char *f) { /* with ipc_lock held */
+    char t[96];
+    int e = errno;
+    unlinkat(g_ipc_dir, f, 0);
+    snprintf(t, sizeof t, "%s.s", f); unlinkat(g_ipc_dir, t, 0);
+    snprintf(t, sizeof t, "%s.o", f); unlinkat(g_ipc_dir, t, 0);
+    errno = e;
+}
+static int ipc_peek(const char *f) { /* opens what a program still has; what nobody has any more goes away */
+    int fd = openat(g_ipc_dir, f, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return -1;
+    if (flock(fd, LOCK_EX | LOCK_NB)) return fd;
+    ipc_drop(f);
+    close(fd);
+    errno = ENOENT;
+    return -1;
+}
+static bool ipc_enter(void) {
+    char p[PATH_MAX];
+    struct stat st;
+    if (g_ipc_dir >= 0) {
+        if (!fstat(g_ipc_dir, &st) && st.st_nlink) return true;
+        close(g_ipc_dir);
+        g_ipc_dir = -1;
+    }
+    snprintf(p, sizeof p, "%s/ipc", ps_opt.bottle);
+    if (mkdir(p, 0700) && errno != EEXIST) return false;
+    int d = open(p, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (d < 0) return false;
+    if (fstat(d, &st) || st.st_uid != geteuid() || ((st.st_mode & 077) && fchmod(d, 0700))) { close(d); errno = EACCES; return false; }
+    g_ipc_dir = d;
+    return true;
+}
+static int ipc_lock(int how) { /* how: 0 or LOCK_NB. The descriptor for ipc_unlock, or -1 with errno */
+    static bool swept;
+    if (!how) pthread_mutex_lock(&g_ipc); else if (pthread_mutex_trylock(&g_ipc)) return -1;
+    int f = ipc_enter() ? openat(g_ipc_dir, "lock", O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600) : -1;
+    while (f >= 0 && flock(f, LOCK_EX | how)) if (errno != EINTR) { int e = errno; close(f); f = -1; errno = e; }
+    if (f < 0) { int e = errno; pthread_mutex_unlock(&g_ipc); errno = e; return -1; }
+    if (!swept) { /* what programs left that were killed */
+        int fd = openat(g_ipc_dir, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        DIR *d = fd < 0 ? NULL : fdopendir(fd);
+        for (struct dirent *e; d && (e = readdir(d));) {
+            size_t n = strlen(e->d_name);
+            if ((e->d_name[0] != 'o' && e->d_name[0] != 'p') || n > 70 || (n > 2 && (!strcmp(e->d_name + n - 2, ".s") || !strcmp(e->d_name + n - 2, ".o")))) continue;
+            if (n < 33 || strspn(e->d_name + 1, "0123456789abcdef") != 32) continue;
+            if (e->d_name[0] == 'o' ? n != 33 : n < 35 || n > 37 || e->d_name[33] != '.' || strspn(e->d_name + 34, "0123456789") != n - 34) continue;
+            int k = ipc_peek(e->d_name);
+            if (k >= 0) close(k);
+        }
+        if (d) closedir(d); else if (fd >= 0) close(fd);
+        swept = true;
+    }
+    return f;
+}
+static void ipc_unlock(int f) { int e = errno; flock(f, LOCK_UN); close(f); pthread_mutex_unlock(&g_ipc); errno = e; }
+static void ipc_name(char out[40], char kind, const char *name) { /* names of pipes are the same in any case */
+    Sha s;
+    u8 d[32];
+    i64 n = (i64)strlen(name);
+    sha_init(&s, 32);
+    if (kind == 'p') for (i64 i = 0; i < n;) { u32 ch; i += utf8_next((const u8 *)name + i, n - i, &ch); ch = low(ch); sha_add(&s, (u8 *)&ch, 4); }
+    else sha_add(&s, (const u8 *)name, (u64)n);
+    sha_end(&s, d);
+    out[0] = kind;
+    for (int i = 0; i < 16; i++) sprintf(out + 1 + 2 * i, "%02x", d[i]);
+}
+
+/* The other process supplies data, never pointers. Accept only the packed
+ * form above, from a same-user peer, with every part inside its buffer. */
+static bool ipc_sd_valid(const u8 *sd, u32 n) {
+    if (!sd || n < 20 || sd[0] != 1 || !(sd[3] & 0x80)) return false;
+    u32 next = 20;
+    for (int i = 0; i < 4; i++) {
+        u32 at;
+        memcpy(&at, sd + 4 + i * 4, 4);
+        if (!at && i >= 2) continue;
+        if (at != next || at > n - 8) return false;
+        const u8 *p = sd + at;
+        if (i < 2 && !sid_ok(p)) return false;
+        u32 size = i < 2 ? sid_len(p) : acl_len(p);
+        if (size < 8 || size > n - at) return false;
+        next += (size + 3) & ~3u;
+    }
+    Sd d;
+    if (next != n || !sd_open(sd, &d) || sd_size(&d) != n) return false;
+    u8 own[SID_MAX], ba[SID_MAX];
+    sid_user(own); sid_known("BA", ba);
+    return sid_eq(d.part[0], own) || sid_eq(d.part[0], ba);
+}
+/* Named objects. Another program does not wake a waiter here, which therefore looks every 5 ms. */
+static u32 shared_open(Cpu *c, Obj *o, const char *name, bool create) { /* 0: made with the state in o; E_AEXISTS: there already; or an error */
+    Named n = {.fd = -1, .own = -1};
+    char t[80];
+    int l = ipc_lock(0);
+    if (l < 0) return err_of(errno);
+    ipc_name(n.file, 'o', name);
+    u32 r = E_AEXISTS;
+    n.fd = ipc_peek(n.file);
+    if (n.fd < 0) {
+        r = 0;
+        if (!create) { ipc_unlock(l); return E_NOFILE; }
+        n.fd = openat(g_ipc_dir, n.file, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (n.fd < 0 || ftruncate(n.fd, sizeof(Shared))) r = err_of(errno);
+    }
+    if (r == E_AEXISTS) { struct stat st; if (fstat(n.fd, &st) || !S_ISREG(st.st_mode) || st.st_size < (off_t)sizeof(Shared)) r = E_HANDLE; }
+    if ((!r || r == E_AEXISTS) && flock(n.fd, LOCK_SH | LOCK_NB)) r = err_of(errno);
+    if (!r || r == E_AEXISTS) {
+        void *m = mmap(NULL, sizeof(Shared), PROT_READ | PROT_WRITE, MAP_SHARED, n.fd, 0);
+        if (m == MAP_FAILED) r = err_of(errno); else n.s = m;
+    }
+    if (!r) {
+        Sd d;
+        u32 size = o->sd && sd_open(o->sd, &d) ? sd_size(&d) : 0;
+        if (size > PIPE_SD_MAX) r = E_PARAM;
+        else if (size && pwrite(n.fd, o->sd, size, sizeof(Shared)) != (ssize_t)size) r = E_ACCESS;
+        else *n.s = (Shared){.magic = IPC_MAGIC, .type = (u32)o->type, .manual = o->manual, .signaled = o->signaled, .count = o->count, .max = o->max, .sdn = size};
+    } else if (r == E_AEXISTS) {
+        u32 size = n.s->sdn;
+        if (n.s->magic != IPC_MAGIC || n.s->type != (u32)o->type || size > PIPE_SD_MAX) r = E_HANDLE;
+        else {
+            free(o->sd);
+            o->sd = size ? need(malloc(size)) : NULL;
+            if (size && (pread(n.fd, o->sd, size, sizeof(Shared)) != (ssize_t)size || !ipc_sd_valid(o->sd, size))) r = E_ACCESS;
+        }
+    }
+    if ((!r || r == E_AEXISTS) && o->type == T_MUTEX) {
+        snprintf(t, sizeof t, "%s.o", n.file);
+        n.own = openat(g_ipc_dir, t, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (n.own < 0) r = err_of(errno);
+        else if (!r && o->signaled) { /* made by its first owner */
+            if (flock(n.own, LOCK_EX | LOCK_NB)) r = err_of(errno); else { n.s->held = 1; o->owner = tid(c); o->depth = 1; }
+        }
+    }
+    if (r && r != E_AEXISTS) {
+        if (n.s) munmap(n.s, sizeof(Shared));
+        if (n.own >= 0) close(n.own);
+        if (n.fd >= 0) close(n.fd);
+        int k = ipc_peek(n.file); /* takes away what was only half made */
+        if (k >= 0) close(k);
+    } else { o->shared = need(malloc(sizeof n)); *o->shared = n; }
+    ipc_unlock(l);
+    return r;
+}
+static void shared_free(Obj *o) {
+    Named *n = o->shared;
+    int l = ipc_lock(0);
+    munmap(n->s, sizeof(Shared));
+    if (n->own >= 0) close(n->own);
+    if (l >= 0 && !flock(n->fd, LOCK_EX | LOCK_NB)) ipc_drop(n->file); /* nobody else has it */
+    close(n->fd);
+    if (l >= 0) ipc_unlock(l);
+    free(n);
+}
+static bool shared_ready(Cpu *c, Obj *o, bool take) { /* with g_lock held */
+    Shared *s = o->shared->s;
+    if (o->type == T_EVENT) {
+        u32 on = 1;
+        if (!take || s->manual) return __atomic_load_n(&s->signaled, __ATOMIC_SEQ_CST);
+        return __atomic_compare_exchange_n(&s->signaled, &on, 0, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    }
+    if (o->type == T_SEM) {
+        i32 n = __atomic_load_n(&s->count, __ATOMIC_SEQ_CST);
+        while (n > 0 && take && !__atomic_compare_exchange_n(&s->count, &n, n - 1, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {}
+        return n > 0;
+    }
+    if (o->depth) { if (o->owner != tid(c)) return false; if (take) o->depth++; return true; }
+    if (flock(o->shared->own, LOCK_EX | LOCK_NB)) return false;
+    if (!take) { flock(o->shared->own, LOCK_UN); return true; }
+    o->abandoned = __atomic_exchange_n(&s->held, 1, __ATOMIC_SEQ_CST); /* the last owner ended without giving it back */
+    o->owner = tid(c); o->depth = 1;
+    return true;
+}
+static void shared_undo(Obj *o) { /* gives back what shared_ready took */
+    Shared *s = o->shared->s;
+    if (o->type == T_EVENT) { if (!s->manual) __atomic_store_n(&s->signaled, 1, __ATOMIC_SEQ_CST); }
+    else if (o->type == T_SEM) __atomic_fetch_add(&s->count, 1, __ATOMIC_SEQ_CST);
+    else if (!--o->depth) { o->owner = 0; __atomic_store_n(&s->held, o->abandoned, __ATOMIC_SEQ_CST); o->abandoned = false; flock(o->shared->own, LOCK_UN); }
+}
+static void shared_signal(Obj *o, bool on) { __atomic_store_n(&o->shared->s->signaled, on, __ATOMIC_SEQ_CST); }
+static void shared_leave(Obj *o, bool lost) { o->owner = 0; __atomic_store_n(&o->shared->s->held, lost, __ATOMIC_SEQ_CST); flock(o->shared->own, LOCK_UN); }
+static bool shared_release(Obj *o, i32 k, i32 *was) {
+    Shared *s = o->shared->s;
+    i32 n = __atomic_load_n(&s->count, __ATOMIC_SEQ_CST);
+    do { *was = n; if (k <= 0 || n > s->max - k) return false; } while (!__atomic_compare_exchange_n(&s->count, &n, n + k, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST));
+    return true;
+}
+
+/* Pipes: a stream socket for each instance. The host names the user at the other end, and nobody else gets in. */
+static bool peer_is_me(int fd) {
+#ifdef __APPLE__
+    uid_t u; gid_t g;
+    return !getpeereid(fd, &u, &g) && u == geteuid();
+#else
+    struct ucred u; socklen_t n = sizeof u;
+    return !getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &u, &n) && u.uid == geteuid();
+#endif
+}
+static u32 peer_pid(int fd) {
+#ifdef __APPLE__
+    pid_t p = 0; socklen_t n = sizeof p;
+    return getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &p, &n) ? 0 : (u32)p;
+#else
+    struct ucred u; socklen_t n = sizeof u;
+    return getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &u, &n) ? 0 : (u32)u.pid;
+#endif
+}
+static void put_fd(int from, int to) { /* `to` keeps its number, and calls that wait for it by number go on */
+#ifdef __linux__
+    dup3(from, to, O_CLOEXEC);
+#else
+    dup2(from, to); fcntl(to, F_SETFD, FD_CLOEXEC);
+#endif
+    close(from);
+}
+static int pipe_socket(u32 out, u32 in) {
+#ifdef __linux__
+    int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+#else
+    int s = socket(AF_UNIX, SOCK_STREAM, 0);
+#endif
+    int a = (int)(out < 4096 ? 4096 : out > 1 << 20 ? 1 << 20 : out), b = (int)(in < 4096 ? 4096 : in > 1 << 20 ? 1 << 20 : in);
+    if (s < 0) return -1;
+#ifndef __linux__
+    fcntl(s, F_SETFD, FD_CLOEXEC);
+#endif
+    setsockopt(s, SOL_SOCKET, SO_SNDBUF, &a, sizeof a); setsockopt(s, SOL_SOCKET, SO_RCVBUF, &b, sizeof b); /* sizes are advice, as on Windows */
+#ifdef SO_NOSIGPIPE
+    int on = 1;
+    setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on);
+#endif
+    return s;
+}
+static int pipe_at(int s, const char *file, bool to) { /* connects or binds; the folder's own path may be too long for a socket address */
+    struct sockaddr_un a = {.sun_family = AF_UNIX};
+#ifdef __APPLE__
+    if (pthread_fchdir_np(g_ipc_dir)) return -1;
+    snprintf(a.sun_path, sizeof a.sun_path, "%s.s", file);
+#else
+    snprintf(a.sun_path, sizeof a.sun_path, "/proc/self/fd/%d/%s.s", g_ipc_dir, file);
+#endif
+    int r = to ? connect(s, (struct sockaddr *)&a, sizeof a) : bind(s, (struct sockaddr *)&a, sizeof a);
+#ifdef __APPLE__
+    int e = errno;
+    pthread_fchdir_np(-1);
+    errno = e;
+#endif
+    return r;
+}
+static int pipe_listen(const Pipe *q) { /* with ipc_lock held */
+    int s = pipe_socket(q->i.out, q->i.in);
+    char t[80];
+    snprintf(t, sizeof t, "%s.s", q->file);
+    unlinkat(g_ipc_dir, t, 0);
+    if (s < 0) return -1;
+    if (pipe_at(s, q->file, false) || listen(s, 1) || fcntl(s, F_SETFL, O_NONBLOCK)) { int e = errno; close(s); errno = e; return -1; }
+    return s;
+}
+/* A client is there, whichever call found it: every ConnectNamedPipe that waits for one ends now. */
+static void pipe_met(Obj *o, const Pend *self, u32 err) { /* with g_pm held; self is ended by its caller */
+    for (Pend **p = &g_pend; *p;) {
+        Pend *k = *p;
+        if (k == self || k->pipe != o || k->kind != OV_PIPE_CONNECT) { p = &k->next; continue; }
+        *p = k->next;
+        ov_done(k->fd, k->ov, nt_of(err), 0, false);
+        pend_free(k);
+    }
+    if (g_wake[1] >= 0) (void)!write(g_wake[1], "", 1); /* the helper lets go of the listening socket */
+}
+static bool pipe_accept(Obj *o, const Pend *self, u32 *err) { /* with g_pm held; false: no client yet */
+#ifdef __linux__
+    int s = accept4(o->fd, NULL, NULL, SOCK_CLOEXEC); /* does not take O_NONBLOCK from the listening socket */
+#else
+    int s = accept(o->fd, NULL, NULL);
+#endif
+    *err = 0;
+    if (s < 0) { if (errno == EAGAIN || errno == EINTR || errno == ECONNABORTED) return false; *err = err_of(errno); return true; }
+#ifndef __linux__
+    fcntl(s, F_SETFD, FD_CLOEXEC);
+    fcntl(s, F_SETFL, fcntl(s, F_GETFL) & ~O_NONBLOCK);
+#endif
+#ifdef SO_NOSIGPIPE
+    int on = 1;
+    setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on);
+#endif
+    bool me = peer_is_me(s);
+    if (!me) shutdown(s, SHUT_RDWR);
+    put_fd(s, o->fd);
+    o->pipe->state = me ? P_OPEN : P_OFF;
+    if (!me) *err = E_ACCESS;
+    pipe_met(o, self, *err);
+    return true;
+}
+static ssize_t send_now(int fd, const u8 *b, size_t n) {
+#ifdef __APPLE__ /* MSG_DONTWAIT does not hold for sending here, and a program that got the socket at its start needs one that waits */
+    int fl = fcntl(fd, F_GETFL);
+    fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    ssize_t r = send(fd, b, n, NOSIG);
+    int e = errno;
+    fcntl(fd, F_SETFL, fl);
+    errno = e;
+    return r;
+#else
+    return send(fd, b, n, MSG_DONTWAIT | NOSIG);
+#endif
+}
+static bool pipe_step(Pend *p, u32 *err) { /* as pend_step, with g_pm held */
+    Pipe *q = p->pipe->pipe;
+    *err = 0;
+    if (p->kind == OV_PIPE_CONNECT) { if (q->state == P_LISTEN) return pipe_accept(p->pipe, p, err); *err = q->state == P_OPEN ? 535 : 233; return true; }
+    if (q->state == P_LISTEN && !pipe_accept(p->pipe, p, err)) { *err = 536; return true; }
+    if (*err) return true;
+    if (q->state == P_OFF) { *err = 233; return true; }
+    for (;;) {
+        u64 left = p->b[0].n - p->done;
+        u8 *at = (u8 *)p->b[0].p + p->done;
+        if (!left) return true;
+        ssize_t r = p->kind == OV_PIPE_READ ? recv(p->fd, at, left, MSG_DONTWAIT) : send_now(p->fd, at, left);
+        if (r > 0) { p->done += (u64)r; if (p->kind == OV_PIPE_READ) return true; continue; }
+        if (!r) { *err = E_PIPE; return true; }
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == ENOBUFS) return false;
+        *err = errno == EPIPE || errno == ECONNRESET || errno == ENOTCONN ? (p->kind == OV_PIPE_READ ? E_PIPE : 232) : err_of(errno);
+        return true;
+    }
+}
+static Obj *pipe_get(Cpu *c, u64 h, bool server) { /* to be given back with obj_drop */
+    pthread_mutex_lock(&g_lock);
+    Obj *o = h_raw(h);
+    if (o && o->type == T_FILE && o->pipe) o->refs++; else o = NULL;
+    pthread_mutex_unlock(&g_lock);
+    if (!o) { set_err(c, E_HANDLE); return NULL; }
+    if (server && !o->pipe->server) { obj_drop(o); set_err(c, E_FUNC); return NULL; }
+    return o;
+}
+static void obj_drop(Obj *o) { pthread_mutex_lock(&g_lock); bool last = --o->refs <= 0; pthread_mutex_unlock(&g_lock); if (last) obj_free(o); }
+/* A call without OVERLAPPED, or on a handle that was not opened for it, waits here for its end. */
+static u64 pipe_run(Cpu *c, Obj *o, int kind, u64 buf, u32 n, u64 count, u64 ov) {
+    u64 own[4] = {0, 0, 0, 1}, at = ov ? ov : (u64)own, ev = ((u64 *)at)[3] & ~1ull;
+    u32 was = get_err(c);
+    if (ev) { pthread_mutex_lock(&g_lock); Obj *e = h_raw(ev); if (e && e->type == T_EVENT) event_set(e, false); pthread_mutex_unlock(&g_lock); }
+    WBuf b = {n, 0, buf};
+    Pend *k = pend_new(kind, o->fd, at);
+    k->pipe = o;
+    pend_bufs(k, (u64)&b, 1);
+    if (!pend_start(c, k, count)) return 1;
+    if (get_err(c) != 997 || (ov && o->pipe->overlapped)) return 0;
+    if (!ov_result(c, at, count, true)) return 0;
+    set_err(c, was);
+    return 1;
+}
+static u64 pipe_io(Cpu *c, u64 h, bool wr, u64 buf, u32 n, u64 count, u64 ov) {
+    Obj *o = pipe_get(c, h, false);
+    if (!o) return 0;
+    u64 r = o->pipe->access & (wr ? 2 : 1) ? pipe_run(c, o, wr ? OV_PIPE_WRITE : OV_PIPE_READ, buf, n, count, ov) : fail(c, E_ACCESS);
+    obj_drop(o);
+    return r;
+}
+static void pipe_free(Obj *o) { /* obj_free closes the socket itself */
+    Pipe *q = o->pipe;
+    if (q->server) {
+        int l = ipc_lock(0);
+        if (l >= 0) ipc_drop(q->file);
+        close(q->mark);
+        if (l >= 0) ipc_unlock(l);
+    }
+    pend_end(o->fd, 0, CANCELLED);
+    if (o->fd < 65536) memset(&g_ties[o->fd], 0, sizeof *g_ties);
+    free(q);
+}
+static const char *pipe_name(const char *w) { /* what follows \\.\pipe\, or NULL */
+    if (!w || (strncasecmp(w, "\\\\.\\pipe\\", 9) && strncasecmp(w, "\\\\?\\pipe\\", 9)) || !w[9]) return NULL;
+    return str_units(true, w) <= 257 ? w + 9 : NULL;
+}
+/* Looks at instance k of a pipe, with ipc_lock held: its open file and what its server wrote there, or -1. */
+static int pipe_look(const char *base, int k, char file[72], PipeInfo *i) {
+    snprintf(file, 72, "%s.%d", base, k);
+    int fd = ipc_peek(file);
+    if (fd >= 0 && (pread(fd, i, sizeof *i, 0) != sizeof *i || i->magic != IPC_MAGIC || i->sdn > PIPE_SD_MAX)) { close(fd); return -1; }
+    return fd;
+}
+/* The descriptor that a server gives its pipe, as one self-relative block. The pipe carries it to the clients. */
+static u32 pipe_sd(u64 attr, u8 **sd, u32 *n) {
+    u32 e = sd_from_attr(attr, sd);
+    if (e) return e;
+    Sd d;
+    if (!*sd) {
+        u8 own[SID_MAX], grp[SID_MAX];
+        sid_user(own); sid_group(grp);
+        d = (Sd){.part = {own, grp}};
+        *sd = sd_pack(&d);
+    }
+    if (!sd_open(*sd, &d) || (*n = sd_size(&d)) > PIPE_SD_MAX) { free(*sd); return E_BADSD; }
+    return 0;
+}
+static u64 pipe_add(int fd, const Pipe *q, bool inherit, u8 *sd) {
+    Obj *o = obj_new(T_FILE);
+    o->fd = fd; o->inherit = inherit; o->sd = sd;
+    o->pipe = need(malloc(sizeof *q));
+    *o->pipe = *q;
+    return h_add(o);
+}
+AW(CreateNamedPipe) {
+    const char *name = pipe_name(str_in(c, W, A(0)));
+    u32 mode = U(1), type = U(2), sdn, e;
+    i32 inherit = 0;
+    Pipe q = {.server = true, .overlapped = mode & 0x40000000, .access = mode & 3, .mark = -1};
+    char base[40], file[72];
+    u8 *sd;
+    if (!name) { fail(c, E_NAME); return ~0ull; }
+    if (!(mode & 3) || !U(3) || U(3) > 255 || (type & 6) == 2 || type & ~15u) { fail(c, E_PARAM); return ~0ull; }
+    if (type & 5) { fail(c, E_UNSUP); return ~0ull; } /* messages, and calls that never wait */
+    if ((e = pipe_sd(A(7), &sd, &sdn))) { fail(c, e); return ~0ull; }
+    if (A(7)) memcpy(&inherit, P(u8, 7) + 16, 4);
+    q.i = (PipeInfo){.magic = IPC_MAGIC, .pid = (u32)getpid(), .access = mode & 3, .type = type & 4, .max = U(3), .out = U(4), .in = U(5), .ms = U(6) ? U(6) : 50, .sdn = sdn};
+    ipc_name(base, 'p', name);
+    int l = ipc_lock(0), at = -1, s = -1;
+    u32 n = 0;
+    if (l < 0) { free(sd); fail_errno(c); return ~0ull; }
+    for (int k = 0; k < 255; k++) {
+        PipeInfo i;
+        int fd = pipe_look(base, k, file, &i);
+        if (fd < 0) { if (at < 0) at = k; continue; }
+        close(fd);
+        if (!n++) q.i.max = i.max;
+        if (i.access != q.i.access) e = E_ACCESS;
+    }
+    if (n && mode & 0x80000) e = E_ACCESS; /* FILE_FLAG_FIRST_PIPE_INSTANCE */
+    if (!e && (at < 0 || (n && n >= q.i.max))) e = 231;
+    if (!e) {
+        snprintf(q.file, sizeof q.file, "%s.%d", base, at);
+        q.mark = openat(g_ipc_dir, q.file, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (q.mark < 0 || flock(q.mark, LOCK_EX | LOCK_NB) || pwrite(q.mark, &q.i, sizeof q.i, 0) != sizeof q.i || pwrite(q.mark, sd, sdn, sizeof q.i) != (ssize_t)sdn || (s = pipe_listen(&q)) < 0) {
+            e = err_of(errno);
+            if (q.mark >= 0) { ipc_drop(q.file); close(q.mark); }
+        }
+    }
+    ipc_unlock(l);
+    if (e) { free(sd); fail(c, e); return ~0ull; }
+    set_err(c, 0);
+    return pipe_add(s, &q, inherit, sd);
+}
+static u64 pipe_open(Cpu *c, const char *w, u32 acc, u32 disp, u32 fl) { /* CreateFile */
+    const char *name = pipe_name(w);
+    Pipe q = {.overlapped = fl & 0x40000000, .state = P_OPEN, .mark = -1, .access = (acc & 0x90000001u ? 1 : 0) | (acc & 0x50000006u ? 2 : 0)};
+    char base[40];
+    u32 e = E_NOFILE;
+    u8 *sd = NULL;
+    int s = -1;
+    if (!name) { fail(c, E_NAME); return ~0ull; }
+    if (disp != 3 && disp != 4) { fail(c, E_PARAM); return ~0ull; }
+    ipc_name(base, 'p', name);
+    int l = ipc_lock(0);
+    if (l < 0) { fail_errno(c); return ~0ull; }
+    for (int k = 0; k < 255 && s < 0; k++) {
+        int fd = pipe_look(base, k, q.file, &q.i);
+        if (fd < 0) continue;
+        e = 231; /* all instances are busy, unless this one is not */
+        if ((q.access & 1 && !(q.i.access & 2)) || (q.access & 2 && !(q.i.access & 1))) { close(fd); e = E_ACCESS; break; }
+        s = pipe_socket(q.i.in, q.i.out);
+        if (s < 0) { e = err_of(errno); close(fd); break; }
+        if (pipe_at(s, q.file, true)) {
+            if (errno != ENOENT && errno != ECONNREFUSED) { e = err_of(errno); k = 255; }
+            close(s); s = -1;
+        } else {
+            char t[80];
+            snprintf(t, sizeof t, "%s.s", q.file);
+            unlinkat(g_ipc_dir, t, 0);
+            if (q.i.sdn && pread(fd, sd = need(malloc(q.i.sdn)), q.i.sdn, sizeof q.i) != (ssize_t)q.i.sdn) e = E_ACCESS;
+            else e = peer_is_me(s) && ipc_sd_valid(sd, q.i.sdn) ? 0 : E_ACCESS;
+            if (e) { close(s); s = -1; k = 255; }
+        }
+        close(fd);
+    }
+    ipc_unlock(l);
+    if (e) { free(sd); fail(c, e); return ~0ull; }
+    set_err(c, 0);
+    return pipe_add(s, &q, false, sd);
+}
+API(ConnectNamedPipe) {
+    Obj *o = pipe_get(c, A(0), true);
+    if (!o) return 0;
+    Pipe *q = o->pipe;
+    u32 e = 0;
+    int l = -1;
+    pthread_mutex_lock(&g_pm);
+    bool off = q->state == P_OFF;
+    pthread_mutex_unlock(&g_pm);
+    if (off && (l = ipc_lock(0)) < 0) e = err_of(errno);
+    pthread_mutex_lock(&g_pm);
+    if (l >= 0 && q->state == P_OFF) {
+        int s = pipe_listen(q);
+        if (s < 0) e = err_of(errno); else { put_fd(s, o->fd); q->state = P_LISTEN; }
+    }
+    if (!e && q->state == P_OPEN) {
+        struct pollfd p = {o->fd, POLLIN, 0};
+        e = poll(&p, 1, 0) > 0 && p.revents & POLLHUP ? 232 : 535;
+    } else if (!e && pipe_accept(o, NULL, &e) && !e) e = 535; /* it was faster than this call */
+    pthread_mutex_unlock(&g_pm);
+    if (l >= 0) ipc_unlock(l);
+    u64 r = e ? fail(c, e) : pipe_run(c, o, OV_PIPE_CONNECT, 0, 0, 0, A(1));
+    obj_drop(o);
+    return r;
+}
+API(DisconnectNamedPipe) {
+    Obj *o = pipe_get(c, A(0), true);
+    if (!o) return 0;
+    Pipe *q = o->pipe;
+    u32 e = 0;
+    int s = pipe_socket(0, 0), l = ipc_lock(0);
+    if (s < 0 || l < 0) e = err_of(errno);
+    pthread_mutex_lock(&g_pm);
+    if (!e && q->state == P_OFF) e = 233;
+    if (!e) {
+        char t[80];
+        snprintf(t, sizeof t, "%s.s", q->file);
+        unlinkat(g_ipc_dir, t, 0);
+        if (q->state == P_OPEN) shutdown(o->fd, SHUT_RDWR);
+        put_fd(s, o->fd);
+        s = -1;
+        q->state = P_OFF;
+        pend_end_locked(o->fd, 0, nt_of(233)); /* before another thread can listen again */
+    }
+    pthread_mutex_unlock(&g_pm);
+    if (l >= 0) ipc_unlock(l);
+    if (s >= 0) close(s);
+    obj_drop(o);
+    return e ? fail(c, e) : 1;
+}
+AW(WaitNamedPipe) {
+    const char *name = pipe_name(str_in(c, W, A(0)));
+    char base[40], file[72], t[80];
+    u32 ms = U(1);
+    if (!name) return fail(c, E_NAME);
+    ipc_name(base, 'p', name);
+    for (u64 from = now_ns();; usleep(10000)) {
+        PipeInfo i;
+        bool any = false, idle = false;
+        int l = ipc_lock(0);
+        if (l < 0) return fail_errno(c);
+        for (int k = 0; k < 255 && !idle; k++) {
+            int fd = pipe_look(base, k, file, &i);
+            if (fd < 0) continue;
+            close(fd);
+            if (!any && !ms) ms = i.ms;
+            any = true;
+            snprintf(t, sizeof t, "%s.s", file);
+            idle = !faccessat(g_ipc_dir, t, F_OK, 0);
+        }
+        ipc_unlock(l);
+        if (!any) return fail(c, E_NOFILE);
+        if (idle) return 1;
+        if (ms != 0xffffffff && now_ns() - from >= ms * 1000000ull) return fail(c, 121);
+    }
+}
+static u64 pipe_peek(Cpu *c, u64 h, u64 buf, u32 n, u64 got, u64 avail, u64 left) {
+    Obj *o = pipe_get(c, h, false);
+    if (!o) return 0;
+    u32 e = 0;
+    int all = 0;
+    ssize_t r = 0;
+    pthread_mutex_lock(&g_pm);
+    if (!(o->pipe->access & 1)) e = E_ACCESS;
+    else if (o->pipe->state == P_LISTEN && !pipe_accept(o, NULL, &e)) e = 536;
+    else if (!e && o->pipe->state == P_OFF) e = 233;
+    if (!e) {
+        struct pollfd p = {o->fd, POLLIN, 0};
+        bool hup = poll(&p, 1, 0) > 0 && p.revents & POLLHUP; /* before the count: nothing comes after it */
+        if (ioctl(o->fd, FIONREAD, &all)) e = err_of(errno);
+        else if (!all && hup) e = E_PIPE;
+        else if (all && buf && n && (r = recv(o->fd, (void *)buf, n, MSG_PEEK | MSG_DONTWAIT)) < 0) e = err_of(errno);
+    }
+    pthread_mutex_unlock(&g_pm);
+    obj_drop(o);
+    if (e) return fail(c, e);
+    if (got) *(u32 *)got = (u32)r;
+    if (avail) *(u32 *)avail = (u32)all;
+    if (left) *(u32 *)left = 0; /* only messages have a rest */
+    return 1;
+}
+API(GetNamedPipeInfo) {
+    Obj *o = pipe_get(c, A(0), false);
+    if (!o) return 0;
+    PipeInfo i = o->pipe->i;
+    PUT(u32, 1, i.type | o->pipe->server); PUT(u32, 2, i.out); PUT(u32, 3, i.in); PUT(u32, 4, i.max);
+    obj_drop(o);
+    return 1;
+}
+API(SetNamedPipeHandleState) { /* only bytes and calls that wait, so there is nothing to change */
+    Obj *o = pipe_get(c, A(0), false);
+    if (!o) return 0;
+    obj_drop(o);
+    if (A(1) && *P(u32, 1)) return fail(c, *P(u32, 1) == 1 ? E_UNSUP : E_PARAM);
+    return A(2) || A(3) ? fail(c, E_PARAM) : 1;
+}
+static u64 pipe_pid(Cpu *c, bool server) { /* which program is at that end */
+    Obj *o = pipe_get(c, A(0), false);
+    if (!o) return 0;
+    u32 pid = o->pipe->server == server ? (u32)getpid() : o->pipe->state != P_OPEN ? 0 : peer_pid(o->fd);
+    obj_drop(o);
+    if (!pid) return fail(c, 233);
+    PUT(u32, 1, pid);
+    return 1;
+}
+API(GetNamedPipeServerProcessId) { return pipe_pid(c, true); }
+API(GetNamedPipeClientProcessId) { return pipe_pid(c, false); }
+/* The host ends every lock with the program; its files go here. If somebody is busy with the folder, the next program tidies up. */
+static void ipc_end(void) {
+    if (g_ipc_dir < 0 || pthread_mutex_trylock(&g_lock)) return;
+    int l = ipc_lock(LOCK_NB);
+    for (u32 i = 0; l >= 0 && i < g_hn; i++) {
+        Obj *o = g_h[i];
+        if (!o) continue;
+        if (o->type == T_FILE && o->pipe && o->pipe->server) ipc_drop(o->pipe->file);
+        if (o->shared && !flock(o->shared->fd, LOCK_EX | LOCK_NB)) ipc_drop(o->shared->file);
+    }
+    if (l >= 0) ipc_unlock(l);
+    pthread_mutex_unlock(&g_lock);
+}
 
 /* ==== JSON, for the settings handed over at start and for the registry file ==== */
 typedef struct J { char t; char *s, *k; double n; bool b; struct J *kid, *next; } J; /* t: n l(ist) o(bject) s b z */
@@ -5186,7 +5891,8 @@ static i32 g_mouse[2];
 typedef struct Class { char *name; u64 proc, brush, cursor, icon, inst, menu; u32 style, extra, atom, cextra; bool ctl; struct Class *next; } Class;
 static Class *g_classes;
 static Queue *queue(Cpu *c) { if (!c->user) c->user = need(calloc(1, sizeof(Queue))); return c->user; }
-static bool post(Cpu *owner, Msg m) { pthread_mutex_lock(&g_ul); Queue *q = queue(owner); bool ok = q->n < 1024; if (ok) { m.time = (u32)(now_ns() / 1000000); m.x = g_mouse[0]; m.y = g_mouse[1]; q->q[(q->at + q->n++) % 1024] = m; } pthread_cond_broadcast(&g_uc); pthread_mutex_unlock(&g_ul); return ok; }
+static bool post_held(Cpu *owner, Msg m) { Queue *q = queue(owner); bool ok = q->n < 1024; if (ok) { m.time = (u32)(now_ns() / 1000000); m.x = g_mouse[0]; m.y = g_mouse[1]; q->q[(q->at + q->n++) % 1024] = m; } pthread_cond_broadcast(&g_uc); return ok; } /* under g_ul */
+static bool post(Cpu *owner, Msg m) { pthread_mutex_lock(&g_ul); bool ok = post_held(owner, m); pthread_mutex_unlock(&g_ul); return ok; }
 static u64 call_proc(Cpu *c, u64 proc, u64 h, u32 m, u64 w, u64 l) { return PS_CALL(c, proc, h, m, w, l); }
 static u64 send_msg(Cpu *c, Wnd *w, u32 m, u64 wp, u64 lp) {
     if (!w) return 0;
@@ -5223,7 +5929,7 @@ static int next_msg(Cpu *c, Msg *o, Wnd *only, u32 lo, u32 hi, bool take, bool w
             if (take) { for (u32 k = i; k + 1 < q->n; k++) q->q[(q->at + k) % 1024] = q->q[(q->at + k + 1) % 1024]; q->n--; }
             pthread_mutex_unlock(&g_ul);
             *o = m;
-            return 1;
+            return m.m != 0x12; /* WM_QUIT can be posted too */
         }
         if (q->quit) { if (take) q->quit = false; pthread_mutex_unlock(&g_ul); *o = (Msg){.m = 0x12, .w = (u64)(u32)q->code}; return 0; }
         pthread_mutex_unlock(&g_ul);
@@ -5248,16 +5954,25 @@ ALIAS(GetMessageA, GetMessageW)
 API(PeekMessageW) { int r = next_msg(c, P(Msg, 0), A(1) && A(1) < ~0ull - 1 ? wnd(A(1)) : NULL, U(2), U(3), U(4) & 1, false); if (r < 0 && (U(4) & 1)) sched_yield(); return r >= 0; }
 ALIAS(PeekMessageA, PeekMessageW)
 API(WaitMessage) { Msg m; next_msg(c, &m, NULL, 0, 0, false, true); return 1; }
-API(MsgWaitForMultipleObjects) { u32 n = U(0); u64 end = U(3) == 0xffffffff ? ~0ull : now_ns() + U(3) * 1000000ull; for (;;) { Msg m; for (u32 i = 0; i < n; i++) { Obj *o = h_get(c, P(u64, 1)[i], 0); if (o && wait_objs(c, &o, 1, false, 0) == 0) return i; } if (next_msg(c, &m, NULL, 0, 0, false, false) >= 0) return n; if (now_ns() >= end) return 258; usleep(1000); } }
+API(MsgWaitForMultipleObjects) { u32 n = U(0); u64 end = U(3) == 0xffffffff ? ~0ull : now_ns() + U(3) * 1000000ull; for (;;) { Msg m; for (u32 i = 0; i < n; i++) { Obj *o = h_get(c, P(u64, 1)[i], 0); u32 r = o ? wait_objs(c, &o, 1, false, 0) : 258; if (r != 258) return i | r; } if (next_msg(c, &m, NULL, 0, 0, false, false) >= 0) return n; if (now_ns() >= end) return 258; usleep(1000); } }
 API(MsgWaitForMultipleObjectsEx) { u64 ms = U(2); c->r[R9] = ms; return api_MsgWaitForMultipleObjects(c); }
 API(TranslateMessage) { return P(Msg, 0)->m == 0x100; }
-API(DispatchMessageW) { Msg *m = P(Msg, 0); if (m->m == 0x113 && m->l) { PS_CALL(c, m->l, m->h, 0x113, m->w, m->time); return 0; } Wnd *w = wnd(m->h); return w ? call_proc(c, w->proc, w->h, m->m, m->w, m->l) : 0; }
+static u64 dispatch(Cpu *c, const Msg *m) { if (m->m == 0x113 && m->l) { PS_CALL(c, m->l, m->h, 0x113, m->w, m->time); return 0; } Wnd *w = wnd(m->h); return w ? call_proc(c, w->proc, w->h, m->m, m->w, m->l) : 0; }
+API(DispatchMessageW) { return dispatch(c, P(Msg, 0)); }
 ALIAS(DispatchMessageA, DispatchMessageW)
 CONST(LoadAcceleratorsW, 0) CONST(IsDialogMessageW, 0) CONST(IsDialogMessageA, 0) CONST(GetQueueStatus, 0) CONST(GetMessageTime, 0) CONST(GetMessagePos, 0) CONST(GetMessageExtraInfo, 0)
 API(PostQuitMessage) { Queue *q = queue(c); pthread_mutex_lock(&g_ul); q->quit = true; q->code = I(0); pthread_cond_broadcast(&g_uc); pthread_mutex_unlock(&g_ul); return 0; }
 API(PostMessageW) { u64 h = A(0); if (!h) return post(c, (Msg){.m = U(1), .w = A(2), .l = A(3)}); if ((u32)h == 0xffff) { for (int i = 0; i < MAXW; i++) if (g_wnd[i] && !g_wnd[i]->dead && !g_wnd[i]->parent && !msg_only(g_wnd[i])) post(g_wnd[i]->owner, (Msg){.h = g_wnd[i]->h, .m = U(1), .w = A(2), .l = A(3)}); return 1; } Wnd *w = wnd(h); return w ? post(w->owner, (Msg){.h = h, .m = U(1), .w = A(2), .l = A(3)}) : fail(c, 1400); }
 ALIAS(PostMessageA, PostMessageW)
-API(PostThreadMessageW) { u32 id = U(0); if (id == tid(c)) return post(c, (Msg){.m = U(1), .w = A(2), .l = A(3)}); for (u32 i = 0; i < g_hn; i++) { Obj *o = g_h[i]; if (o && o->type == T_THREAD && o->id == id && o->cpu) return post(o->cpu, (Msg){.m = U(1), .w = A(2), .l = A(3)}); } return fail(c, 1444); }
+API(PostThreadMessageW) { /* the thread cannot end while g_lock is held */
+    u32 id = U(0);
+    pthread_mutex_lock(&g_lock);
+    Obj *o = g_running;
+    while (o && o->id != id) o = o->next;
+    bool ok = o && post(o->cpu, (Msg){.m = U(1), .w = A(2), .l = A(3)});
+    pthread_mutex_unlock(&g_lock);
+    return o ? ok : fail(c, 1444);
+}
 API(SendMessageW) { Wnd *w = wnd(A(0)); return w ? send_msg(c, w, U(1), A(2), A(3)) : fail(c, 1400); }
 ALIAS(SendMessageA, SendMessageW) ALIAS(SendNotifyMessageW, SendMessageW)
 API(SendMessageTimeoutW) { Wnd *w = wnd(A(0)); if (!w) return 0; u64 r = send_msg(c, w, U(1), A(2), A(3)); PUT(u64, 6, r); return 1; }
@@ -5389,13 +6104,28 @@ static u64 create(Cpu *c, bool wide, u32 ex, u64 cn, u64 name, u32 style, int x,
     return h;
 }
 AW(CreateWindowEx) { return create(c, W, U(0), A(1), A(2), U(3), I(4), I(5), I(6), I(7), A(8), A(9), A(10), A(11)); }
+static Wnd *owner_of(Wnd *w) { if (w->parent) return NULL; Wnd *o = wnd(w->parent_h); while (o && o->parent) o = o->parent; return o; }
+static void unpost(Wnd *w) { /* its slot is used again, and the next window must not get what was meant for this one */
+    pthread_mutex_lock(&g_ul);
+    Queue *q = queue(w->owner);
+    u32 n = 0;
+    for (u32 i = 0; i < q->n; i++) { Msg m = q->q[(q->at + i) % 1024]; if (m.h != w->h) q->q[(q->at + n++) % 1024] = m; }
+    q->n = n;
+    pthread_mutex_unlock(&g_ul);
+}
 static void destroy(Cpu *c, Wnd *w) {
+    if (w->dead) return;
+    for (int i = 0; i < MAXW && !w->parent; i++) { Wnd *o = g_wnd[i]; if (!o || o->dead || o == w || owner_of(o) != w) continue; if (o->owner == c) destroy(c, o); } /* what it owns goes first */
     if (w->dead) return;
     if (!w->parent && w->shown && ps_opt.screenshot && !g_shot_done) { u64 v = w->h; (void)v; bool other = false; for (int i = 0; i < MAXW; i++) if (g_wnd[i] && g_wnd[i] != w && !g_wnd[i]->dead && !g_wnd[i]->parent && g_wnd[i]->shown) other = true; if (!other) snapshot(); }
     call_proc(c, w->proc, w->h, 2, 0, 0);
     for (int i = 0; i < MAXW; i++) if (g_wnd[i] && !g_wnd[i]->dead && g_wnd[i]->parent == w) destroy(c, g_wnd[i]);
     call_proc(c, w->proc, w->h, 0x82, 0, 0);
+    pthread_mutex_lock(&g_ul); /* a dialog of another thread looks for itself, but only once its owner is gone; until its own end needs this lock, its thread is there */
     w->dead = true;
+    for (int i = 0; i < MAXW && !w->parent; i++) { Wnd *o = g_wnd[i]; if (o && !o->dead && !o->parent && o->parent_h == w->h && o->owner && o->owner != c) post_held(o->owner, (Msg){0}); }
+    pthread_mutex_unlock(&g_ul);
+    if (w->owner == c) unpost(w);
     for (int i = 0; i < 64; i++) if (g_timers[i].used && g_timers[i].h == w->h) g_timers[i].used = false;
     if (g_focus == w->h) g_focus = 0;
     if (g_capture == w->h) g_capture = 0;
@@ -5572,7 +6302,8 @@ API(SetClassLongPtrW) { Wnd *w = wnd(A(0)); if (w && I(1) == -10) { u64 o = w->c
 API(IsWindow) { return wnd(A(0)) != NULL; }
 API(IsWindowVisible) { Wnd *w = wnd(A(0)); return w && visible(w); }
 API(IsWindowEnabled) { Wnd *w = wnd(A(0)); return w && !(w->style & 0x08000000); }
-API(EnableWindow) { Wnd *w = wnd(A(0)); if (!w) return 0; bool was = w->style & 0x08000000; w->style = I(1) ? w->style & ~0x08000000u : w->style | 0x08000000; mark(w, false); return was; }
+static bool enable(Cpu *c, Wnd *w, bool on) { bool was = w->style & 0x08000000; w->style = on ? w->style & ~0x08000000u : w->style | 0x08000000; if (!on && g_capture == w->h) g_capture = 0; mark(w, false); if (was == on) send_msg(c, w, 0x0A, on, 0); return was; }
+API(EnableWindow) { Wnd *w = wnd(A(0)); return w && enable(c, w, I(1)); }
 CONST(SetForegroundWindow, 1) CONST(BringWindowToTop, 1) CONST(FlashWindowEx, 1) CONST(SetLayeredWindowAttributes, 1) CONST(DragAcceptFiles, 0) CONST(ScrollWindowEx, 1) CONST(SetScrollInfo, 0) CONST(GetScrollInfo, 0) CONST(SetWindowRgn, 1) CONST(DrawEdge, 1) CONST(DrawFocusRect, 1) CONST(DrawFrameControl, 1)
 API(GetParent) { Wnd *w = wnd(A(0)); return w ? w->parent ? w->parent->h : wnd(w->parent_h) ? w->parent_h : 0 : 0; }
 API(IsIconic) { Wnd *w = wnd(A(0)); return w && w->state == 1; }
@@ -5597,7 +6328,6 @@ API(SetWindowPlacement) {
     if (!w->dead) show_cmd(c, w, (u32)p[2]);
     return 1;
 }
-static Wnd *owner_of(Wnd *w) { if (w->parent) return NULL; Wnd *o = wnd(w->parent_h); while (o && o->parent) o = o->parent; return o; }
 API(GetWindow) { /* siblings in the order EnumWindows and EnumChildWindows give them */
     Wnd *w = wnd(A(0)), *o;
     u32 k = U(1);
@@ -5630,7 +6360,9 @@ API(EnumChildWindows) { Wnd *p = wnd(A(0)); u64 f = A(1), l = A(2); for (int i =
 API(EnumWindows) { u64 f = A(0), l = A(1); for (int i = 0; i < MAXW; i++) { Wnd *w = g_wnd[i]; if (w && !w->dead && !w->parent && !msg_only(w) && !(u32)PS_CALL(c, f, w->h, l)) return 0; } return 1; }
 API(GetWindowThreadProcessId) { Wnd *w = wnd(A(0)); PUT(u32, 1, getpid()); return w ? w->owner_tid : 0; }
 API(GetDesktopWindow) { (void)c; return 0x100; }
-API(SetFocus) { u64 o = g_focus, n = A(0); Wnd *a = wnd(o), *b = wnd(n); if (o == n) return o; g_focus = n; if (a) { send_msg(c, a, 8, n, 0); mark(a, false); } if (b) { send_msg(c, b, 7, o, 0); mark(b, false); } return o; }
+static void tell(Cpu *c, Wnd *w, u32 m, u64 wp, u64 lp) { if (w->owner == c) send_msg(c, w, m, wp, lp); else post(w->owner, (Msg){.h = w->h, .m = m, .w = wp, .l = lp}); } /* never waits for another thread */
+static u64 focus_to(Cpu *c, u64 n) { u64 o = g_focus; Wnd *a = wnd(o), *b = wnd(n); if (o == n) return o; g_focus = n; if (a) { tell(c, a, 8, n, 0); mark(a, false); } if (b) { tell(c, b, 7, o, 0); mark(b, false); } return o; }
+API(SetFocus) { return focus_to(c, A(0)); }
 API(GetFocus) { (void)c; return g_focus; }
 API(GetActiveWindow) { (void)c; return wnd(g_active) ? g_active : 0; }
 ALIAS(GetForegroundWindow, GetActiveWindow)
@@ -5742,12 +6474,65 @@ API(GetSubMenu) { Menu *m = menu(A(0)); return m && U(1) < (u32)m->n ? m->it[U(1
 API(SetMenu) { Wnd *w = wnd(A(0)); if (!w) return 0; w->menu = A(1); size_msgs(c, w, false, true); return 1; }
 API(GetMenu) { Wnd *w = wnd(A(0)); return w && !w->parent ? w->menu : 0; }
 CONST(GetSystemMenu, 0) CONST(TrackPopupMenu, 0) CONST(TrackPopupMenuEx, 0) CONST(EnableMenuItem, 0) CONST(CheckMenuItem, 0) CONST(CheckMenuRadioItem, 1) CONST(DrawMenuBar, 1) CONST(LoadMenuW, 0) CONST(LoadMenuA, 0) CONST(SetMenuItemInfoW, 1) CONST(ModifyMenuW, 1) CONST(DeleteMenu, 1) CONST(InsertMenuW, 1)
+/* A headless message box is still a window to the calling program. Give
+ * other threads a chance to read and dismiss it; in unattended runs retain
+ * the previous default response rather than hanging on a modal dialog. */
+static const u8 box_ids[][3] = {{1},{1,2},{3,4,5},{6,7,2},{6,7},{4,2},{2,10,11}};
+typedef struct Box { struct Box *prev; u64 h; u32 kind, reply; } Box;
+static _Thread_local Box *t_box;
+static u64 box_proc(Cpu *c) {
+    u64 h = A(0);
+    Box *box = t_box;
+    while (box && box->h != h) box = box->prev;
+    if (box && (U(1) == 0x111 || U(1) == 0x10)) {
+        u32 id = U(1) == 0x10 ? (box->kind ? 2 : 1) : (u16)A(2);
+        for (int i = 0; !box->reply && i < 3 && box_ids[box->kind][i]; i++) {
+            if (box_ids[box->kind][i] == id) box->reply = id;
+        }
+        return 0;
+    }
+    return def_proc(c, h, U(1), A(2), A(3), true);
+}
+static u64 message_box(Cpu *c, u64 owner, const char *title, const char *text, u32 kind, u32 fallback) {
+    static const u16 *const labels[] = {NULL, u"OK", u"Cancel", u"Abort", u"Retry", u"Ignore", u"Yes", u"No", NULL, NULL, u"Try Again", u"Continue"};
+    if (kind >= sizeof box_ids / sizeof box_ids[0] || atomic_load(&g_threads) <= 1) return fallback;
+    u64 active = g_active, focus = g_focus;
+    u16 *cap = wide_dup(title), *body = wide_dup(text);
+    u64 h = create(c, true, 1, (u64)u"#32770", (u64)cap, 0x80C80000, 80, 80, 440, 180, owner, 0, 0, 0);
+    Wnd *d = wnd(h);
+    if (d) {
+        Box box = {.prev = t_box, .h = h, .kind = kind};
+        t_box = &box;
+        d->proc = ps_thunk_fn(box_proc);
+        create(c, true, 0, (u64)u"STATIC", (u64)body, 0x50000000, 14, 12, 396, 82, h, 0xffff, 0, 0);
+        for (int i = 0; i < 3 && box_ids[kind][i]; i++) {
+            u32 id = box_ids[kind][i];
+            create(c, true, 0, (u64)u"BUTTON", (u64)labels[id], 0x50010000, 132 + i * 94, 98, 88, 28, h, id, 0, 0);
+        }
+        show(c, d, true);
+        u64 until = now_ns() + 1000000000ull;
+        while (!box.reply && !d->dead && now_ns() < until) {
+            Msg m;
+            int r = next_msg(c, &m, NULL, 0, 0, true, false);
+            if (r < 0) { usleep(1000); continue; }
+            if (!r) { Queue *q = queue(c); pthread_mutex_lock(&g_ul); q->quit = true; q->code = (i32)m.w; pthread_mutex_unlock(&g_ul); break; }
+            dispatch(c, &m);
+        }
+        if (box.reply) fallback = box.reply;
+        t_box = box.prev;
+        if (!d->dead) destroy(c, d);
+        g_active = wnd(active) ? active : 0;
+        g_focus = wnd(focus) ? focus : 0;
+    }
+    free(cap); free(body);
+    return fallback;
+}
 AW(MessageBox) {
     char *t = str_in(c, W, A(1)), *k = str_in(c, W, A(2));
     if (ps_opt.gui) return (u64)ps_gui_message_box(t ? t : "", k ? k : "Error", U(3));
     fprintf(stderr, "[%s] %s\n", k ? k : "Error", t ? t : "");
     u32 b = U(3) & 15;
-    return b == 3 || b == 4 ? 6 : b == 2 ? 3 : b == 5 ? 2 : 1;
+    return message_box(c, A(0), k ? k : "Error", t ? t : "", b, b == 3 || b == 4 ? 6 : b == 2 ? 3 : b == 5 || b == 6 ? 2 : 1);
 }
 ALIAS(MessageBoxExW, MessageBoxW)
 API(IntersectRect) { i32 *o = P(i32, 0), *a = P(i32, 1), *b = P(i32, 2), r[4] = {a[0] > b[0] ? a[0] : b[0], a[1] > b[1] ? a[1] : b[1], a[2] < b[2] ? a[2] : b[2], a[3] < b[3] ? a[3] : b[3]}; bool k = r[0] < r[2] && r[1] < r[3]; if (!k) memset(r, 0, 16); memcpy(o, r, 16); return k; }
@@ -5765,6 +6550,7 @@ API(DwmIsCompositionEnabled) { PUT(u32, 0, 1); return 0; }
 void ps_gui_event(u64 h, u32 m, u64 wp, u64 lp) { /* from the host's window: find the control it is meant for */
     Wnd *w = wnd(h);
     if (!w || !w->owner) return;
+    if (w->style & 0x08000000 && (m == 0x10 || (m >= 0x100 && m <= 0x109) || (m >= 0x200 && m <= 0x20E))) return; /* a dialog of it is open */
     if (m == 0x100 || m == 0x101) { u8 *k = &g_keys[wp & 255]; *k = m == 0x101 ? *k & 1 : *k & 0x80 ? *k : (u8)(0x80 | (*k ^ 1)); }
     if (m >= 0x200 && m <= 0x20E) {
         int x = (i16)lp, y = (i16)(lp >> 16), ox, oy;
@@ -5932,7 +6718,250 @@ API(SysFreeString) { if (A(0)) free(P(u8, 0) - 8); return 0; }
 API(SysStringLen) { return A(0) ? P(u32, 0)[-1] / 2 : 0; }
 API(VariantInit) { memset(P(void, 0), 0, 24); return 0; }
 API(VariantClear) { u16 *v = P(u16, 0); if (v[0] == 8 && ((u64 *)(void *)v)[1]) free((u8 *)((u64 *)(void *)v)[1] - 8); memset(v, 0, 24); return 0; }
-CONST(GetOpenFileNameW, 0) CONST(GetSaveFileNameW, 0) CONST(ChooseColorW, 0) CONST(ChooseFontW, 0) CONST(CommDlgExtendedError, 0)
+static _Thread_local u32 t_dlg_err;
+CONST(GetSaveFileNameW, (t_dlg_err = 0)) CONST(ChooseColorW, (t_dlg_err = 0)) CONST(ChooseFontW, (t_dlg_err = 0)) CONST(CommDlgExtendedError, t_dlg_err)
+/* The dialog that asks for a file to open: a window of the program like any other, with the control numbers of dlgs.h. It waits until
+ * it is answered, chooses nothing by itself and lists only the folder it shows. */
+enum { D_OK = 1, D_CANCEL = 2, D_NOTE = 0x440, D_FOLDER = 0x441, D_LIST = 0x460, D_KIND = 0x470, D_NAME = 0x480 };
+enum { OFN_NOCHDIR = 8, OFN_HOOKS = 0x20 | 0x40 | 0x80, OFN_NOCHECK = 0x100, OFN_MULTI = 0x200, OFN_OTHEREXT = 0x400, OFN_PATHMUST = 0x800, OFN_FILEMUST = 0x1000, OFN_ASKNEW = 0x2000 };
+typedef struct OpenFile { u32 size, p0; u64 owner, inst, filter, custom; u32 ncustom, index; u64 file; u32 nfile, p1; u64 title; u32 ntitle, p2; u64 dir, caption; u32 flags; u16 name_at, ext_at; u64 defext; } OpenFile;
+typedef struct FileDlg { struct FileDlg *up; u64 h; OpenFile *o; u32 index; bool done; char *dir, *mask, *asked, *pick; } FileDlg;
+static _Thread_local FileDlg *t_dlg;
+static void set_str(char **p, const char *s) { char *n = s ? need(strdup(s)) : NULL; free(*p); *p = n; }
+static Wnd *dlg_item(FileDlg *f, u32 id) { for (int i = 0; i < MAXW; i++) { Wnd *w = g_wnd[i]; if (w && !w->dead && w->parent && w->parent->h == f->h && w->menu == id) return w; } return NULL; }
+static void dlg_say(Cpu *c, FileDlg *f, u32 id, const char *s) { u16 *t = wide_dup(s); send_msg(c, dlg_item(f, id), 0x0C, 0, (u64)t); free(t); }
+static void dlg_add(Cpu *c, Wnd *w, const char *s) { u16 *t = wide_dup(s); send_msg(c, w, 0x180, 0, (u64)t); free(t); }
+static void dlg_end(Cpu *c, FileDlg *f) { f->done = true; post(c, (Msg){0}); } /* the empty message wakes the loop */
+static bool is_folder(const char *host) { struct stat st; return host && !stat(host, &st) && S_ISDIR(st.st_mode); }
+static bool mask_fits(const char *mask, const char *name) {
+    for (const char *p = mask; *p;) {
+        char one[256];
+        size_t n = strcspn(p, ";"), k = n < sizeof one ? n : sizeof one - 1;
+        memcpy(one, p, k);
+        one[k] = 0;
+        for (p += n; *p == ';' || *p == ' '; p++) {}
+        if (!strcmp(one, "*.*") || glob(one, name)) return true;
+    }
+    return !*mask;
+}
+static int by_text(const void *a, const void *b) { return strcasecmp(*(char *const *)a, *(char *const *)b); }
+static void dlg_list(Cpu *c, FileDlg *f) { /* folders end with a backslash and come first */
+    Wnd *l = dlg_item(f, D_LIST);
+    char *host = need(strdup(host_path(c, f->dir))), **v[2] = {NULL, NULL};
+    size_t n[2] = {0, 0};
+    DIR *d = opendir(host);
+    for (struct dirent *e; d && (e = readdir(d));) {
+        char p[PATH_MAX], t[PATH_MAX];
+        struct stat st;
+        if (!strcmp(e->d_name, ".") || snprintf(p, sizeof p, "%s/%s", host, e->d_name) >= (int)sizeof p || stat(p, &st)) continue;
+        int k = !S_ISDIR(st.st_mode);
+        if (k && (!S_ISREG(st.st_mode) || !mask_fits(f->mask, e->d_name))) continue;
+        snprintf(t, sizeof t, "%s%s", e->d_name, k ? "" : "\\");
+        v[k] = need(realloc(v[k], (n[k] + 1) * sizeof *v[k]));
+        v[k][n[k]++] = need(strdup(t));
+    }
+    send_msg(c, l, 0x184, 0, 0);
+    for (int k = 0; k < 2; k++) { if (n[k]) qsort(v[k], n[k], sizeof *v[k], by_text); for (size_t i = 0; i < n[k]; i++) { dlg_add(c, l, v[k][i]); free(v[k][i]); } free(v[k]); }
+    dlg_say(c, f, D_FOLDER, f->dir);
+    dlg_say(c, f, D_NOTE, d ? "" : "This folder cannot be read.");
+    if (d) closedir(d);
+    free(host);
+}
+/* The nth pair (from 1) of a list of descriptions and patterns that an empty text ends. */
+static const u16 *filter_at(u64 list, u32 nth, bool pattern) {
+    const u16 *p = (const u16 *)list;
+    while (p && *p) {
+        const u16 *m = p + len16(p) + 1;
+        if (!--nth) return pattern ? m : p;
+        p = m + len16(m) + 1;
+    }
+    return NULL;
+}
+static bool name_ok(const char *s) { for (const char *p = s; *p; p++) if ((u8)*p < 32 || strchr("<>|\"", *p) || (*p == ':' && !(p == s + 1 && isalpha((u8)*s)))) return false; return true; }
+static void dlg_accept(Cpu *c, FileDlg *f) {
+    Wnd *edit = dlg_item(f, D_NAME);
+    if (!edit) return;
+    char *s = need(strdup(edit->text)), *t = s, *p;
+    size_t n = strlen(t);
+    struct stat st;
+    while (n && t[n - 1] == ' ') t[--n] = 0;
+    while (*t == ' ') { t++; n--; }
+    if (n > 1 && *t == '"' && t[n - 1] == '"') { t[n - 1] = 0; t++; }
+    if (!*t) { free(s); return; }
+    if (strpbrk(t, "*?") && !strpbrk(t, "\\/:")) { set_str(&f->mask, t); dlg_list(c, f); free(s); return; }
+    if (strpbrk(t, "*?") || (!(f->o->flags & OFN_NOCHECK) && !name_ok(t))) { dlg_say(c, f, D_NOTE, "This file name is not valid."); free(s); return; }
+    char *j = need(malloc(strlen(f->dir) + strlen(t) + 2));
+    if (t[0] && t[1] == ':') strcpy(j, t);
+    else if (*t == '\\' || *t == '/') sprintf(j, "%.*s%s", t[1] == '\\' || t[1] == '/' ? 0 : 2, f->dir, t);
+    else sprintf(j, "%s\\%s", f->dir, t);
+    free(s);
+    char *path = need(strdup(full_path(c, j)));
+    free(j);
+    bool there = !stat(host_path(c, path), &st);
+    if (there && S_ISDIR(st.st_mode)) { set_str(&f->dir, path); free(path); dlg_say(c, f, D_NAME, ""); dlg_list(c, f); return; }
+    char *ext = str_in(c, true, f->o->defext), *last = strrchr(path, '\\');
+    if (!there && ext && *ext && last && !strchr(last, '.')) {
+        path = need(realloc(path, strlen(path) + strlen(ext) + 2));
+        strcat(strcat(path, "."), ext);
+        there = !stat(host_path(c, path), &st);
+    }
+    const char *no = there && !S_ISREG(st.st_mode) ? "This is not a file." : NULL;
+    if (!there && f->o->flags & (OFN_FILEMUST | OFN_PATHMUST)) {
+        char *up = need(strdup(path));
+        if ((p = strrchr(up, '\\'))) p[1] = 0;
+        if (!is_folder(host_path(c, up))) no = "This folder does not exist.";
+        else if (f->o->flags & OFN_FILEMUST) no = "This file does not exist.";
+        free(up);
+    }
+    if (!no && !there && f->o->flags & OFN_ASKNEW && (!f->asked || strcmp(f->asked, path))) { set_str(&f->asked, path); no = "This file does not exist. Choose Open again to create it."; }
+    if (no) { dlg_say(c, f, D_NOTE, no); free(path); return; }
+    f->pick = path;
+    dlg_end(c, f);
+}
+static u64 dlg_proc(Cpu *c) {
+    u64 h = A(0), wp = A(2), lp = A(3);
+    u32 m = U(1);
+    FileDlg *f = t_dlg;
+    while (f && f->h != h) f = f->up;
+    if (f && !f->done) switch (m) {
+    case 0x10: dlg_end(c, f); return 0;
+    case 0x02: dlg_end(c, f); break;
+    case 0x111:
+        switch (wp & 0xffff) {
+        case D_OK: dlg_accept(c, f); break;
+        case D_CANCEL: dlg_end(c, f); break;
+        case D_LIST: { Wnd *l = dlg_item(f, D_LIST); if (wp >> 16 == 1 && l && l->sel > 0 && l->sel <= l->itemn) dlg_say(c, f, D_NAME, l->items[l->sel - 1]); break; }
+        case D_KIND: { Wnd *l = dlg_item(f, D_KIND); const u16 *k = wp >> 16 == 1 && l && l->sel > 0 ? filter_at(f->o->filter, (u32)l->sel, true) : NULL; if (k) { f->index = (u32)l->sel; set_str(&f->mask, str_in(c, true, (u64)k)); dlg_list(c, f); } break; }
+        }
+        return 0;
+    }
+    if (f && m == 0x02) { send_msg(c, dlg_item(f, D_LIST), 0x184, 0, 0); send_msg(c, dlg_item(f, D_KIND), 0x184, 0, 0); }
+    return f && f->done && (m == 0x10 || m == 0x111) ? 0 : def_proc(c, h, m, wp, lp, true);
+}
+static bool dlg_key(Cpu *c, FileDlg *f, const Msg *m) { /* Enter, Escape and Tab belong to the dialog, not to the control */
+    Wnd *w = wnd(m->h), *d = wnd(f->h), *at = wnd(g_focus);
+    if (m->m != 0x100 || !w || !d || (w != d && w->parent != d)) return false;
+    if (m->w == 27) send_msg(c, d, 0x111, D_CANCEL, 0);
+    else if (m->w == 13) send_msg(c, d, 0x111, at && at->parent == d && at->menu == D_CANCEL ? D_CANCEL : D_OK, 0);
+    else if (m->w == 9) {
+        static const u32 order[] = {D_NAME, D_KIND, D_OK, D_CANCEL, D_LIST};
+        int i = 0, step = g_keys[16] & 0x80 ? 4 : 1;
+        while (i < 5 && !(at && at->parent == d && at->menu == order[i])) i++;
+        Wnd *n = NULL;
+        for (int k = 0; k < 5 && !n; k++) { i = i == 5 ? 0 : (i + step) % 5; n = dlg_item(f, order[i]); }
+        if (n) focus_to(c, n->h);
+    } else return false;
+    return true;
+}
+static void activate(Cpu *c, Wnd *w, u64 focus) { /* moves activation, telling both windows */
+    Wnd *a = wnd(g_active);
+    if (a && a != w) { g_active = 0; tell(c, a, 6, 0, w ? w->h : 0); }
+    if (!w || w->dead) { focus_to(c, 0); return; }
+    if (g_active != w->h) { g_active = w->h; tell(c, w, 6, 1, a ? a->h : 0); }
+    if (!w->dead) focus_to(c, wnd(focus) ? focus : w->h);
+}
+static u64 dlg_ctl(Cpu *c, FileDlg *f, const void *cls, const void *text, u32 style, int x, int y, int w, int h, u32 id) { return create(c, true, 0, (u64)cls, (u64)text, 0x50000000 | style, x, y, w, h, f->h, id, 0, 0); }
+static bool dlg_open(Cpu *c, FileDlg *f, Wnd *owner, const char *name) {
+    f->h = create(c, true, 1, (u64)u"#32770", f->o->caption ? f->o->caption : (u64)u"Open", 0x80C80000, owner ? owner->x + 40 : 60, owner ? owner->y + 40 : 60, 536, 429, owner ? owner->h : 0, 0, 0, 0);
+    Wnd *d = wnd(f->h), *k;
+    if (!d) return false;
+    d->proc = ps_thunk_fn(dlg_proc);
+    bool ok = dlg_ctl(c, f, u"STATIC", u"", 0, 12, 10, 496, 20, D_FOLDER) && dlg_ctl(c, f, u"LISTBOX", u"", 0x10001 | 0x00800000, 12, 34, 496, 222, D_LIST)
+        && dlg_ctl(c, f, u"STATIC", u"File name:", 0, 12, 268, 76, 20, 0x442) && dlg_ctl(c, f, u"EDIT", u"", 0x10080 | 0x00800000, 92, 264, 416, 24, D_NAME)
+        && dlg_ctl(c, f, u"STATIC", u"", 0, 12, 360, 300, 20, D_NOTE) && dlg_ctl(c, f, u"BUTTON", u"Open", 0x10001, 324, 354, 88, 28, D_OK) && dlg_ctl(c, f, u"BUTTON", u"Cancel", 0x10000, 420, 354, 88, 28, D_CANCEL);
+    if (ok && filter_at(f->o->filter, 1, true)) {
+        ok = dlg_ctl(c, f, u"STATIC", u"File type:", 0, 12, 298, 76, 20, 0x443) && dlg_ctl(c, f, u"COMBOBOX", u"", 0x10003 | 0x00800000, 92, 296, 416, 50, D_KIND);
+        if (ok) { k = dlg_item(f, D_KIND); const u16 *t; for (u32 i = 1; (t = filter_at(f->o->filter, i, false)); i++) send_msg(c, k, 0x143, 0, (u64)t); send_msg(c, k, 0x14E, f->index - 1, 0); }
+    }
+    if (!ok) return false;
+    dlg_say(c, f, D_NAME, name);
+    dlg_list(c, f);
+    return true;
+}
+static bool dlg_start(Cpu *c, FileDlg *f, char **name) { /* the folder and the name to begin with */
+    char *s = str_in(c, true, f->o->file), *p, cwd[PATH_MAX];
+    if (s && *s && !(f->o->flags & OFN_NOCHECK) && !name_ok(s)) return false;
+    set_str(name, s ? s : "");
+    if (**name && strpbrk(*name, "\\/:")) {
+        char *full = need(strdup(full_path(c, *name)));
+        if (is_folder(host_path(c, full))) { set_str(&f->dir, full); set_str(name, ""); }
+        else if ((p = strrchr(full, '\\'))) { set_str(name, p + 1); p[1] = 0; if (is_folder(host_path(c, full))) set_str(&f->dir, full_path(c, full)); }
+        free(full);
+    }
+    if (!f->dir && (s = str_in(c, true, f->o->dir)) && *s && (s = full_path(c, s)) && is_folder(host_path(c, s))) set_str(&f->dir, s);
+    if (!f->dir) set_str(&f->dir, win_path(c, getcwd(cwd, sizeof cwd) ? cwd : "/"));
+    for (size_t n = strlen(f->dir); n > 3 && f->dir[n - 1] == '\\';) f->dir[--n] = 0;
+    f->index = filter_at(f->o->filter, f->o->index, true) && f->o->index ? f->o->index : 1;
+    const u16 *m = filter_at(f->o->filter, f->index, true);
+    set_str(&f->mask, m ? str_in(c, true, (u64)m) : "");
+    return true;
+}
+static u64 dlg_result(Cpu *c, FileDlg *f) {
+    OpenFile *o = f->o;
+    u16 *w = wide_dup(f->pick), *out = (u16 *)o->file;
+    u32 n = (u32)len16(w), room = n + (o->flags & OFN_MULTI ? 2 : 1), at = 0, dot = n;
+    if (!out || room > o->nfile) { if (out && o->nfile) *out = (u16)(room > 0xffff ? 0xffff : room); free(w); t_dlg_err = 0x3003; return 0; }
+    memcpy(out, w, (n + 1) * 2);
+    if (o->flags & OFN_MULTI) out[n + 1] = 0; /* a list of one */
+    for (u32 i = 0; i < n; i++) if (w[i] == '\\') at = i + 1;
+    for (u32 i = at; i < n; i++) if (w[i] == '.') dot = i + 1;
+    free(w);
+    char *name = strrchr(f->pick, '\\'), *ext = str_in(c, true, o->defext), *has;
+    name = name ? name + 1 : f->pick;
+    has = strrchr(name, '.');
+    if (o->title && o->ntitle) str_cut(true, o->title, o->ntitle, name);
+    o->name_at = (u16)at;
+    o->ext_at = (u16)(dot == n && has ? 0 : dot);
+    o->index = f->index;
+    o->flags &= ~(1u | OFN_OTHEREXT);
+    if (ext && *ext && strcasecmp(has ? has + 1 : "", ext)) o->flags |= OFN_OTHEREXT;
+    if (!(o->flags & OFN_NOCHDIR)) { char *d = tmp(c, strlen(f->pick)); memcpy(d, f->pick, (size_t)(name - f->pick)); if (chdir(host_path(c, d))) fprintf(stderr, "picosoft: the folder of the chosen file cannot become the current one: %s\n", strerror(errno)); }
+    return 1;
+}
+API(GetOpenFileNameW) {
+    OpenFile *o = P(OpenFile, 0);
+    FileDlg f = {.up = t_dlg, .o = o};
+    char *name = NULL;
+    u64 r = 0;
+    t_dlg_err = 0;
+    if (!o) { t_dlg_err = 2; return 0; }
+    if (o->size != 136 && o->size != 152) { t_dlg_err = 1; return 0; }
+    if (o->flags & OFN_HOOKS) { fprintf(stderr, "picosoft: file dialogs with a hook or template of the program are not supported\n"); t_dlg_err = 0xffff; return 0; }
+    Wnd *own = wnd(o->owner), *d;
+    if (o->owner && !own) { t_dlg_err = 0xffff; return fail(c, 1400); }
+    while (own && own->parent) own = own->parent;
+    if (!dlg_start(c, &f, &name)) t_dlg_err = 0x3002;
+    else {
+        u64 active = g_active, focus = g_focus;
+        t_dlg = &f;
+        bool ok = dlg_open(c, &f, own, name), off = false;
+        d = wnd(f.h);
+        if (!ok) t_dlg_err = 0xffff;
+        else {
+            if (own && !(own->style & 0x08000000)) { off = true; enable(c, own, false); }
+            if (!ps_opt.gui) fprintf(stderr, "[%s] a file dialog is open and waits for the program to answer it\n", d->text);
+            if (!d->dead) { activate(c, d, dlg_item(&f, D_NAME)->h); show(c, d, true); }
+            while (!f.done && !d->dead && !(own && own->dead)) {
+                Msg m;
+                if (!next_msg(c, &m, NULL, 0, 0, true, true)) { Queue *q = queue(c); pthread_mutex_lock(&g_ul); q->quit = true; q->code = (i32)m.w; pthread_mutex_unlock(&g_ul); break; } /* the program's own loop has to see it too */
+                if (!dlg_key(c, &f, &m)) dispatch(c, &m);
+            }
+            f.done = true;
+            if (off && !own->dead) enable(c, own, true); /* first, or another program would come to the front */
+        }
+        if (d && !d->dead) {
+            bool front = g_active == d->h;
+            Wnd *to = own && !own->dead && visible(own) ? own : wnd(active), *k = wnd(focus);
+            while (k && k->parent) k = k->parent;
+            if (front) activate(c, to, k && k == to ? focus : 0);
+            destroy(c, d);
+        }
+        t_dlg = f.up;
+        if (f.pick && !(own && own->dead)) r = dlg_result(c, &f);
+    }
+    free(name); free(f.dir); free(f.mask); free(f.asked); free(f.pick);
+    return r;
+}
 
 /* ==== HTTP through the host's libcurl, loaded when first used ====
  * A request is driven by whoever waits for it: the calling thread, or for an asynchronous session a thread of the request, which
@@ -6595,6 +7624,7 @@ _Noreturn void ps_exit(u32 code) {
     shot_write();
     if (g_tio_set) tcsetattr(0, TCSANOW, &g_tio);
     fflush(stderr);
+    ipc_end();
     exit_tell(code);
     _exit(code & 255 ? (int)(code & 255) : code ? 1 : 0);
 }

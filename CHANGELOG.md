@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.2 (2026-12-26)
+
+- Hand arguments between Windows processes over local named pipes. Share mutexes, events and semaphores in one bottle.
+- Report the host user's identity and object owners. Refuse connections from another host user.
+- Open an owned file dialog, restore the calling window after cancellation and let a second thread read or dismiss a headless message box.
+- Exercise registry discovery, COM options, dialogs and two-process handoff in the Windows test suite.
+
 ## 0.1.1 (2026-12-26)
 
 - Build and run Windows programs on Debian 13 ARM64. Test scripts cover the Linux host as well as macOS.

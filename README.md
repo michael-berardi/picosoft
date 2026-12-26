@@ -2,13 +2,14 @@
 
 PicoSoft runs 64-bit Windows test programs on Apple silicon without Windows, Wine or a virtual machine. It matched the expected output of all 784 programs in Clack’s Windows compatibility suite.
 
-One 1.2 MB executable interprets x86-64 code and runs ARM64 instructions directly on Apple silicon. A new bottle starts with 591 bytes of file contents. No Windows disk image or background service is required.
+One 1.3 MB executable interprets x86-64 code and runs ARM64 instructions directly on Apple silicon. A new bottle starts with 591 bytes of file contents. No Windows disk image or background service is required.
 
 | Check | Result |
 | --- | ---: |
 | Clack Windows compatibility programs on macOS | 784 of 784 |
-| Native Win32 checks from Bezel | 120 of 120 |
-| Win64 hello.exe on an Apple M5 Max, median of 15 runs | 7.1 ms |
+| Bezel native Win32 checks | 120 of 120 |
+| Bezel window, dialog and shortcut checks | 19 of 19 |
+| Win64 hello.exe on an Apple M5 Max, median of 15 runs | 5.0 ms |
 
 [Measurements and limits](docs/BENCHMARKS.md) · [Architecture](docs/ARCHITECTURE.md) · [Updates](docs/updates.md)
 
@@ -46,7 +47,7 @@ A Windows program runs with your own user permissions; PicoSoft is not a sandbox
 ## Privacy
 
 PicoSoft has no telemetry and needs no account.
-Bottles, virtual registries and settings stay on your computer under mode 0600 and 0700.
+Bottles, virtual registries and settings stay on your computer in local folders.
 Once a day at most, it asks GitHub for the latest release without any identifier; disable this with `PICOSOFT_NO_UPDATE_CHECK=1`.
 Full details are in [PRIVACY.md](PRIVACY.md).
 

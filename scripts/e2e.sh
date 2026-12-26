@@ -18,6 +18,12 @@ mkdir "$T/w" "$T/gui"
 walk=-mcrtdll=ucrt; [ "$(uname -s)" = Darwin ] && walk=-DHEAPWALK # glibc cannot list its blocks
 "$CC" -O2 -Wall -fno-builtin $walk "$W/crt.c" -o "$T/w/crt.exe"
 "$CC" -O2 -shared "$W/plugin.c" -o "$T/w/plugin.dll"
+"$CC" -O2 -Wall -Wextra -shared -DSERVER "$W/com.c" -o "$T/w/com.dll" -lole32
+"$CC" -O2 -Wall -Wextra "$W/com.c" -o "$T/w/com.exe" -lole32 -ladvapi32
+"$CC" -O2 -Wall -Wextra "$W/dialog.c" -o "$T/w/dialog.exe" -lcomdlg32
+"$CC" -O2 -Wall -Wextra "$W/message.c" -o "$T/w/message.exe"
+"$CC" -O2 -Wall -Wextra "$W/pipe.c" -o "$T/w/pipe.exe"
+"$CC" -O2 -Wall -Wextra "$W/identity.c" -o "$T/w/identity.exe" -ladvapi32 -lshell32
 "$CC" -O2 -Wall "$W/shell.c" -o "$T/w/shell.exe"
 "$CC" -O2 -Wall "$W/gui.c" -o "$T/w/gui.exe" -lole32 -lshell32 -lshlwapi -luuid
 "$CC" -O2 -Wall -static "$W/process.c" -o "$T/w/process.exe"

@@ -676,7 +676,8 @@ API(NtSetInformationFile) {
 }
 API(RtlIsDosDeviceName_U) { return 0; }
 static u64 api_closesocket(Cpu *c);
-API(CloseHandle) { if (A(0) >= ~1ull) return 1; if (A(0) >= 0x1000000) return api_closesocket(c) == 0; return h_close(A(0)) ? 1 : fail(c, E_HANDLE); }
+static bool is_sock(u64 h);
+API(CloseHandle) { if (A(0) >= ~1ull) return 1; if (is_sock(A(0))) return api_closesocket(c) == 0; return h_close(A(0)) ? 1 : fail(c, E_HANDLE); }
 static int console_out(Obj *o, const void *p, size_t n) {
     size_t at = 0;
     while (at < n) {
@@ -3233,9 +3234,10 @@ API(WSAStartup) { u8 *p = P(u8, 1); if (p) { memset(p, 0, 408); u16 v[2] = {(u16
 CONST(WSACleanup, 0)
 API(WSAGetLastError) { return get_err(c); }
 API(WSASetLastError) { set_err(c, U(0)); return 0; }
-/* A socket handle is its host descriptor times four above SOCK0, clear of every other handle. */
-#define SOCK0 0x1000000ull
-static bool is_sock(u64 h) { return h >= SOCK0 && h < SOCK0 + (1u << 22) && !(h & 3); }
+/* A socket handle is its host descriptor times four above SOCK0: clear of every other handle, and as small as Windows' own,
+   for programs that keep a table by handle. */
+#define SOCK0 0x200000ull
+static bool is_sock(u64 h) { return h >= SOCK0 && h < 2 * SOCK0 && !(h & 3); }
 static int sock_fd(u64 h) { return is_sock(h) ? (int)((h - SOCK0) / 4) : -1; }
 #define S(n) sock_fd(A(n))
 static i64 sock_new(Cpu *c, u32 af, u32 ty, u32 pr) {
@@ -3249,22 +3251,60 @@ static i64 sock_new(Cpu *c, u32 af, u32 ty, u32 pr) {
     return (i64)(SOCK0 + (u64)s * 4);
 }
 API(socket) { return (u64)sock_new(c, U(0), U(1), U(2)); }
-API(WSASocketW) { return (u64)sock_new(c, U(0), U(1), U(2)); }
+/* WSAPROTOCOL_INFO, as far as the two forms agree; the name of the protocol follows. */
+typedef struct WProto { u32 service[4], provider, guid[4], entry, chain[8]; i32 version, family, most, least, type, proto, off, order, scheme; u32 message, handle; } WProto;
+static atomic_bool g_dups[SOCK0 / 4];                          /* by host descriptor: copies that no WSASocket has taken yet */
+static u64 sock_dup(Cpu *c, size_t room) { /* socket, process, WSAPROTOCOL_INFO */
+    WProto *w = P(WProto, 2);
+    int fd = S(0), type = 0;
+    struct sockaddr_storage s = {0};
+    socklen_t l = sizeof s, n = sizeof type;
+    if (!w) { set_err(c, 10014); return 10014; }
+    if (fd < 0 || getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &n) || getsockname(fd, (struct sockaddr *)&s, &l)) { set_err(c, 10038); return 10038; }
+    if (U(1) != (u32)getpid()) { set_err(c, 10045); return 10045; } /* a descriptor cannot be put into another process */
+    int d = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+    if (d >= (int)(SOCK0 / 4)) { close(d); d = -1; errno = EMFILE; }
+    if (d < 0) { u32 e = wsa_of(errno); set_err(c, e); return e; }
+    bool inet = s.ss_family == AF_INET || s.ss_family == AF_INET6;
+    memset(w, 0, sizeof *w + room);
+    w->service[0] = type == SOCK_STREAM ? 0x20066 : 0x20609;
+    w->chain[0] = 1;
+    w->version = 2; w->family = af_win(s.ss_family); w->type = type;
+    w->most = w->least = s.ss_family == AF_INET6 ? 28 : s.ss_family == AF_INET ? 16 : 110;
+    w->proto = !inet ? 0 : type == SOCK_STREAM ? 6 : type == SOCK_DGRAM ? 17 : 0;
+    w->handle = (u32)(SOCK0 + (u64)d * 4);
+    atomic_store(&g_dups[d], true);
+    return 0;
+}
+API(WSADuplicateSocketW) { return sock_dup(c, 512); }
+API(WSADuplicateSocketA) { return sock_dup(c, 256); }
+API(WSASocketW) {
+    WProto *w = P(WProto, 3);
+    if (w && w->handle) { /* made by WSADuplicateSocket, and good for one time */
+        int d = sock_fd(w->handle);
+        if (d >= 0 && atomic_exchange(&g_dups[d], false)) return w->handle;
+        set_err(c, 10022);
+        return ~0ull;
+    }
+    return (u64)sock_new(c, w && I(0) == -1 ? (u32)w->family : U(0), w && I(1) == -1 ? (u32)w->type : U(1), w && I(2) == -1 ? (u32)w->proto : U(2));
+}
 ALIAS(WSASocketA, WSASocketW)
 API(bind) { struct sockaddr_storage s; socklen_t l = sa_in(A(1), I(2), &s); RETS(bind(S(0), (struct sockaddr *)&s, l)); }
 API(connect) { struct sockaddr_storage s; socklen_t l = sa_in(A(1), I(2), &s); int r; do r = connect(S(0), (struct sockaddr *)&s, l); while (r < 0 && errno == EINTR); RETS(r); }
 API(listen) { RETS(listen(S(0), I(1) > 1024 || I(1) < 0 ? 1024 : I(1))); }
 API(accept) { struct sockaddr_storage s; socklen_t l = sizeof s; int r; do r = accept(S(0), (struct sockaddr *)&s, &l); while (r < 0 && errno == EINTR); if (r >= 0) { fcntl(r, F_SETFD, FD_CLOEXEC); fcntl(r, F_SETFL, fcntl(r, F_GETFL) & ~O_NONBLOCK); sa_out(&s, l, A(1), P(i32, 2)); r = (int)(SOCK0 + (u64)r * 4); } if (r < 0) { set_err(c, wsa_of(errno)); return ~0ull; } return (u64)r; }
+/* Where the time of a socket that blocks is up, the host says EAGAIN and Windows WSAETIMEDOUT. */
+static i64 timed(int fd, i64 r) { if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) { int f = fcntl(fd, F_GETFL); errno = f >= 0 && !(f & O_NONBLOCK) ? ETIMEDOUT : EAGAIN; } return r; }
 static int msg_flags(u32 f) { return (f & 1 ? MSG_OOB : 0) | (f & 2 ? MSG_PEEK : 0) | (f & 8 ? MSG_WAITALL : 0); }
 #ifdef MSG_NOSIGNAL
 #define NOSIG MSG_NOSIGNAL
 #else
 #define NOSIG 0
 #endif
-API(send) { ssize_t r; do r = send(S(0), P(void, 1), U(2), msg_flags(U(3)) | NOSIG); while (r < 0 && errno == EINTR); RETS(r); }
-API(recv) { ssize_t r; do r = recv(S(0), P(void, 1), U(2), msg_flags(U(3))); while (r < 0 && errno == EINTR); RETS(r); }
-API(sendto) { struct sockaddr_storage s; socklen_t l = A(4) ? sa_in(A(4), I(5), &s) : 0; RETS(sendto(S(0), P(void, 1), U(2), msg_flags(U(3)) | NOSIG, l ? (struct sockaddr *)&s : NULL, l)); }
-API(recvfrom) { struct sockaddr_storage s; socklen_t l = sizeof s; ssize_t r = recvfrom(S(0), P(void, 1), U(2), msg_flags(U(3)), (struct sockaddr *)&s, &l); if (r >= 0) sa_out(&s, l, A(4), P(i32, 5)); RETS(r); }
+API(send) { ssize_t r; do r = send(S(0), P(void, 1), U(2), msg_flags(U(3)) | NOSIG); while (r < 0 && errno == EINTR); RETS(timed(S(0), r)); }
+API(recv) { ssize_t r; do r = recv(S(0), P(void, 1), U(2), msg_flags(U(3))); while (r < 0 && errno == EINTR); RETS(timed(S(0), r)); }
+API(sendto) { struct sockaddr_storage s; socklen_t l = A(4) ? sa_in(A(4), I(5), &s) : 0; RETS(timed(S(0), sendto(S(0), P(void, 1), U(2), msg_flags(U(3)) | NOSIG, l ? (struct sockaddr *)&s : NULL, l))); }
+API(recvfrom) { struct sockaddr_storage s; socklen_t l = sizeof s; ssize_t r = recvfrom(S(0), P(void, 1), U(2), msg_flags(U(3)), (struct sockaddr *)&s, &l); if (r >= 0) sa_out(&s, l, A(4), P(i32, 5)); RETS(timed(S(0), r)); }
 API(getsockname) { struct sockaddr_storage s; socklen_t l = sizeof s; int r = getsockname(S(0), (struct sockaddr *)&s, &l); if (!r) sa_out(&s, l, A(1), P(i32, 2)); RETS(r); }
 API(getpeername) { struct sockaddr_storage s; socklen_t l = sizeof s; int r = getpeername(S(0), (struct sockaddr *)&s, &l); if (!r) sa_out(&s, l, A(1), P(i32, 2)); RETS(r); }
 API(shutdown) { RETS(shutdown(S(0), I(1))); }
@@ -3388,7 +3428,7 @@ API(inet_addr) { return (u32)inet_addr(P(char, 0)); }
 API(inet_ntoa) { struct in_addr a = {.s_addr = U(0)}; char *t = crt(c)->text; inet_ntop(AF_INET, &a, t, 128); return (u64)t; }
 API(htons) { return htons((u16)A(0)); }
 API(htonl) { return htonl(U(0)); }
-ALIAS(ntohs, htons) ALIAS(ntohl, htonl) CONST(WSADuplicateSocketW, 10045)
+ALIAS(ntohs, htons) ALIAS(ntohl, htonl)
 API(WSACreateEvent) { Obj *o = obj_new(T_EVENT); o->manual = true; return h_add(o); }
 ALIAS(WSACloseEvent, CloseHandle) ALIAS(WSASetEvent, SetEvent) ALIAS(WSAResetEvent, ResetEvent) ALIAS(WSAWaitForMultipleEvents, WaitForMultipleObjects)
 

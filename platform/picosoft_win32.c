@@ -257,6 +257,7 @@ typedef struct Obj {
     u64 size;
     char *name;
 } Obj;
+#define SOCK0 0x200000ull
 static Obj **g_h;
 static u32 g_hn;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;   /* handles and everything that can be waited for */
@@ -265,8 +266,12 @@ static Obj *obj_new(int type) { Obj *o = need(calloc(1, sizeof *o)); o->type = t
 static u64 h_add(Obj *o) {
     pthread_mutex_lock(&g_lock);
     u32 i = 16;
-    while (i < g_hn && g_h[i]) i++;
-    if (i >= g_hn) { u32 n = g_hn ? g_hn * 2 : 256; g_h = need(realloc(g_h, n * sizeof *g_h)); memset(g_h + g_hn, 0, (n - g_hn) * sizeof *g_h); g_hn = n; }
+    for (;;) {
+        if (i == SOCK0 / 4) i = SOCK0 / 2;  /* reserved for socket handles */
+        if (i >= g_hn || !g_h[i]) break;
+        i++;
+    }
+    if (i >= g_hn) { u32 n = g_hn ? g_hn * 2 : 256; while (n <= i) n *= 2; g_h = need(realloc(g_h, n * sizeof *g_h)); memset(g_h + g_hn, 0, (n - g_hn) * sizeof *g_h); g_hn = n; }
     g_h[i] = o;
     o->refs++;
     pthread_mutex_unlock(&g_lock);
@@ -3237,12 +3242,12 @@ API(WSAGetLastError) { return get_err(c); }
 API(WSASetLastError) { set_err(c, U(0)); return 0; }
 /* A socket handle is its host descriptor times four above SOCK0: clear of every other handle, and as small as Windows' own,
    for programs that keep a table by handle. */
-#define SOCK0 0x200000ull
 static bool is_sock(u64 h) { return h >= SOCK0 && h < 2 * SOCK0 && !(h & 3); }
 static int sock_fd(u64 h) { return is_sock(h) ? (int)((h - SOCK0) / 4) : -1; }
 #define S(n) sock_fd(A(n))
 static i64 sock_new(Cpu *c, u32 af, u32 ty, u32 pr) {
     int s = socket(af_host(af), (int)(ty & 15), (int)pr);
+    if (s >= (int)(SOCK0 / 4)) { close(s); s = -1; errno = EMFILE; }
     if (s < 0) { set_err(c, wsa_of(errno)); return -1; }
     fcntl(s, F_SETFD, FD_CLOEXEC);
 #ifdef SO_NOSIGPIPE
@@ -3293,7 +3298,7 @@ ALIAS(WSASocketA, WSASocketW)
 API(bind) { struct sockaddr_storage s; socklen_t l = sa_in(A(1), I(2), &s); RETS(bind(S(0), (struct sockaddr *)&s, l)); }
 API(connect) { struct sockaddr_storage s; socklen_t l = sa_in(A(1), I(2), &s); int r; do r = connect(S(0), (struct sockaddr *)&s, l); while (r < 0 && errno == EINTR); RETS(r); }
 API(listen) { RETS(listen(S(0), I(1) > 1024 || I(1) < 0 ? 1024 : I(1))); }
-API(accept) { struct sockaddr_storage s; socklen_t l = sizeof s; int r; do r = accept(S(0), (struct sockaddr *)&s, &l); while (r < 0 && errno == EINTR); if (r >= 0) { fcntl(r, F_SETFD, FD_CLOEXEC); fcntl(r, F_SETFL, fcntl(r, F_GETFL) & ~O_NONBLOCK); sa_out(&s, l, A(1), P(i32, 2)); r = (int)(SOCK0 + (u64)r * 4); } if (r < 0) { set_err(c, wsa_of(errno)); return ~0ull; } return (u64)r; }
+API(accept) { struct sockaddr_storage s; socklen_t l = sizeof s; int r; do r = accept(S(0), (struct sockaddr *)&s, &l); while (r < 0 && errno == EINTR); if (r >= (int)(SOCK0 / 4)) { close(r); r = -1; errno = EMFILE; } if (r >= 0) { fcntl(r, F_SETFD, FD_CLOEXEC); fcntl(r, F_SETFL, fcntl(r, F_GETFL) & ~O_NONBLOCK); sa_out(&s, l, A(1), P(i32, 2)); r = (int)(SOCK0 + (u64)r * 4); } if (r < 0) { set_err(c, wsa_of(errno)); return ~0ull; } return (u64)r; }
 /* Where the time of a socket that blocks is up, the host says EAGAIN and Windows WSAETIMEDOUT. */
 static i64 timed(int fd, i64 r) { if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) { int f = fcntl(fd, F_GETFL); errno = f >= 0 && !(f & O_NONBLOCK) ? ETIMEDOUT : EAGAIN; } return r; }
 static int msg_flags(u32 f) { return (f & 1 ? MSG_OOB : 0) | (f & 2 ? MSG_PEEK : 0) | (f & 8 ? MSG_WAITALL : 0); }

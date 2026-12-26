@@ -204,8 +204,11 @@ static void library(void) {
     CHECK(!LoadLibraryW(L"absent.dll") && GetLastError() == ERROR_MOD_NOT_FOUND);
 }
 
+static ULONG_PTR fault_kind, fault_at;
 static LONG WINAPI on_fault(EXCEPTION_POINTERS *p) {
     if (p->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
+    fault_kind = p->ExceptionRecord->ExceptionInformation[0];
+    fault_at = p->ExceptionRecord->ExceptionInformation[1];
     p->ContextRecord->Rax = (DWORD64)(ULONG_PTR)&guarded;
     return EXCEPTION_CONTINUE_EXECUTION;
 }
@@ -214,7 +217,9 @@ static void faults(void) {
     long long got = 0;
     guarded = 77;
     __asm__ volatile("xor %%eax, %%eax\n\tmovl (%%rax), %%ecx\n\tmov %%rcx, %0" : "=r"(got) : : "rax", "rcx");
-    CHECK((int)got == 77);
+    CHECK((int)got == 77 && !fault_kind && !fault_at);
+    __asm__ volatile("mov $16, %%eax\n\tmovl $78, (%%rax)" : : : "rax", "memory");
+    CHECK(guarded == 78 && fault_kind == 1 && fault_at == 16);
     RemoveVectoredExceptionHandler(h);
     MEMORY_BASIC_INFORMATION mi;
     BYTE *p = VirtualAlloc(NULL, 65536, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
@@ -227,9 +232,24 @@ static void faults(void) {
     CHECK(VirtualFree(p, 0, MEM_RELEASE));
 }
 
+/* Programs may mark the top 17 bits of a pointer, as Go's completion ports do. */
+static DWORD WINAPI addresses(void *u) {
+    int here;
+    ULONG_PTR all = (ULONG_PTR)&here | (ULONG_PTR)addresses;
+    for (int i = 0; i < 300; i++) all |= (ULONG_PTR)malloc((size_t)i * i + 1) | (ULONG_PTR)HeapAlloc(GetProcessHeap(), 0, 24);
+    for (int i = 0; i < 50; i++) all |= (ULONG_PTR)VirtualAlloc(NULL, 1 << 20, MEM_RESERVE, PAGE_NOACCESS);
+    HANDLE m = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 65536, NULL);
+    all |= (ULONG_PTR)MapViewOfFile(m, FILE_MAP_WRITE, 0, 0, 0);
+    CHECK(!(all >> 47));
+    return u != NULL;
+}
+
 int main(int argc, char **argv) {
     if (argc == 4 && !strcmp(argv[1], "child")) { printf("%s|%s", argv[2], argv[3]); return 17; }
     files(); registry(); threads(); sockets(); crypto(); text(); library(); faults();
+    addresses(NULL);
+    HANDLE t = CreateThread(NULL, 0, addresses, NULL, 0, NULL);
+    CHECK(WaitForSingleObject(t, 5000) == WAIT_OBJECT_0);
     char self[MAX_PATH];
     GetModuleFileNameA(NULL, self, sizeof self);
     child(self);

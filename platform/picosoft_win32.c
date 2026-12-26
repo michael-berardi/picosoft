@@ -4880,9 +4880,38 @@ API(VariantInit) { memset(P(void, 0), 0, 24); return 0; }
 API(VariantClear) { u16 *v = P(u16, 0); if (v[0] == 8 && ((u64 *)(void *)v)[1]) free((u8 *)((u64 *)(void *)v)[1] - 8); memset(v, 0, 24); return 0; }
 CONST(GetOpenFileNameW, 0) CONST(GetSaveFileNameW, 0) CONST(ChooseColorW, 0) CONST(ChooseFontW, 0) CONST(CommDlgExtendedError, 0)
 
-/* ==== HTTP through the host's libcurl, loaded when first used ==== */
-typedef struct Http { int kind; struct Http *up; char *host, *agent, *method, *path, *hdr; bool tls, sent, done; u32 port, status; Out body, in, head; size_t at; u32 timeout; bool noredir; } Http;
-static struct { void *(*init)(void); int (*set)(void *, int, ...); int (*perform)(void *); int (*info)(void *, int, ...); void (*end)(void *); void *(*add)(void *, const char *); void (*drop)(void *); } g_curl;
+/* ==== HTTP through the host's libcurl, loaded when first used ====
+ * A request is driven by whoever waits for it: the calling thread, or for an asynchronous session a thread of the request, which
+ * then calls the program's callback. Nothing is read ahead of what was asked for, so a response arrives as the server sends it. */
+enum { H_RECEIVE = 1, H_AVAILABLE, H_READ, H_WRITE, H_SEND };                      /* the API_ numbers of WINHTTP_ASYNC_RESULT */
+enum { W_RESOLVE, W_CONNECT, W_SEND, W_RECEIVE, W_RESPONSE };
+typedef struct Http {
+    int kind, refs;                                         /* 1 session, 2 connection, 3 request; refs under g_lock */
+    struct Http *up;
+    u64 h, cb, ctx;
+    u32 mask;
+    bool async, worker, busy;                               /* worker, busy and the next operation under mu */
+    atomic_bool closed;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    int op; u64 op_buf; u32 op_n;
+    u32 wait[5], access, port, hops, tls_kinds;
+    bool noredir, tls;
+    char *agent, *via, *direct, *cred[4], *host, *place, *method, *path, *hdr;
+    void *k, *list, *to;
+    _Atomic(void *) m;
+    Out opt, in, head;                                      /* what goes with the headers; what came and was not read; the response's headers */
+    const u8 *wp; u32 wn;                                   /* what WinHttpWriteData still has to send */
+    u64 total, pos;
+    size_t at, moved;
+    u32 status, early, outs, told, out_n;
+    bool sent, got, final, ended;
+    int err;
+} Http;
+static struct {
+    int (*global)(long); void *(*init)(void); int (*set)(void *, int, ...); int (*info)(void *, int, ...); int (*pause)(void *, int); void (*end)(void *); void *(*add)(void *, const char *); void (*drop)(void *);
+    void *(*minit)(void); int (*madd)(void *, void *); int (*mremove)(void *, void *); int (*mperform)(void *, int *); int (*mpoll)(void *, void *, unsigned, int, int *); int (*mwake)(void *); void *(*minfo)(void *, int *); int (*mend)(void *);
+} g_curl;
 static bool curl_load(void) {
     static pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
     static int st_;
@@ -4891,88 +4920,563 @@ static bool curl_load(void) {
         void *l = NULL;
         static const char *const n[] = {"/usr/lib/libcurl.4.dylib", "libcurl.so.4", "libcurl-gnutls.so.4"};
         for (int i = 0; i < 3 && !l; i++) l = dlopen(n[i], RTLD_NOW | RTLD_LOCAL);
-        st_ = -1;
-        if (l) {
-            *(void **)&g_curl.init = dlsym(l, "curl_easy_init"); *(void **)&g_curl.set = dlsym(l, "curl_easy_setopt"); *(void **)&g_curl.perform = dlsym(l, "curl_easy_perform"); *(void **)&g_curl.info = dlsym(l, "curl_easy_getinfo");
-            *(void **)&g_curl.end = dlsym(l, "curl_easy_cleanup"); *(void **)&g_curl.add = dlsym(l, "curl_slist_append"); *(void **)&g_curl.drop = dlsym(l, "curl_slist_free_all");
-            if (g_curl.init && g_curl.set && g_curl.perform && g_curl.info && g_curl.end && g_curl.add && g_curl.drop) st_ = 1;
-        }
-        if (st_ < 0) fprintf(stderr, "picosoft: libcurl was not found, so the program cannot use HTTP\n");
+        struct { void *to; const char *name; } f[] = {{&g_curl.global, "curl_global_init"}, {&g_curl.init, "curl_easy_init"}, {&g_curl.set, "curl_easy_setopt"}, {&g_curl.info, "curl_easy_getinfo"}, {&g_curl.pause, "curl_easy_pause"},
+            {&g_curl.end, "curl_easy_cleanup"}, {&g_curl.add, "curl_slist_append"}, {&g_curl.drop, "curl_slist_free_all"}, {&g_curl.minit, "curl_multi_init"}, {&g_curl.madd, "curl_multi_add_handle"}, {&g_curl.mremove, "curl_multi_remove_handle"},
+            {&g_curl.mperform, "curl_multi_perform"}, {&g_curl.mpoll, "curl_multi_poll"}, {&g_curl.mwake, "curl_multi_wakeup"}, {&g_curl.minfo, "curl_multi_info_read"}, {&g_curl.mend, "curl_multi_cleanup"}};
+        st_ = l ? 1 : -1;
+        for (size_t i = 0; l && i < sizeof f / sizeof *f; i++) { void *p = dlsym(l, f[i].name); if (!p) st_ = -1; memcpy(f[i].to, &p, sizeof p); }
+        if (st_ > 0 && g_curl.global(3)) st_ = -1;
+        if (st_ < 0) fprintf(stderr, "picosoft: libcurl 7.68 or newer was not found, so the program cannot use HTTP\n");
     }
     pthread_mutex_unlock(&m);
     return st_ > 0;
 }
-static size_t http_take(char *p, size_t s, size_t n, void *u) { out_text(u, p, s * n); return s * n; }
-static size_t http_head(char *p, size_t s, size_t n, void *u) { Out *o = u; if (s * n > 5 && !strncmp(p, "HTTP/", 5)) o->n = 0; out_text(o, p, s * n); return s * n; }
-static Http *http(Cpu *c, u64 h, int kind) { Obj *o = h_get(c, h, T_HTTP); Http *t = o ? o->data : NULL; if (!t || (kind && t->kind != kind)) { set_err(c, 12018); return NULL; } return t; }
-static u64 http_new(int kind, Http *up_, Http **out) { Obj *o = obj_new(T_HTTP); Http *t = need(calloc(1, sizeof *t)); t->kind = kind; t->up = up_; o->data = t; *out = t; return h_add(o); }
-API(WinHttpOpen) { Http *t; char *a = str_in(c, true, A(0)); u64 h = http_new(1, NULL, &t); t->agent = a ? strdup(a) : NULL; return h; }
-API(WinHttpConnect) { Http *s = http(c, A(0), 1), *t; if (!s) return 0; u64 h = http_new(2, s, &t); t->host = strdup(str_in(c, true, A(1))); t->port = (u16)A(2); return h; }
-API(WinHttpOpenRequest) { Http *s = http(c, A(0), 2), *t; if (!s) return 0; char *m = str_in(c, true, A(1)), *p = str_in(c, true, A(2)); u64 h = http_new(3, s, &t); t->method = strdup(m && *m ? m : "GET"); t->path = strdup(p && *p ? p : "/"); t->tls = U(6) & 0x800000; t->hdr = strdup(""); t->timeout = s->up->timeout; return h; }
-static void http_hdr(Http *t, const char *h) { t->hdr = need(realloc(t->hdr, strlen(t->hdr) + strlen(h) + 4)); strcat(t->hdr, h); strcat(t->hdr, "\r\n"); }
-API(WinHttpAddRequestHeaders) { Http *t = http(c, A(0), 3); if (!t) return 0; http_hdr(t, str_n(c, true, A(1), I(2) == -1 ? -1 : (i64)U(2))); return 1; }
-API(WinHttpSendRequest) { Http *t = http(c, A(0), 3); if (!t) return 0; if (A(1)) http_hdr(t, str_n(c, true, A(1), I(2) == -1 ? -1 : (i64)U(2))); if (A(3) && U(4)) out_text(&t->body, P(char, 3), U(4)); t->sent = true; return 1; }
-API(WinHttpWriteData) { Http *t = http(c, A(0), 3); if (!t || !t->sent) return 0; out_text(&t->body, P(char, 1), U(2)); PUT(u32, 3, U(2)); return 1; }
-API(WinHttpReceiveResponse) {
+
+/* ---- handles ---- */
+static Http *http(Cpu *c, u64 h, int kind) { /* held until http_drop */
+    pthread_mutex_lock(&g_lock);
+    Obj *o = h_raw(h);
+    Http *t = o && o->type == T_HTTP ? o->data : NULL;
+    if (t && atomic_load(&t->closed)) t = NULL;
+    bool other = t && kind && t->kind != kind;
+    if (t && !other) t->refs++;
+    pthread_mutex_unlock(&g_lock);
+    if (!t || other) { set_err(c, other ? 12018 : E_HANDLE); return NULL; }
+    return t;
+}
+static void http_end(Http *t) { /* the transfer, but not what others may still wake */
+    if (t->k) { g_curl.mremove(t->m, t->k); g_curl.end(t->k); g_curl.drop(t->list); g_curl.drop(t->to); }
+    t->k = t->list = t->to = NULL;
+}
+static void http_drop(Http *t) {
+    while (t) {
+        pthread_mutex_lock(&g_lock);
+        bool last = --t->refs == 0;
+        pthread_mutex_unlock(&g_lock);
+        if (!last) return;
+        Http *up_ = t->up;
+        http_end(t);
+        if (t->m) g_curl.mend(t->m);
+        char *s[] = {t->agent, t->via, t->direct, t->cred[0], t->cred[1], t->cred[2], t->cred[3], t->host, t->place, t->method, t->path, t->hdr, (char *)t->opt.p, (char *)t->in.p, (char *)t->head.p};
+        for (size_t i = 0; i < sizeof s / sizeof *s; i++) free(s[i]);
+        pthread_mutex_destroy(&t->mu);
+        pthread_cond_destroy(&t->cv);
+        free(t);
+        t = up_;
+    }
+}
+static void http_tell(Cpu *c, Http *t, u32 what, const void *info, u32 n) { if (t->cb && t->mask & what) PS_CALL(c, t->cb, t->h, t->ctx, what, (u64)info, n); }
+static void http_tell_text(Cpu *c, Http *t, u32 what, const char *s) { if (!t->cb || !(t->mask & what)) return; u16 *w = wide_dup(s); http_tell(c, t, what, w, (u32)len16(w) + 1); free(w); }
+static char *dup_or_null(const char *s) { return s ? need(strdup(s)) : NULL; }
+static void http_put(char **to, const char *s) { free(*to); *to = dup_or_null(s); }
+static Http *http_new(int kind, Http *up_) { /* takes over the caller's hold on `up_`; a handle starts with the settings of the one it is made from */
+    Http *t = need(calloc(1, sizeof *t));
+    t->kind = kind;
+    t->refs = 1;
+    t->up = up_;
+    pthread_mutex_init(&t->mu, NULL);
+    pthread_cond_init(&t->cv, NULL);
+    if (up_) {
+        t->cb = up_->cb; t->ctx = up_->ctx; t->mask = up_->mask; t->async = up_->async;
+        memcpy(t->wait, up_->wait, sizeof t->wait);
+        t->access = up_->access; t->port = up_->port; t->hops = up_->hops; t->tls_kinds = up_->tls_kinds; t->noredir = up_->noredir;
+        t->agent = dup_or_null(up_->agent); t->via = dup_or_null(up_->via); t->direct = dup_or_null(up_->direct); t->host = dup_or_null(up_->host);
+        for (int i = 0; i < 4; i++) t->cred[i] = dup_or_null(up_->cred[i]);
+    }
+    return t;
+}
+static u64 http_open(Cpu *c, Http *t) {
+    Obj *o = obj_new(T_HTTP);
+    o->data = t;
+    Http *p = t->up;
+    if (p) { pthread_mutex_lock(&g_lock); p->refs++; pthread_mutex_unlock(&g_lock); }
+    u64 h = t->h = h_add(o);
+    if (p) { http_tell(c, p, 0x400, &h, 8); http_drop(p); }
+    return h;
+}
+static void http_bye(Cpu *c, Http *t) { u64 h = t->h; http_tell(c, t, 0x800, &h, 8); h_close(h); http_drop(t); }
+static bool http_proxy(Http *t, u32 access, const char *via, const char *direct) {
+    if (access != 0 && access != 1 && access != 3 && access != 4) return false;
+    if (access == 3 && (!via || !*via)) return false;
+    t->access = access;
+    http_put(&t->via, access == 3 ? via : NULL);
+    http_put(&t->direct, access == 3 ? direct : NULL);
+    return true;
+}
+API(WinHttpOpen) {
+    char *agent = str_in(c, true, A(0)), *via = str_in(c, true, A(2)), *direct = str_in(c, true, A(3));
+    Http *t = http_new(1, NULL);
+    t->agent = dup_or_null(agent);
+    t->async = U(4) & 0x10000000;
+    t->wait[W_CONNECT] = 60000; t->wait[W_SEND] = t->wait[W_RECEIVE] = 30000; t->wait[W_RESPONSE] = 90000;
+    t->hops = 10;
+    t->tls_kinds = 0x2800;
+    if (!http_proxy(t, U(1), via, direct)) { http_drop(t); return fail(c, E_PARAM); }
+    return http_open(c, t);
+}
+API(WinHttpConnect) {
+    char *host = str_in(c, true, A(1));
+    if (!host) return fail(c, E_PARAM);
+    if (!*host || strpbrk(host, "/@?#\\ \t\r\n")) return fail(c, 12005);
+    u16 port = (u16)A(2);
+    Http *s = http(c, A(0), 1);
+    if (!s) return 0;
+    Http *t = http_new(2, s);
+    t->host = need(strdup(host));
+    t->port = port;
+    return http_open(c, t);
+}
+
+/* ---- headers: lines that end in CR LF ---- */
+static char *hdr_find(char *h, const char *name, size_t n) { for (char *p = h; p && *p; p = strchr(p, '\n'), p = p ? p + 1 : NULL) if (!strncasecmp(p, name, n) && p[n] == ':') return p; return NULL; }
+static char *hdr_value(char *line, size_t *n) { char *v = strchr(line, ':') + 1; while (*v == ' ' || *v == '\t') v++; *n = strcspn(v, "\r\n"); while (*n && (v[*n - 1] == ' ' || v[*n - 1] == '\t')) --*n; return v; }
+static u32 http_hdr(Http *t, const char *s, u32 how) {
+    while (*(s += strspn(s, "\r\n"))) {
+        size_t n = strcspn(s, "\r\n"), name = strcspn(s, ":");
+        if (name >= n || !name) return 12153;
+        const char *v = s + name + 1;
+        size_t vn = n - name - 1;
+        while (vn && (*v == ' ' || *v == '\t')) { v++; vn--; }
+        char *old = hdr_find(t->hdr, s, name);
+        if (old && how & 0x10000000) return 12155;
+        if (!old && how & 0x80000000 && !(how & 0x20000000)) return 12150;
+        size_t size = strlen(t->hdr);
+        t->hdr = need(realloc(t->hdr, size + n + 5));
+        old = hdr_find(t->hdr, s, name);
+        if (old && how & 0x41000000 && !(how & 0x80000000)) {
+            char *e = old + strcspn(old, "\r\n");
+            memmove(e + 2 + vn, e, strlen(e) + 1);
+            memcpy(e, how & 0x40000000 ? ", " : "; ", 2);
+            memcpy(e + 2, v, vn);
+        } else {
+            for (; how & 0x80000000 && old; old = hdr_find(t->hdr, s, name)) { char *e = strchr(old, '\n') + 1; memmove(old, e, strlen(e) + 1); }
+            if (vn || !(how & 0x80000000)) { size = strlen(t->hdr); memcpy(t->hdr + size, s, n); memcpy(t->hdr + size + n, "\r\n", 3); }
+        }
+        s += n;
+    }
+    return 0;
+}
+API(WinHttpOpenRequest) {
+    char *m = str_in(c, true, A(1)), *p = str_in(c, true, A(2)), *version = str_in(c, true, A(3)), *from = str_in(c, true, A(4));
+    u64 *kinds = P(u64, 5);
+    u32 flags = U(6);
+    if (version && *version && strcasecmp(version, "HTTP/1.1")) return fail(c, E_UNSUP);
+    Http *s = http(c, A(0), 2);
+    if (!s) return 0;
+    Http *t = http_new(3, s);
+    t->method = need(strdup(m && *m ? m : "GET"));
+    Out o = {0};
+    if (!p || *p != '/') out_ch(&o, '/');
+    for (; p && *p; p++) { u8 b = (u8)*p; if (b > 32 && b < 127) out_ch(&o, b); else { char x[4]; snprintf(x, sizeof x, "%%%02X", b); out_text(&o, x, 3); } }
+    out_ch(&o, 0);
+    t->path = (char *)o.p;
+    t->tls = flags & 0x800000;
+    t->hdr = need(strdup(""));
+    if (from && *from) { char *l = tmp(c, strlen(from) + 10); sprintf(l, "Referer: %s", from); http_hdr(t, l, 0x20000000); }
+    for (; kinds && *kinds; kinds++) { char *k = str_in(c, true, *kinds), *l = tmp(c, strlen(k) + 9); sprintf(l, "Accept: %s", k); http_hdr(t, l, 0x60000000); }
+    return http_open(c, t);
+}
+API(WinHttpAddRequestHeaders) {
+    char *s = A(1) ? str_n(c, true, A(1), I(2) == -1 ? -1 : (i64)U(2)) : NULL;
+    if (!s) return fail(c, E_PARAM);
     Http *t = http(c, A(0), 3);
     if (!t) return 0;
-    if (!t->sent) return fail(c, 12019);
-    if (!curl_load()) return fail(c, 12157);
-    void *k = g_curl.init(), *l = NULL;
-    char *url = tmp(c, strlen(t->up->host) + strlen(t->path) + 40);
-    bool v6 = strchr(t->up->host, ':') && t->up->host[0] != '[';
-    sprintf(url, "%s://%s%s%s:%u%s%s", t->tls ? "https" : "http", v6 ? "[" : "", t->up->host, v6 ? "]" : "", t->up->port ? t->up->port : t->tls ? 443 : 80, *t->path == '/' ? "" : "/", t->path);
-    for (char *p = t->hdr, *e; p && *p; p = e) { e = strpbrk(p, "\r\n"); if (e) { *e++ = 0; while (*e == '\r' || *e == '\n') e++; } if (*p) l = g_curl.add(l, p); if (!e) break; }
+    u32 e = http_hdr(t, s, U(3));
+    http_drop(t);
+    return e ? fail(c, e) : 1;
+}
+
+/* ---- the transfer ---- */
+static size_t http_take(char *p, size_t s, size_t n, void *u) { Http *t = u; if (t->final) out_text(&t->in, p, s * n); t->moved++; return s * n; }
+static size_t http_head(char *p, size_t s, size_t n, void *u) {
+    Http *t = u;
+    n *= s;
+    t->moved++;
+    if (t->final) return n;                                 /* trailers */
+    if (n > 5 && !strncmp(p, "HTTP/", 5)) t->head.n = 0;
+    out_text(&t->head, p, n);
+    if (*p != '\r' && *p != '\n') return n;
+    out_ch(&t->head, 0);
+    t->head.n--;
+    char *h = (char *)t->head.p, *v = strchr(h, ' '), *l = hdr_find(h, "Location", 8);
+    size_t vn = 0;
+    if (l) hdr_value(l, &vn);
+    t->status = v ? (u32)strtoul(v, NULL, 10) : 0;
+    if (t->status >= 100 && t->status < 200 && t->status != 101) t->early = t->status;
+    else if (!t->noredir && t->status >= 300 && t->status < 400 && vn) { if (t->status == 303) g_curl.set(t->k, 10036, NULL); } /* followed, with GET after 303 */
+    else t->final = true;
+    return n;
+}
+static size_t http_give(char *p, size_t s, size_t n, void *u) {
+    Http *t = u;
+    n *= s;
+    if (t->pos < t->opt.n) { if (n > t->opt.n - t->pos) n = t->opt.n - t->pos; memcpy(p, t->opt.p + t->pos, n); }
+    else if (t->wn) { if (n > t->wn) n = t->wn; memcpy(p, t->wp, n); t->wp += n; t->wn -= (u32)n; }
+    else return t->pos >= t->total ? 0 : 0x10000001;        /* wait for WinHttpWriteData */
+    t->pos += n;
+    t->moved++;
+    return n;
+}
+static int http_seek(void *u, i64 to, int from) { Http *t = u; if (from || to < 0 || t->pos > t->opt.n || (u64)to > t->opt.n) return 1; t->pos = (u64)to; return 0; } /* what WinHttpWriteData sent is gone */
+static int http_debug(__attribute__((unused)) void *k, int what, __attribute__((unused)) char *p, size_t n, void *u) { Http *t = u; if (what == 2) { t->outs++; t->out_n = (u32)n; t->moved++; } return 0; }
+static u32 http_error(int r) {
+    switch (r) {
+    case 3: return 12005;
+    case 5: case 6: return 12007;
+    case 7: return 12029;
+    case 27: return E_MEM;
+    case 28: return 12002;
+    case 4: case 35: return 12157;
+    case 51: case 60: return 12175;
+    case 1: case 47: return 12156;
+    case 18: case 52: case 55: case 56: return 12030;
+    case 65: return 12032;
+    default: return 12152;
+    }
+}
+static bool like(const char *m, const char *s) { for (; *m; m++, s++) { if (*m == '*') { while (*m == '*') m++; do if (like(m, s)) return true; while (*s++); return false; } if (tolower((u8)*m) != tolower((u8)*s)) return false; } return !*s; }
+static char *http_via(Cpu *c, Http *t) { /* the named proxy for this request, or "" */
+    const char *sep = "; \t\r\n";
+    for (char *p = t->direct; p && *(p += strspn(p, sep)); p += strcspn(p, sep)) {
+        size_t n = strcspn(p, sep);
+        char *one = tmp(c, n);
+        memcpy(one, p, n);
+        if (!strcasecmp(one, "<local>") ? !strpbrk(t->host, ".:") : like(one, t->host)) return tmp(c, 0);
+    }
+    for (char *p = t->via; p && *(p += strspn(p, sep)); p += strcspn(p, sep)) {
+        size_t n = strcspn(p, sep);
+        char *one = tmp(c, n), *eq;
+        memcpy(one, p, n);
+        if (!(eq = strchr(one, '='))) return one;
+        *eq = 0;
+        if (!strcasecmp(one, t->tls ? "https" : "http")) return eq + 1;
+    }
+    return tmp(c, 0);
+}
+static u32 http_start(Cpu *c, Http *t) {
+    if (!curl_load()) return 12157;
+    if (!t->m) t->m = g_curl.minit();
+    http_end(t);
+    void *k = g_curl.init();
+    if (!t->m || !k) { if (k) g_curl.end(k); return E_MEM; }
+    t->k = k;
+    t->pos = t->at = t->in.n = t->head.n = 0;
+    t->status = t->early = t->outs = t->told = 0;
+    t->wn = 0;
+    t->err = 0;
+    t->got = t->final = t->ended = false;
+    bool v6 = strchr(t->host, ':') && t->host[0] != '[', head = !strcmp(t->method, "HEAD"), get = !strcmp(t->method, "GET"), type = false, accept = false, expect = false;
+    u32 port = t->port ? t->port : t->tls ? 443 : 80;
+    char *url = tmp(c, strlen(t->host) + strlen(t->path) + 40);
+    sprintf(url, "%s://%s%s%s:%u%s", t->tls ? "https" : "http", v6 ? "[" : "", t->host, v6 ? "]" : "", port, t->path);
+    for (char *p = t->hdr; *p;) {
+        size_t n = strcspn(p, "\r\n"), vn;
+        char *l = tmp(c, n);
+        memcpy(l, p, n);
+        hdr_value(l, &vn);
+        type |= hdr_find(l, "Content-Type", 12) != NULL; accept |= hdr_find(l, "Accept", 6) != NULL; expect |= hdr_find(l, "Expect", 6) != NULL;
+        if (hdr_find(l, "Content-Length", 14)) { if (!t->total) t->total = strtoull(hdr_value(l, &vn), NULL, 10); }
+        else { if (!vn) strcpy(strchr(l, ':'), ";"); t->list = g_curl.add(t->list, l); }
+        p += n;
+        p += strspn(p, "\r\n");
+    }
+    if (t->total && head) return E_UNSUP;
+    /* What libcurl would add by itself and WinHTTP does not. */
+    if (!accept) t->list = g_curl.add(t->list, "Accept:");
+    if (!type) t->list = g_curl.add(t->list, "Content-Type:");
+    if (!expect) t->list = g_curl.add(t->list, "Expect:");
     g_curl.set(k, 10002, url);
+    g_curl.set(k, 234, 1L);                                 /* PATH_AS_IS */
     g_curl.set(k, 99, 1L);                                  /* NOSIGNAL */
-    g_curl.set(k, 32, 6L);                                  /* SSLVERSION: TLS 1.2 or newer; certificates are always checked */
+    g_curl.set(k, 84, 2L);                                  /* HTTP/1.1 */
+    g_curl.set(k, 32, t->tls_kinds & 0x2000 ? t->tls_kinds & 0x800 ? 6L : 7L : 6L | 6L << 16); /* SSLVERSION: TLS 1.2 or newer; certificates are always checked */
     g_curl.set(k, 10318, "http,https");
     g_curl.set(k, 10319, t->tls ? "https" : "http,https"); /* a redirect never leaves TLS */
     g_curl.set(k, 52, t->noredir ? 0L : 1L);
-    g_curl.set(k, 68, 10L);
-    if (t->timeout) g_curl.set(k, 155, (long)t->timeout);
-    if (t->up->up->agent) g_curl.set(k, 10018, t->up->up->agent);
-    if (l) g_curl.set(k, 10023, l);
-    if (!strcmp(t->method, "HEAD")) g_curl.set(k, 44, 1L);
-    else if (t->body.n || !strcmp(t->method, "POST")) { g_curl.set(k, 47, 1L); g_curl.set(k, 30120, (i64)t->body.n); g_curl.set(k, 10015, t->body.p ? (char *)t->body.p : ""); }
-    if (strcmp(t->method, "GET") && strcmp(t->method, "HEAD")) g_curl.set(k, 10036, t->method);
-    g_curl.set(k, 20011, http_take); g_curl.set(k, 10001, &t->in);
-    g_curl.set(k, 20079, http_head); g_curl.set(k, 10029, &t->head);
-    int r = g_curl.perform(k);
-    long code = 0;
-    g_curl.info(k, 0x200002, &code);
-    t->status = (u32)code;
-    g_curl.drop(l);
-    g_curl.end(k);
-    t->done = r == 0;
-    if (r) return fail(c, r == 6 ? 12007 : r == 7 ? 12029 : r == 28 ? 12002 : r == 60 || r == 35 || r == 51 ? 12175 : 12152);
-    return 1;
+    g_curl.set(k, 68, (long)t->hops);
+    g_curl.set(k, 156, t->wait[W_CONNECT] ? (long)t->wait[W_CONNECT] + (long)t->wait[W_RESOLVE] > 0x7fffffffL ? 0x7fffffffL : (long)t->wait[W_CONNECT] + (long)t->wait[W_RESOLVE] : 0x7fffffffL);
+    if (t->agent) g_curl.set(k, 10018, t->agent);
+    if (t->access == 1) g_curl.set(k, 10004, "");
+    if (t->access == 3) g_curl.set(k, 10004, http_via(c, t));
+    g_curl.set(k, 265, 1L);                                 /* no headers of a proxy's CONNECT */
+    if (t->cred[0]) { g_curl.set(k, 107, 1L); g_curl.set(k, 10173, t->cred[0]); g_curl.set(k, 10174, t->cred[1] ? t->cred[1] : ""); }
+    if (t->cred[2]) { g_curl.set(k, 111, 1L); g_curl.set(k, 10175, t->cred[2]); g_curl.set(k, 10176, t->cred[3] ? t->cred[3] : ""); }
+    if (t->place) {
+        char *to = tmp(c, strlen(t->host) + strlen(t->place) + 40);
+        bool six = strchr(t->place, ':') && t->place[0] != '[';
+        sprintf(to, "%s%s%s:%u:%s%s%s:%u", v6 ? "[" : "", t->host, v6 ? "]" : "", port, six ? "[" : "", t->place, six ? "]" : "", port);
+        t->to = g_curl.add(NULL, to);
+        g_curl.set(k, 10243, t->to);
+    }
+    g_curl.set(k, 10023, t->list);
+    if (head) g_curl.set(k, 44, 1L);
+    else if (t->total || !get) { g_curl.set(k, 47, 1L); g_curl.set(k, 30120, (i64)t->total); g_curl.set(k, 20012, http_give); g_curl.set(k, 10009, t); g_curl.set(k, 20167, http_seek); g_curl.set(k, 10168, t); }
+    if (!head && strcmp(t->method, "POST") && (t->total || !get)) g_curl.set(k, 10036, t->method);
+    g_curl.set(k, 20011, http_take); g_curl.set(k, 10001, t);
+    g_curl.set(k, 20079, http_head); g_curl.set(k, 10029, t);
+    g_curl.set(k, 20094, http_debug); g_curl.set(k, 10095, t); g_curl.set(k, 41, 1L); /* only to know when a request went out */
+    if (g_curl.madd(t->m, k)) { g_curl.end(k); g_curl.drop(t->list); g_curl.drop(t->to); t->k = t->list = t->to = NULL; return 12152; }
+    http_tell_text(c, t, 1, t->host);
+    return 0;
 }
-API(WinHttpQueryDataAvailable) { Http *t = http(c, A(0), 3); if (!t) return 0; PUT(u32, 1, t->in.n - t->at > 65536 ? 65536 : t->in.n - t->at); return 1; }
-API(WinHttpReadData) { Http *t = http(c, A(0), 3); if (!t) return 0; size_t n = t->in.n - t->at < U(2) ? t->in.n - t->at : U(2); if (n) memcpy(P(void, 1), t->in.p + t->at, n); t->at += n; PUT(u32, 3, n); return 1; }
-API(WinHttpQueryHeaders) {
+static void http_news(Cpu *c, Http *t) {
+    if (t->early) { u32 v = t->early; t->early = 0; http_tell(c, t, 0x8000, &v, 4); }
+    if (t->outs == t->told) return;
+    bool again = t->told;
+    t->told = t->outs;
+    char *url = NULL, *ip = NULL;
+    if (again && !g_curl.info(t->k, 0x100001, &url) && url) http_tell_text(c, t, 0x4000, url);
+    if (!g_curl.info(t->k, 0x100020, &ip) && ip) { http_tell_text(c, t, 2, ip); http_tell_text(c, t, 4, ip); http_tell_text(c, t, 8, ip); }
+    http_tell(c, t, 0x10, NULL, 0);
+    http_tell(c, t, 0x20, &t->out_n, 4);
+}
+static bool http_reached(const Http *t, int op) {
+    if (t->ended) return true;
+    switch (op) {
+    case H_SEND: return t->final || (t->outs && t->pos >= t->opt.n);
+    case H_WRITE: return !t->wn;
+    case H_RECEIVE: return t->final;
+    default: return t->in.n > t->at;
+    }
+}
+static u32 http_pump(Cpu *c, Http *t, int op) { /* until what `op` waits for is there */
+    u64 start = now_ns() / 1000000, last = start;
+    size_t moved = t->moved;
+    for (;;) {
+        if (atomic_load(&t->closed)) return 12017;
+        int left = 0;
+        if (g_curl.mperform(t->m, &left)) return 12152;
+        for (struct { int msg; void *k; union { void *p; int r; } u; } *i; (i = g_curl.minfo(t->m, &left));) if (i->msg == 1) { t->ended = true; t->err = i->u.r; }
+        http_news(c, t);
+        if (http_reached(t, op)) return 0;
+        u64 now = now_ns() / 1000000, end = ~0ull;
+        if (t->moved != moved) { moved = t->moved; last = now; }
+        u32 idle = t->wait[op == H_SEND || op == H_WRITE ? W_SEND : W_RECEIVE], whole = t->wait[W_RESPONSE];
+        if (idle && t->outs) end = last + idle;             /* before that, libcurl has the time to connect */
+        if (whole && op == H_RECEIVE && start + whole < end) end = start + whole;
+        if (now >= end) return 12002;
+        g_curl.mpoll(t->m, NULL, 0, end - now < 1000 ? (int)(end - now) : 1000, NULL);
+    }
+}
+static u32 http_do(Cpu *c, Http *t, int op, u64 buf, u32 n, u32 *did) {
+    u32 e = 0;
+    if (atomic_load(&t->closed)) return 12017;
+    if (op == H_SEND) {
+        t->sent = false;
+        if (!(e = http_start(c, t)) && !(e = http_pump(c, t, op)) && t->err && !t->final) {
+            e = http_error(t->err);
+            u32 why = 2;                                    /* the certificate is not valid */
+            if (e == 12175) http_tell(c, t, 0x10000, &why, 4);
+        }
+        t->sent = !e;
+    } else if (op == H_WRITE) {
+        t->wp = (const u8 *)buf;
+        t->wn = n;
+        *did = n;
+        if (n && !t->ended) { g_curl.pause(t->k, 0); e = http_pump(c, t, op); }
+        t->wn = 0;
+        if (!e && t->err && !t->final) e = http_error(t->err);
+    } else if (op == H_RECEIVE) {
+        http_tell(c, t, 0x40, NULL, 0);
+        e = http_pump(c, t, op);
+        if (!e && !t->final) e = t->err ? http_error(t->err) : 12152;
+        t->got = !e;
+        u32 size = (u32)t->head.n;
+        if (!e) http_tell(c, t, 0x80, &size, 4);
+    } else {
+        if (t->at == t->in.n) {
+            t->at = t->in.n = 0;
+            if ((e = http_pump(c, t, op))) return e;
+            /* A body that is shorter than its Content-Length just ends: the program can tell. */
+            if (!t->in.n && t->err && !(t->err == 18 && hdr_find((char *)t->head.p, "Content-Length", 14))) return http_error(t->err);
+        }
+        size_t have = t->in.n - t->at, most = op == H_READ ? n : 65536;
+        *did = (u32)(have < most ? have : most);
+        if (op == H_READ && *did) { memcpy((void *)buf, t->in.p + t->at, *did); t->at += *did; }
+    }
+    return e;
+}
+static u64 http_worker(Cpu *c) { /* the thread of an asynchronous request */
+    Http *t = P(Http, 0);
+    pthread_mutex_lock(&t->mu);
+    for (;;) {
+        while (!t->op && !atomic_load(&t->closed)) pthread_cond_wait(&t->cv, &t->mu);
+        if (!t->op) break;
+        int op = t->op;
+        u64 buf = t->op_buf;
+        u32 n = t->op_n, did = 0;
+        t->op = 0;
+        pthread_mutex_unlock(&t->mu);
+        u32 e = http_do(c, t, op, buf, n, &did);
+        pthread_mutex_lock(&t->mu);
+        t->busy = false;                                    /* the callback may start the next one */
+        pthread_mutex_unlock(&t->mu);
+        struct { u64 op; u32 e; } bad = {(u64)op, e};
+        if (e) http_tell(c, t, 0x200000, &bad, sizeof bad);
+        else if (op == H_SEND) http_tell(c, t, 0x400000, NULL, 0);
+        else if (op == H_WRITE) http_tell(c, t, 0x100000, &did, 4);
+        else if (op == H_RECEIVE) http_tell(c, t, 0x20000, NULL, 0);
+        else if (op == H_AVAILABLE) http_tell(c, t, 0x40000, &did, 4);
+        else http_tell(c, t, 0x80000, (void *)buf, did);
+        pthread_mutex_lock(&t->mu);
+    }
+    pthread_mutex_unlock(&t->mu);
+    http_bye(c, t);
+    return 0;
+}
+static u64 http_run(Cpu *c, Http *t, int op, u64 buf, u32 n, u64 out) { /* lets go of `t` */
+    u32 e = 0, did = 0;
+    pthread_mutex_lock(&t->mu);
+    if (t->busy || (op == H_SEND ? false : op == H_WRITE || op == H_RECEIVE ? !t->sent : !t->got)) e = 12019;
+    else if (op == H_WRITE && n > t->total - t->pos) e = E_PARAM;
+    else if (t->async && !t->worker) {
+        u64 h = thread_start(c, 0, ps_thunk_fn(http_worker), (u64)t, 0, NULL);
+        if (h) { h_close(h); t->worker = true; } else e = E_MEM;
+    }
+    if (!e) {
+        t->busy = true;
+        if (t->async) { t->op = op; t->op_buf = buf; t->op_n = n; pthread_cond_signal(&t->cv); }
+    }
+    pthread_mutex_unlock(&t->mu);
+    if (!e && !t->async) {
+        e = http_do(c, t, op, buf, n, &did);
+        pthread_mutex_lock(&t->mu);
+        t->busy = false;
+        pthread_mutex_unlock(&t->mu);
+        if (!e && out) memcpy((void *)out, &did, 4);
+    }
+    http_drop(t);
+    return e ? fail(c, e) : 1;
+}
+API(WinHttpSendRequest) {
+    char *s = A(1) ? str_n(c, true, A(1), I(2) == -1 ? -1 : (i64)U(2)) : NULL;
+    u64 data = A(3), ctx = A(6);
+    u32 n = data ? U(4) : 0, total = U(5), e = 0;
     Http *t = http(c, A(0), 3);
-    u32 q = U(1), id = q & 0xffff, *cb = P(u32, 4);
     if (!t) return 0;
-    if (!t->done) return fail(c, 12019);
-    char num[16], *v = NULL;
-    out_ch(&t->head, 0); t->head.n--;
-    const char *name = id == 1 ? "Content-Type" : id == 5 ? "Content-Length" : id == 33 ? "Location" : id == 65535 ? str_in(c, true, A(2)) : id == 11 ? "Last-Modified" : id == 54 ? "ETag" : NULL;
-    if (id == 19) { snprintf(num, sizeof num, "%u", t->status); v = num; }
-    else if (id == 22 || id == 21) v = (char *)t->head.p;
-    else if (id == 20) { v = tmp(c, 64); const char *s = strchr((char *)t->head.p, ' '); s = s ? strchr(s + 1, ' ') : NULL; if (s) snprintf(v, 64, "%.*s", (int)strcspn(s + 1, "\r\n"), s + 1); }
-    else if (name) for (char *p = (char *)t->head.p; p && *p; p = strchr(p, '\n'), p = p ? p + 1 : NULL) { size_t n = strlen(name); if (!strncasecmp(p, name, n) && p[n] == ':') { p += n + 1; while (*p == ' ') p++; size_t k = strcspn(p, "\r\n"); v = tmp(c, k); memcpy(v, p, k); break; } }
-    if (!v) return fail(c, 12150);
-    if (q & 0x20000000) { if (A(3)) *P(u32, 3) = (u32)strtoul(v, NULL, 10); *cb = 4; return 1; }
-    u32 need_n = str_units(true, v) * 2;
-    if (!A(3) || *cb < need_n) { *cb = need_n; return fail(c, E_BUF); }
-    str_out(true, A(3), need_n / 2, v);
-    *cb = need_n - 2;
+    pthread_mutex_lock(&t->mu);
+    if (t->busy) e = 12019;
+    else if (s) e = http_hdr(t, s, 0x20000000);
+    if (!e && hdr_find(t->hdr, "Transfer-Encoding", 17)) e = E_UNSUP; /* chunks that the program frames itself */
+    if (!e) {
+        t->opt.n = 0;
+        out_text(&t->opt, (char *)data, n);
+        t->total = total > n ? total : n;
+        if (ctx) t->ctx = ctx;
+    }
+    pthread_mutex_unlock(&t->mu);
+    if (e) { http_drop(t); return fail(c, e); }
+    return http_run(c, t, H_SEND, 0, 0, 0);
+}
+API(WinHttpWriteData) { Http *t = http(c, A(0), 3); return t ? http_run(c, t, H_WRITE, A(1), U(2), A(3)) : 0; }
+API(WinHttpReceiveResponse) { Http *t = http(c, A(0), 3); return t ? http_run(c, t, H_RECEIVE, 0, 0, 0) : 0; }
+API(WinHttpQueryDataAvailable) { Http *t = http(c, A(0), 3); return t ? http_run(c, t, H_AVAILABLE, 0, 0, A(1)) : 0; }
+API(WinHttpReadData) { Http *t = http(c, A(0), 3); return t ? http_run(c, t, H_READ, A(1), U(2), A(3)) : 0; }
+static u64 http_query(Cpu *c, Http *t) {
+    static const char *const names[] = {"MIME-Version", "Content-Type", "Content-Transfer-Encoding", "Content-ID", "Content-Description", "Content-Length", "Content-Language", "Allow", "Public", "Date", "Expires", "Last-Modified", "Message-ID", "URI",
+        "Derived-From", "Cost", "Link", "Pragma", NULL, NULL, NULL, NULL, NULL, "Connection", "Accept", "Accept-Charset", "Accept-Encoding", "Accept-Language", "Authorization", "Content-Encoding", "Forwarded", "From", "If-Modified-Since", "Location",
+        "Orig-URI", "Referer", "Retry-After", "Server", "Title", "User-Agent", "WWW-Authenticate", "Proxy-Authenticate", "Accept-Ranges", "Set-Cookie", "Cookie", NULL, "Refresh", "Content-Disposition", "Age", "Cache-Control", "Content-Base",
+        "Content-Location", "Content-MD5", "Content-Range", "ETag", "Host", "If-Match", "If-None-Match", "If-Range", "If-Unmodified-Since", "Max-Forwards", "Proxy-Authorization", "Range", "Transfer-Encoding", "Upgrade", "Vary", "Via", "Warning", "Expect",
+        "Proxy-Connection", "Unless-Modified-Since"};
+    u32 q = U(1), id = q & 0xffff, *cb = P(u32, 4), *index = P(u32, 5), skip = index ? *index : 0;
+    char *h = (char *)t->head.p, *v = NULL;
+    size_t n = 0;
+    if (!t->got) return fail(c, 12019);
+    if (q & 0xD0000000) return fail(c, 12154);              /* the request's own headers, and dates as SYSTEMTIME */
+    if (id == 21 || id == 22) { v = h; n = t->head.n; }
+    else if (id >= 18 && id <= 20) {
+        size_t line = strcspn(h, "\r\n"), a = strcspn(h, " \r\n"), b = a + strspn(h + a, " "), e = b + strcspn(h + b, " \r\n");
+        if (id == 18) { v = h; n = a; } else if (id == 19) { v = h + b; n = e - b; } else { v = h + e + (h[e] == ' '); n = line - (size_t)(v - h); }
+    } else {
+        const char *name = id == 65535 ? str_in(c, true, A(2)) : id < sizeof names / sizeof *names ? names[id] : NULL;
+        char *l = h;
+        if (!name) return fail(c, id == 65535 ? E_PARAM : 12154);
+        for (u32 i = 0; (l = hdr_find(l, name, strlen(name))) && i < skip; i++) l = strchr(l, '\n') + 1;
+        if (l) v = hdr_value(l, &n);
+    }
+    if (!v || (id >= 18 && id <= 22 && skip)) return fail(c, 12150);
+    if (!cb) return fail(c, E_PARAM);
+    if (q & 0x28000000) {
+        u32 size = q & 0x20000000 ? 4 : 8;
+        u64 x = strtoull(v, NULL, 10);
+        if (!A(3) || *cb < size) { *cb = size; return fail(c, E_BUF); }
+        memcpy(P(void, 3), &x, size);
+        *cb = size;
+    } else {
+        char *s = tmp(c, n);
+        memcpy(s, v, n);
+        u32 units = str_units(true, s), size = units * 2;
+        u16 *w = need(calloc(units, 2));
+        ps_utf8_to_16(s, -1, w, units);
+        if (id == 21) { u32 o = 0; for (u32 i = 0; i < units; i++) if (w[i] != '\r') w[o++] = w[i] == '\n' ? 0 : w[i]; units = o; size = units * 2; } /* lines that end in NUL */
+        bool fits = A(3) && *cb >= size;
+        if (fits) memcpy(P(void, 3), w, size);
+        free(w);
+        *cb = fits ? size - 2 : size;
+        if (!fits) return fail(c, E_BUF);
+    }
+    if (index) *index = skip + 1;
     return 1;
 }
-API(WinHttpSetOption) { Http *t = http(c, A(0), 0); u32 o = U(1); if (!t) return 0; if (o == 31) { if (A(2) && *P(u32, 2)) return fail(c, E_ACCESS); return 1; } /* certificate checks cannot be turned off */ if (o == 3 || o == 5 || o == 6) t->timeout = *P(u32, 2); if (o == 88 && *P(u32, 2) == 0) t->noredir = true; if (o == 63 && (*P(u32, 2) & 2)) t->noredir = true; return 1; }
-API(WinHttpSetTimeouts) { Http *t = http(c, A(0), 0); if (!t) return 0; t->timeout = U(4); return 1; }
-API(WinHttpCloseHandle) { Obj *o = h_get(c, A(0), T_HTTP); if (!o) return 0; Http *t = o->data; if (t->kind == 3) { free(t->method); free(t->path); free(t->hdr); free(t->body.p); free(t->in.p); free(t->head.p); free(t); o->data = NULL; } h_close(A(0)); return 1; } /* parents may outlive their handle, so they stay */
+API(WinHttpQueryHeaders) { Http *t = http(c, A(0), 3); if (!t) return 0; u64 r = http_query(c, t); http_drop(t); return r; }
+API(WinHttpSetStatusCallback) { Http *t = http(c, A(0), 0); if (!t) return ~0ull; u64 old = t->cb; t->mask = U(2); t->cb = A(1); http_drop(t); return old; }
+static u32 http_option(Cpu *c, Http *t, u32 o, u64 p, u32 n) { /* an option that would not do what it says is refused */
+    u32 v = 0;
+    if (o == 47) return p ? E_UNSUP : 0;                    /* a certificate of the client's: none */
+    if (!p) return E_PARAM;
+    if (o == 45) { if (n != 8) return E_BUF; memcpy(&t->ctx, (void *)p, 8); return 0; }
+    if (o == 38) { u64 s[3]; if (n < 24) return E_BUF; memcpy(s, (void *)p, 24); return http_proxy(t, (u32)s[0], str_in(c, true, s[1]), str_in(c, true, s[2])) ? 0 : E_PARAM; }
+    if (o == 41) { http_put(&t->agent, str_in(c, true, p)); return 0; }
+    if (o == 203) { char *s = str_in(c, true, p); if (t->kind != 3) return 12018; if (strpbrk(s, "/@?# \t\r\n")) return E_PARAM; http_put(&t->place, *s ? s : NULL); return 0; }
+    if (o >= 0x1000 && o <= 0x1003) { http_put(&t->cred[o - 0x1000], str_in(c, true, p)); return 0; }
+    if (n < 4) return E_BUF;
+    memcpy(&v, (void *)p, 4);
+    switch (o) {
+    case 2: case 3: case 5: case 6: case 7: t->wait[o == 2 ? W_RESOLVE : o == 3 ? W_CONNECT : o == 5 ? W_SEND : o == 6 ? W_RECEIVE : W_RESPONSE] = v == ~0u ? 0 : v; return 0;
+    case 31: return v ? E_ACCESS : 0;                       /* certificate checks cannot be turned off */
+    case 63: if (v & ~0xfu) return E_UNSUP; if (v & 2) t->noredir = true; return 0; /* no cookies are kept, nobody is logged on unasked and no connection is used again */
+    case 84: if (!(v & 0x2800)) return E_UNSUP; t->tls_kinds = v & 0x2800; return 0;
+    case 88: if (v > 2) return E_PARAM; t->noredir = v == 0; return 0;
+    case 89: t->hops = v > 0x7fffffff ? 0x7fffffff : v; return 0;
+    case 77: return v <= 2 ? 0 : E_PARAM;
+    case 4: case 12: case 13: case 73: case 74: case 90: case 91: case 92: case 111: case 118: case 133: return 0; /* limits and permissions that need not be used */
+    default: return 12009;
+    }
+}
+API(WinHttpSetOption) { u32 o = U(1), n = U(3); u64 p = A(2); Http *t = http(c, A(0), 0); if (!t) return 0; u32 e = http_option(c, t, o, p, n); http_drop(t); return e ? fail(c, e) : 1; }
+API(WinHttpSetTimeouts) {
+    i32 v[4] = {I(1), I(2), I(3), I(4)};
+    for (int i = 0; i < 4; i++) if (v[i] < -1) return fail(c, E_PARAM);
+    Http *t = http(c, A(0), 0);
+    if (!t) return 0;
+    for (int i = 0; i < 4; i++) t->wait[i] = v[i] < 0 ? 0 : (u32)v[i];
+    http_drop(t);
+    return 1;
+}
+API(WinHttpSetCredentials) { /* Basic only */
+    u32 whose = U(1), scheme = U(2);
+    char *user = str_in(c, true, A(3)), *password = str_in(c, true, A(4));
+    if (whose > 1 || !user) return fail(c, E_PARAM);
+    if (scheme != 1) return fail(c, E_UNSUP);
+    Http *t = http(c, A(0), 3);
+    if (!t) return 0;
+    http_put(&t->cred[whose * 2], user);
+    http_put(&t->cred[whose * 2 + 1], password);
+    http_drop(t);
+    return 1;
+}
+API(WinHttpCloseHandle) {
+    Http *t = http(c, A(0), 0);
+    if (!t) return 0;
+    pthread_mutex_lock(&t->mu);
+    bool first = !atomic_exchange(&t->closed, true), worker = t->worker;
+    pthread_cond_signal(&t->cv);
+    pthread_mutex_unlock(&t->mu);
+    if (t->m) g_curl.mwake(t->m);
+    if (first && !worker) http_bye(c, t);                   /* else the worker does, after its last callback */
+    http_drop(t);
+    return first ? 1 : fail(c, E_HANDLE);
+}
 API(WinHttpCrackUrl) { u16 *u = P(u16, 0); u8 *o = P(u8, 3); char *s = str_n(c, true, A(0), U(1) ? (i64)U(1) : -1), *p = strstr(s, "://"); if (!p) return fail(c, 12006); bool tls = !strncasecmp(s, "https", 5); size_t sl = (size_t)(p - s), h = sl + 3, hl = strcspn(s + h, "/:?#"); u32 port = tls ? 443 : 80; size_t at = h + hl; if (s[at] == ':') { port = (u32)strtoul(s + at + 1, NULL, 10); at += strcspn(s + at, "/?#"); } size_t pl = strcspn(s + at, "?#"), xl = strlen(s + at + pl); struct { int off; size_t a, n; } f[4] = {{8, 0, sl}, {24, h, hl}, {64, at, pl}, {80, at + pl, xl}}; for (int i = 0; i < 4; i++) { u64 q; u32 n; memcpy(&q, o + f[i].off, 8); memcpy(&n, o + f[i].off + 8, 4); if (q && n) { if (n <= f[i].n) return fail(c, E_BUF); memcpy((void *)q, u + f[i].a, f[i].n * 2); ((u16 *)q)[f[i].n] = 0; } else if (n) { q = (u64)(u + f[i].a); memcpy(o + f[i].off, &q, 8); } n = (u32)f[i].n; memcpy(o + f[i].off + 8, &n, 4); } i32 sch = tls ? 2 : 1; memcpy(o + 20, &sch, 4); u16 pt = (u16)port; memcpy(o + 36, &pt, 2); return 1; }
 
 /* ==== PNG ==== */

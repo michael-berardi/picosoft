@@ -260,6 +260,7 @@ typedef struct Obj {
     void *data;
     u64 size;
     char *name;
+    u8 *sd;                     /* the security descriptor it was made with, self-relative */
 } Obj;
 #define SOCK0 0x200000ull
 static Obj **g_h;
@@ -317,7 +318,7 @@ static void obj_free(Obj *o) {
     free(o->names);
     if (o->d) closedir(o->d);
     if (o->type == T_HASH) free(o->data);
-    free(o->path); free(o->mask); free(o->name);
+    free(o->path); free(o->mask); free(o->name); free(o->sd);
     free(o);
 }
 static bool h_close(u64 h) {
@@ -1488,16 +1489,426 @@ API(WaitForMultipleObjects) {
 }
 ALIAS(WaitForMultipleObjectsEx, WaitForMultipleObjects)
 static void signal_obj(Obj *o, bool on) { pthread_mutex_lock(&g_lock); o->signaled = on; if (on) pthread_cond_broadcast(&g_cond); pthread_mutex_unlock(&g_lock); }
+/* ---- who runs the program, and who may use what it makes ---- */
+/* The user and group are the host's: S-1-22-1-uid and S-1-22-2-gid, the way Samba writes Unix accounts. A program is an ordinary user
+ * unless the host runs it as root. Everything here only tells; what the user may do is up to the host. */
+enum { E_BADOWNER = 1307, E_REV = 1305, E_BADACL = 1336, E_BADSID = 1337, E_BADSD = 1338, SID_MAX = 68 };
+static u32 sid_len(const u8 *s) { return 8 + 4u * s[1]; }
+static bool sid_ok(const u8 *s) { return s && s[0] == 1 && s[1] <= 15; }
+static bool sid_eq(const u8 *a, const u8 *b) { return sid_ok(a) && sid_ok(b) && a[1] == b[1] && !memcmp(a, b, sid_len(a)); }
+static void sid_make(u8 *s, u64 auth, u32 n, const u32 *sub) {
+    s[0] = 1; s[1] = (u8)n;
+    for (int i = 0; i < 6; i++) s[2 + i] = (u8)(auth >> (40 - 8 * i));
+    if (n) memcpy(s + 8, sub, 4 * n);
+}
+static void sid_user(u8 *s) { sid_make(s, 22, 2, (u32[]){1, (u32)geteuid()}); }
+static void sid_group(u8 *s) { sid_make(s, 22, 2, (u32[]){2, (u32)getegid()}); }
+static const struct { char id[3]; u8 auth, n; u32 sub[2]; } g_sids[] = {
+    {"WD", 1, 1, {0}}, {"CO", 3, 1, {0}}, {"CG", 3, 1, {1}}, {"OW", 3, 1, {4}}, {"NU", 5, 1, {2}}, {"IU", 5, 1, {4}}, {"SU", 5, 1, {6}}, {"AN", 5, 1, {7}}, {"PS", 5, 1, {10}},
+    {"AU", 5, 1, {11}}, {"RC", 5, 1, {12}}, {"SY", 5, 1, {18}}, {"LS", 5, 1, {19}}, {"NS", 5, 1, {20}}, {"BA", 5, 2, {32, 544}}, {"BU", 5, 2, {32, 545}}, {"BG", 5, 2, {32, 546}},
+    {"PU", 5, 2, {32, 547}}, {"AC", 15, 2, {2, 1}}, {"LW", 16, 1, {4096}}, {"ME", 16, 1, {8192}}, {"HI", 16, 1, {12288}}, {"SI", 16, 1, {16384}}};
+static bool sid_known(const char *id, u8 *s) {
+    for (size_t i = 0; i < sizeof g_sids / sizeof *g_sids; i++) if (!strncmp(g_sids[i].id, id, 2)) { sid_make(s, g_sids[i].auth, g_sids[i].n, g_sids[i].sub); return true; }
+    return false;
+}
+static bool num_in(const char **p, u64 max, u64 *v) { /* decimal, or hexadecimal after 0x */
+    const char *s = *p;
+    int base = s[0] == '0' && (s[1] | 32) == 'x' ? 16 : 10;
+    char *e;
+    if (base == 16) s += 2;
+    if (!(base == 16 ? isxdigit((u8)*s) : isdigit((u8)*s))) return false;
+    errno = 0;
+    *v = strtoull(s, &e, base);
+    *p = e;
+    return !errno && *v <= max;
+}
+static bool sid_read(const char **p, u8 *out) { /* S-1-..., or the two letters of a well-known one */
+    const char *s = *p;
+    u64 v, auth;
+    u32 sub[15], n = 0;
+    if (strncasecmp(s, "S-1-", 4)) { if (!sid_known(s, out)) return false; *p += 2; return true; }
+    s += 4;
+    if (!num_in(&s, (1ull << 48) - 1, &auth)) return false;
+    while (*s == '-') { s++; if (n == 15 || !isdigit((u8)*s)) return false; v = 0; while (isdigit((u8)*s)) { v = v * 10 + (u64)(*s++ - '0'); if (v > 0xffffffff) return false; } sub[n++] = (u32)v; }
+    if (!n) return false;
+    sid_make(out, auth, n, sub);
+    *p = s;
+    return true;
+}
+static void sid_text(const u8 *s, char *t, size_t cap) {
+    u64 auth = 0;
+    for (int i = 2; i < 8; i++) auth = auth << 8 | s[i];
+    int n = snprintf(t, cap, auth >> 32 ? "S-1-0x%012llx" : "S-1-%llu", (unsigned long long)auth);
+    for (u32 i = 0; i < s[1]; i++) { u32 v; memcpy(&v, s + 8 + 4 * i, 4); n += snprintf(t + n, cap - (size_t)n, "-%u", v); }
+}
+API(IsValidSid) { return sid_ok(P(u8, 0)); }
+API(EqualSid) { return sid_eq(P(u8, 0), P(u8, 1)); }
+API(GetLengthSid) { return sid_len(P(u8, 0)); }
+API(GetSidLengthRequired) { return 8 + 4 * (A(0) & 255); }
+API(GetSidIdentifierAuthority) { return A(0) + 2; }
+API(GetSidSubAuthorityCount) { return A(0) + 1; }
+API(GetSidSubAuthority) { return A(0) + 8 + 4ull * U(1); }
+API(CopySid) { u8 *s = P(u8, 2); if (!sid_ok(s)) return fail(c, E_BADSID); if (U(0) < sid_len(s)) return fail(c, E_BUF); memmove(P(void, 1), s, sid_len(s)); return 1; }
+API(InitializeSid) { u8 *a = P(u8, 1); u32 n = U(2) & 255; if (n > 15) return fail(c, E_PARAM); memset(P(u8, 0), 0, 8 + 4 * n); P(u8, 0)[0] = 1; P(u8, 0)[1] = (u8)n; memcpy(P(u8, 0) + 2, a, 6); return 1; }
+API(AllocateAndInitializeSid) {
+    u32 n = U(1) & 255, sub[8];
+    if (!A(0) || !A(10) || !n || n > 8) return fail(c, E_PARAM);
+    for (u32 i = 0; i < n; i++) sub[i] = U(2 + (int)i);
+    u8 *s = need(malloc(SID_MAX));
+    sid_make(s, 0, n, sub);
+    memcpy(s + 2, P(void, 0), 6);
+    *P(u64, 10) = (u64)s;
+    return 1;
+}
+API(FreeSid) { free(P(void, 0)); return 0; }
+AW(ConvertSidToStringSid) {
+    char t[256];
+    if (!A(1)) return fail(c, E_PARAM);
+    if (!sid_ok(P(u8, 0))) return fail(c, E_BADSID);
+    sid_text(P(u8, 0), t, sizeof t);
+    *P(u64, 1) = W ? (u64)wide_dup(t) : (u64)need(strdup(t));
+    return 1;
+}
+AW(ConvertStringSidToSid) {
+    const char *s = str_in(c, W, A(0));
+    u8 b[SID_MAX];
+    if (!s || !A(1)) return fail(c, E_PARAM);
+    if (!sid_read(&s, b) || *s) return fail(c, E_BADSID);
+    u8 *r = need(malloc(sid_len(b)));
+    memcpy(r, b, sid_len(b));
+    *P(u64, 1) = (u64)r;
+    return 1;
+}
+API(CreateWellKnownSid) {
+    static const struct { u8 type; char id[3]; } k[] = {{1, "WD"}, {3, "CO"}, {4, "CG"}, {9, "NU"}, {11, "IU"}, {12, "SU"}, {13, "AN"}, {16, "PS"}, {17, "AU"}, {18, "RC"}, {22, "SY"}, {23, "LS"}, {24, "NS"}, {26, "BA"}, {27, "BU"}, {28, "BG"}};
+    u8 s[SID_MAX];
+    u32 *n = P(u32, 3), have;
+    size_t i = 0;
+    while (i < sizeof k / sizeof *k && k[i].type != U(0)) i++;
+    if (!n || i == sizeof k / sizeof *k) return fail(c, E_PARAM);
+    sid_known(k[i].id, s);
+    have = *n;
+    *n = sid_len(s);
+    if (!A(2) || have < *n) return fail(c, E_BUF);
+    memcpy(P(void, 2), s, *n);
+    return 1;
+}
+AW(LookupAccountSid) { /* names the user as GetUserName does; accounts of the host stay unknown */
+    u8 me[SID_MAX], all[SID_MAX];
+    u32 *n = P(u32, 3), *d = P(u32, 5);
+    if (!sid_ok(P(u8, 1))) return fail(c, E_BADSID);
+    if (!n || !d) return fail(c, E_PARAM);
+    sid_user(me);
+    sid_known("WD", all);
+    bool mine = sid_eq(P(u8, 1), me);
+    if (!mine && !sid_eq(P(u8, 1), all)) return fail(c, 1332);
+    const char *name = mine ? "user" : "Everyone", *dom = mine ? "PICOSOFT" : "";
+    u32 a = str_units(W, name), b = str_units(W, dom);
+    if (*n < a || *d < b || !A(2) || !A(4)) { *n = a; *d = b; return fail(c, E_BUF); }
+    *n = str_out(W, A(2), *n, name);
+    *d = str_out(W, A(4), *d, dom);
+    PUT(u32, 6, mine ? 1 : 5);
+    return 1;
+}
+
+/* Tokens: only the program's own can be opened, and only to be read. */
+static u64 token_open(u32 access) { Obj *o = obj_new(T_TOKEN); o->max = (i32)access; return h_add(o); }
+API(OpenProcessToken) {
+    if (!A(2)) return fail(c, E_PARAM);
+    Obj *o = h_get(c, A(0), T_PROC);
+    if (!o) return 0;
+    if (o != &g_self_proc) return fail(c, E_ACCESS);
+    *P(u64, 2) = token_open(U(1));
+    return 1;
+}
+API(OpenThreadToken) { return !h_get(c, A(0), T_THREAD) ? 0 : fail(c, 1008); } /* no thread acts for somebody else */
+static bool token_ok(Cpu *c, u64 h, u32 want) {
+    if (h == (u64)-4 || h == (u64)-6) return want == 8 || fail(c, E_ACCESS); /* GetCurrentProcessToken, GetCurrentThreadEffectiveToken */
+    if (h == (u64)-5) return fail(c, 1008);
+    Obj *o = h_get(c, h, T_TOKEN);
+    if (!o) return false;
+    u32 a = (u32)o->max;
+    return a & (want | 0x12000000) || (want == 8 && a & 0x80000000) || fail(c, E_ACCESS);
+}
+static u32 token_groups(u8 (*s)[SID_MAX]) { u32 n = 3; sid_group(s[0]); sid_known("WD", s[1]); sid_known("AU", s[2]); if (!geteuid()) sid_known("BA", s[n++]); return n; }
+API(GetTokenInformation) {
+    u8 b[512] = {0}, s[4][SID_MAX], *out = P(u8, 2);
+    u32 n = 4, k = 1, v = 0, attr = 0, at = 0, cls = U(1);
+    bool list = false;
+    if (!token_ok(c, A(0), 8)) return 0;
+    switch (cls) {
+    case 1: sid_user(s[0]); at = 16; break;                                         /* TokenUser */
+    case 2: k = token_groups(s); attr = 7; list = true; at = 8 + 16 * k; break;     /* TokenGroups */
+    case 3: break;                                                                  /* TokenPrivileges: none */
+    case 4: sid_user(s[0]); at = 8; break;                                          /* TokenOwner */
+    case 5: sid_group(s[0]); at = 8; break;                                         /* TokenPrimaryGroup */
+    case 8: case 12: case 18: v = 1; break;                                         /* TokenType: primary; TokenSessionId; TokenElevationType: default */
+    case 20: v = !geteuid(); break;                                                 /* TokenElevation */
+    case 25: sid_known(geteuid() ? "ME" : "HI", s[0]); attr = 0x60; at = 16; break; /* TokenIntegrityLevel */
+    case 24: case 26: case 29: break;                                               /* virtualization, UI access, app container: off */
+    default: return fail(c, cls && cls < 49 ? E_UNSUP : E_PARAM);
+    }
+    if (at) {
+        n = at;
+        if (list) memcpy(b, &k, 4);
+        for (u32 i = 0; i < k; i++) {
+            u8 *e = b + (list ? 8 + 16 * i : 0);
+            u64 p = (u64)out + n;
+            memcpy(e, &p, 8);
+            if (at >= 16) memcpy(e + 8, &attr, 4);
+            memcpy(b + n, s[i], sid_len(s[i]));
+            n += sid_len(s[i]);
+        }
+    } else memcpy(b, &v, 4);
+    PUT(u32, 4, n);
+    if (!out || U(3) < n) return fail(c, E_BUF);
+    memcpy(out, b, n);
+    return 1;
+}
+API(CheckTokenMembership) {
+    u8 s[5][SID_MAX];
+    if (A(0)) return token_ok(c, A(0), 8) ? fail(c, 1309) : 0; /* asks for an impersonation token, and there is none */
+    if (!sid_ok(P(u8, 1))) return fail(c, E_BADSID);
+    if (!A(2)) return fail(c, E_PARAM);
+    u32 n = token_groups(s), yes = 0;
+    sid_user(s[n++]);
+    for (u32 i = 0; i < n; i++) yes |= sid_eq(s[i], P(u8, 1));
+    *P(u32, 2) = yes;
+    return 1;
+}
+API(IsUserAnAdmin) { return !geteuid(); }
+AW(LookupPrivilegeValue) {
+    static const struct { const char *name; u32 id; } k[] = {{"SeSecurityPrivilege", 8}, {"SeTakeOwnershipPrivilege", 9}, {"SeBackupPrivilege", 17}, {"SeRestorePrivilege", 18}, {"SeShutdownPrivilege", 19}, {"SeDebugPrivilege", 20}, {"SeChangeNotifyPrivilege", 23}, {"SeCreateSymbolicLinkPrivilege", 35}};
+    const char *s = str_in(c, W, A(1));
+    for (size_t i = 0; s && A(2) && i < sizeof k / sizeof *k; i++) if (!strcasecmp(k[i].name, s)) { *P(u64, 2) = k[i].id; return 1; }
+    return fail(c, s && A(2) ? 1313 : E_PARAM);
+}
+API(AdjustTokenPrivileges) { /* the token has no privileges, so none can be turned on */
+    if (!token_ok(c, A(0), 0x20)) return 0;
+    if (!U(1) && !A(2)) return fail(c, E_PARAM);
+    if (A(4)) { PUT(u32, 5, 4); if (U(3) < 4) return fail(c, E_BUF); *P(u32, 4) = 0; }
+    set_err(c, !U(1) && *P(u32, 2) ? 1300 : 0);
+    return 1;
+}
+API(ProcessIdToSessionId) { /* one session; processes of the host are not the program's business */
+    bool ok = U(0) == (u32)getpid();
+    if (!A(1)) return fail(c, E_PARAM);
+    pthread_mutex_lock(&g_lock);
+    for (u32 i = 0; i < g_hn && !ok; i++) ok = g_h[i] && g_h[i]->type == T_PROC && (u32)g_h[i]->pid == U(0);
+    pthread_mutex_unlock(&g_lock);
+    if (!ok) return fail(c, E_PARAM);
+    *P(u32, 1) = 1;
+    return 1;
+}
+
+/* Security descriptors: a head with offsets (self-relative) or with addresses. */
+enum { SD_DACL = 4, SD_SACL = 16, SD_REL = 0x8000 };
+typedef struct Sd { u32 ctl; const u8 *part[4]; } Sd; /* owner, group, SACL, DACL */
+static u32 acl_len(const u8 *a) { u16 n; memcpy(&n, a + 2, 2); return n; }
+static bool sd_open(const u8 *p, Sd *d) {
+    u16 ctl;
+    if (!p || p[0] != 1) return false;
+    memcpy(&ctl, p + 2, 2);
+    d->ctl = ctl;
+    for (int i = 0; i < 4; i++) {
+        u32 at;
+        u64 to;
+        memcpy(&at, p + 4 + 4 * i, 4);
+        if (ctl & SD_REL) to = at ? (u64)p + at : 0; else memcpy(&to, p + 8 + 8 * i, 8);
+        if (i > 1 && !(ctl & (i == 2 ? SD_SACL : SD_DACL))) to = 0;
+        d->part[i] = (const u8 *)to;
+        if (to && (i < 2 ? !sid_ok((u8 *)to) : acl_len((u8 *)to) < 8)) return false;
+    }
+    return true;
+}
+static u32 sd_size(const Sd *d) { u32 n = 20; for (int i = 0; i < 4; i++) if (d->part[i]) n += i < 2 ? sid_len(d->part[i]) : (acl_len(d->part[i]) + 3) & ~3u; return n; }
+static u8 *sd_pack(const Sd *d) { /* one self-relative block, to be freed with LocalFree */
+    u8 *b = need(calloc(1, sd_size(d)));
+    u16 ctl = (u16)(d->ctl | SD_REL);
+    u32 at = 20;
+    b[0] = 1;
+    memcpy(b + 2, &ctl, 2);
+    for (int i = 0; i < 4; i++) if (d->part[i]) {
+        u32 n = i < 2 ? sid_len(d->part[i]) : acl_len(d->part[i]);
+        memcpy(b + 4 + 4 * i, &at, 4);
+        memcpy(b + at, d->part[i], n);
+        at += (n + 3) & ~3u;
+    }
+    return b;
+}
+/* What a new object gets from its SECURITY_ATTRIBUTES: an error, or a copy of the descriptor with the owner filled in (NULL when none was given).
+ * The owner can be the user or the bottle's administrators, never somebody else. */
+static u32 sd_from_attr(u64 attr, u8 **out) {
+    u8 me[SID_MAX], grp[SID_MAX], ba[SID_MAX];
+    u64 p = 0;
+    Sd d;
+    *out = NULL;
+    if (attr) memcpy(&p, (u8 *)attr + 8, 8);
+    if (!p) return 0;
+    if (!sd_open((u8 *)p, &d)) return E_BADSD;
+    sid_user(me); sid_group(grp); sid_known("BA", ba);
+    if (!d.part[0]) d.part[0] = me;
+    if (!d.part[1]) d.part[1] = grp;
+    if (!sid_eq(d.part[0], me) && !sid_eq(d.part[0], ba)) return E_BADOWNER;
+    *out = sd_pack(&d);
+    return 0;
+}
+static u32 ace_rights(const char **p, u32 *mask) {
+    static const struct { char id[3]; u32 v; } k[] = {{"GA", 0x10000000}, {"GR", 0x80000000}, {"GW", 0x40000000}, {"GX", 0x20000000}, {"RC", 0x20000}, {"SD", 0x10000}, {"WD", 0x40000}, {"WO", 0x80000},
+        {"CC", 1}, {"DC", 2}, {"LC", 4}, {"SW", 8}, {"RP", 16}, {"WP", 32}, {"DT", 64}, {"LO", 128}, {"CR", 256}, {"FA", 0x1F01FF}, {"FR", 0x120089}, {"FW", 0x120116}, {"FX", 0x1200A0},
+        {"KA", 0xF003F}, {"KR", 0x20019}, {"KW", 0x20006}, {"KX", 0x20019}, {"NW", 1}, {"NR", 2}, {"NX", 4}};
+    u64 v;
+    *mask = 0;
+    if (isdigit((u8)**p)) { if (!num_in(p, 0xffffffff, &v)) return E_BADACL; *mask = (u32)v; }
+    while (**p && **p != ';') {
+        size_t i = 0;
+        while (i < sizeof k / sizeof *k && strncmp(k[i].id, *p, 2)) i++;
+        if (i == sizeof k / sizeof *k) return E_BADACL;
+        *mask |= k[i].v;
+        *p += 2;
+    }
+    return 0;
+}
+static u32 sddl_acl(const char **p, bool sacl, u8 **acl, u32 *ctl) { /* flags, then (type;flags;rights;;;SID)... */
+    static const char fl[][3] = {"OI", "CI", "NP", "IO", "ID", "", "SA", "FA"};
+    const char *s = *p;
+    u32 n = 8, count = 0;
+    u8 *b = need(calloc(1, 65536 + 8 + SID_MAX));
+    *acl = b;
+    *ctl |= sacl ? SD_SACL : SD_DACL;
+    for (;;) {
+        if (!sacl && !strncmp(s, "NO_ACCESS_CONTROL", 17)) { *p = s + 17; free(b); *acl = NULL; return 0; }
+        if (!strncmp(s, "AR", 2)) { *ctl |= sacl ? 0x200 : 0x100; s += 2; }
+        else if (!strncmp(s, "AI", 2)) { *ctl |= sacl ? 0x800 : 0x400; s += 2; }
+        else if (*s == 'P') { *ctl |= sacl ? 0x2000 : 0x1000; s++; }
+        else break;
+    }
+    for (; *s == '('; count++) {
+        u8 type, flags = 0, *e = b + n;
+        u32 mask;
+        s++;
+        if (!strncmp(s, "A;", 2) && !sacl) { type = 0; s += 2; }
+        else if (!strncmp(s, "D;", 2) && !sacl) { type = 1; s += 2; }
+        else if (!strncmp(s, "AU;", 3) && sacl) { type = 2; s += 3; }
+        else if (!strncmp(s, "ML;", 3) && sacl) { type = 17; s += 3; }
+        else return E_BADACL; /* object and conditional entries too: leaving one out would change who gets in */
+        while (*s != ';') { int i = 0; while (i < 8 && (!*fl[i] || strncmp(fl[i], s, 2))) i++; if (i == 8) return E_BADACL; flags |= (u8)(i < 5 ? 1 << i : i == 6 ? 0x40 : 0x80); s += 2; }
+        s++;
+        if (ace_rights(&s, &mask)) return E_BADACL;
+        if (strncmp(s, ";;;", 3)) return E_BADACL;
+        s += 3;
+        if (!sid_read(&s, e + 8)) return E_BADSID;
+        if (*s++ != ')') return E_BADACL;
+        u16 z = (u16)(8 + sid_len(e + 8));
+        e[0] = type; e[1] = flags;
+        memcpy(e + 2, &z, 2);
+        memcpy(e + 4, &mask, 4);
+        if ((n += z) > 65532) return E_BADACL;
+    }
+    u16 size = (u16)n, k = (u16)count;
+    b[0] = 2;
+    memcpy(b + 2, &size, 2);
+    memcpy(b + 4, &k, 2);
+    *p = s;
+    return 0;
+}
+AW(ConvertStringSecurityDescriptorToSecurityDescriptor) {
+    static const char part[] = "OGSD";
+    const char *s = str_in(c, W, A(0)), *at;
+    u8 sid[2][SID_MAX], *acl[2] = {0};
+    u32 e = 0, seen = 0;
+    Sd d = {0};
+    if (!s || !A(2)) return fail(c, E_PARAM);
+    if (U(1) != 1) return fail(c, E_REV);
+    while (*s && !e) {
+        at = strchr(part, *s);
+        int i = at ? (int)(at - part) : 0;
+        if (!at || s[1] != ':' || seen & 1u << i) { e = E_PARAM; break; }
+        seen |= 1u << i;
+        s += 2;
+        if (i < 2) { if (sid_read(&s, sid[i])) d.part[i] = sid[i]; else e = E_BADSID; }
+        else { e = sddl_acl(&s, i == 2, &acl[i - 2], &d.ctl); d.part[i] = acl[i - 2]; }
+    }
+    if (!e) { PUT(u32, 3, sd_size(&d)); *P(u64, 2) = (u64)sd_pack(&d); }
+    free(acl[0]); free(acl[1]);
+    return e ? fail(c, e) : 1;
+}
+API(InitializeSecurityDescriptor) { if (U(1) != 1) return fail(c, E_REV); memset(P(void, 0), 0, 40); *P(u8, 0) = 1; return 1; }
+API(IsValidSecurityDescriptor) { Sd d; return sd_open(P(u8, 0), &d) ? 1 : fail(c, E_BADSD); }
+API(GetSecurityDescriptorLength) { Sd d; return !sd_open(P(u8, 0), &d) ? 0 : d.ctl & SD_REL ? sd_size(&d) : sd_size(&d) + 20; }
+API(GetSecurityDescriptorControl) { Sd d; if (!sd_open(P(u8, 0), &d)) return fail(c, E_BADSD); PUT(u16, 1, d.ctl); PUT(u32, 2, 1); return 1; }
+static u64 sd_sid(Cpu *c, int i) { Sd d; if (!sd_open(P(u8, 0), &d)) return fail(c, E_BADSD); if (!A(1)) return fail(c, E_PARAM); *P(u64, 1) = (u64)d.part[i]; PUT(u32, 2, d.ctl >> i & 1); return 1; }
+API(GetSecurityDescriptorOwner) { return sd_sid(c, 0); }
+API(GetSecurityDescriptorGroup) { return sd_sid(c, 1); }
+API(GetSecurityDescriptorDacl) {
+    Sd d;
+    if (!sd_open(P(u8, 0), &d)) return fail(c, E_BADSD);
+    if (!A(1)) return fail(c, E_PARAM);
+    *P(u32, 1) = !!(d.ctl & SD_DACL);
+    if (d.ctl & SD_DACL) { PUT(u64, 2, (u64)d.part[3]); PUT(u32, 3, d.ctl >> 3 & 1); }
+    return 1;
+}
+static u64 sd_put(Cpu *c, int i, u64 part, u32 set, u32 clear) { /* only a descriptor made of addresses can be changed */
+    Sd d;
+    if (!sd_open(P(u8, 0), &d) || d.ctl & SD_REL) return fail(c, E_BADSD);
+    u16 ctl = (u16)((d.ctl & ~clear) | set);
+    if (part && (i < 2 ? !sid_ok((u8 *)part) : acl_len((u8 *)part) < 8)) return fail(c, i < 2 ? E_BADSID : E_BADACL);
+    memcpy(P(u8, 0) + 2, &ctl, 2);
+    memcpy(P(u8, 0) + 8 + 8 * i, &part, 8);
+    return 1;
+}
+API(SetSecurityDescriptorOwner) { return sd_put(c, 0, A(1), I(2) ? 1 : 0, 1); }
+API(SetSecurityDescriptorGroup) { return sd_put(c, 1, A(1), I(2) ? 2 : 0, 2); }
+API(SetSecurityDescriptorDacl) { return sd_put(c, 3, I(1) ? A(2) : 0, I(1) ? SD_DACL | (I(3) ? 8u : 0) : 0, SD_DACL | 8); }
+API(GetSecurityInfo) { /* returns its error. Tells what is known for certain: the descriptor an object was made with, or the owner that the host has */
+    u8 own[SID_MAX], grp[SID_MAX];
+    u32 what = U(2);
+    struct stat st;
+    Sd d = {0};
+    Obj *o = h_get(c, A(0), 0);
+    if (!o) return E_HANDLE;
+    if (!what || what & ~7u || (U(1) != 6 && !(U(1) == 1 && o->type == T_FILE))) return E_UNSUP;
+    if (!A(7)) return E_PARAM;
+    if (o->sd) { if (!sd_open(o->sd, &d)) return E_BADSD; }
+    else if (o->type == T_FILE) {
+        if (fstat(o->fd, &st)) return err_of(errno);
+        if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) return E_UNSUP; /* the other end of a pipe or socket can be anybody's */
+        sid_make(own, 22, 2, (u32[]){1, (u32)st.st_uid});
+        sid_make(grp, 22, 2, (u32[]){2, (u32)st.st_gid});
+        d.part[0] = own; d.part[1] = grp;
+    } else if (o->type == T_EVENT || o->type == T_MUTEX || o->type == T_SEM || o->type == T_TIMER || o->type == T_THREAD || o->type == T_PROC || o->type == T_TOKEN) {
+        sid_user(own); sid_group(grp);
+        d.part[0] = own; d.part[1] = grp;
+    } else return E_UNSUP;
+    if (what & 4 && !(d.ctl & SD_DACL)) return E_UNSUP; /* no list is known; an empty answer would read as open to all */
+    if (!(what & 1)) d.part[0] = NULL;
+    if (!(what & 2)) d.part[1] = NULL;
+    if (!(what & 4)) { d.part[3] = NULL; d.ctl &= ~0x150Cu; }
+    d.part[2] = NULL;
+    d.ctl &= ~0x2A30u;
+    u8 *r = sd_pack(&d);
+    sd_open(r, &d);
+    if (what & 1) PUT(u64, 3, (u64)d.part[0]);
+    if (what & 2) PUT(u64, 4, (u64)d.part[1]);
+    if (what & 4) PUT(u64, 5, (u64)d.part[3]);
+    *P(u64, 7) = (u64)r;
+    return 0;
+}
+
 static u64 named(Cpu *c, int type, const char *name, Obj **out) { /* names reach across the threads of one program */
+    u8 *sd;
+    u32 e = sd_from_attr(A(0), &sd);
+    if (e) { *out = NULL; return fail(c, e); }
     set_err(c, 0);
     if (name) {
         pthread_mutex_lock(&g_lock);
         for (u32 i = 0; i < g_hn; i++) if (g_h[i] && g_h[i]->name && g_h[i]->type == type && !strcmp(g_h[i]->name, name)) {
-            Obj *o = g_h[i]; pthread_mutex_unlock(&g_lock); *out = NULL; set_err(c, E_AEXISTS); return h_add(o);
+            Obj *o = g_h[i]; pthread_mutex_unlock(&g_lock); free(sd); *out = NULL; set_err(c, E_AEXISTS); return h_add(o);
         }
         pthread_mutex_unlock(&g_lock);
     }
     Obj *o = obj_new(type);
+    o->sd = sd;
     if (name) o->name = strdup(name);
     *out = o;
     return h_add(o);
@@ -2033,7 +2444,7 @@ API(TerminateJobObject) {
 API(IsProcessInJob) { PUT(u32, 2, 0); return 1; }
 API(InitializeProcThreadAttributeList) { u64 *n = P(u64, 3); if (!A(0) || *n < 64) { *n = 64; return fail(c, E_BUF); } memset(P(void, 0), 0, 64); return 1; }
 CONST(UpdateProcThreadAttribute, 1) CONST(DeleteProcThreadAttributeList, 0)
-CONST(OpenProcessToken, 0) CONST(IsWow64Process, 1) CONST(IsProcessorFeaturePresent, 1)
+CONST(IsWow64Process, 1) CONST(IsProcessorFeaturePresent, 1)
 /* A snapshot shows the program itself; processes of the host are not its business. */
 API(CreateToolhelp32Snapshot) { return h_add(obj_new(T_SNAP)); }
 API(Process32FirstW) { u8 *p = P(u8, 1); u32 id = (u32)getpid(), n = 1; if (!h_get(c, A(0), T_SNAP)) return 0; memset(p + 4, 0, 564); memcpy(p + 8, &id, 4); memcpy(p + 28, &n, 4); str_cut(true, (u64)(p + 44), 260, ps_exe->name); return 1; }

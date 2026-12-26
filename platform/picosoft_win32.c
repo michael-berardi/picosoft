@@ -26,6 +26,9 @@
 #include <pwd.h>
 #include <signal.h>
 #include <spawn.h>
+#ifdef __APPLE__
+#include <libproc.h>
+#endif
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -1752,6 +1755,16 @@ API(FlsSetValue) { u32 i = U(0); if (i >= 128) return fail(c, E_PARAM); crt(c)->
 static void fls_run(Cpu *c) { if (!c->crt) return; for (u32 i = 1; i < 128; i++) { u64 v = crt(c)->fls[i]; if (v && g_fls[i] && g_fls_cb[i]) { crt(c)->fls[i] = 0; PS_CALL(c, g_fls_cb[i], v); } } }
 
 /* ---- processes ---- */
+/* The host keeps 8 bits of an exit code, Windows 32. The whole code goes through a pipe, which a program that we start finds as descriptor 3. */
+static int g_exit_fd = -1;
+__attribute__((constructor)) static void exit_fd_init(void) {
+    const char *v = getenv("PICOSOFT_EXIT_FD");
+    struct stat st;
+    if (!v) return;
+    if (!strcmp(v, "3") && !fstat(3, &st) && S_ISFIFO(st.st_mode) && (g_exit_fd = fcntl(3, F_DUPFD_CLOEXEC, 64)) >= 0) close(3);
+    unsetenv("PICOSOFT_EXIT_FD");
+}
+static void exit_tell(u32 code) { if (g_exit_fd >= 0 && write(g_exit_fd, &code, 4) != 4) {} }
 API(ExitProcess) { ps_exit(U(0)); }
 ALIAS(RtlExitUserProcess, ExitProcess)
 API(TerminateProcess) {
@@ -1774,11 +1787,18 @@ API(GetProcessTimes) {
     return 1;
 }
 API(GetThreadTimes) { struct timespec t; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t); PUT(u64, 1, now_ft()); PUT(u64, 2, 0); PUT(u64, 3, 0); PUT(u64, 4, (u64)t.tv_sec * 10000000 + (u64)t.tv_nsec / 100); return 1; }
+static u32 proc_end(pid_t pid, int from) { /* waits for a program that we started; its 32-bit exit code */
+    int st = 0;
+    u32 code = 0;
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    if (!WIFEXITED(st)) code = 0xC0000005;
+    else if (read(from, &code, 4) != 4) code = (u32)WEXITSTATUS(st);
+    close(from);
+    return code;
+}
 static void *proc_wait(void *a) {
     Obj *o = a;
-    int st = 0;
-    while (waitpid(o->pid, &st, 0) < 0 && errno == EINTR) {}
-    u32 code = WIFEXITED(st) ? (u32)WEXITSTATUS(st) : 0xC0000005;
+    u32 code = proc_end(o->pid, o->fd);
     if (o->max) code = (u32)o->count;
     pthread_mutex_lock(&g_lock);
     o->exit = code; o->signaled = true;
@@ -1788,38 +1808,52 @@ static void *proc_wait(void *a) {
     if (last) obj_free(o);
     return NULL;
 }
-/* Starts another PicoSoft for the program. env: NAME=VALUE list, or NULL for ours. */
-static Obj *spawn(Cpu *c, const char *exe, const char *cmdline, char **env, const char *cwd, const int fds[3], bool shell) {
-    pid_t pid;
+/* Starts another PicoSoft for the program, or for a line of cmd.exe when exe is NULL. from: gets the pipe with its exit code. Returns an errno. */
+static int start_self(const char *exe, const char *cmdline, char **e, const char *cwd, const int fds[3], pid_t *pid, int *from) {
+    int told[2];
+    if (pipe(told)) return errno;
+    int to = fcntl(told[1], F_DUPFD_CLOEXEC, 10);
+    close(told[1]);
+    fcntl(told[0], F_SETFD, FD_CLOEXEC);
+    fcntl(told[0], F_SETFL, O_NONBLOCK);
+    if (to < 0) { int was = errno; close(told[0]); return was; }
     posix_spawn_file_actions_t fa;
     posix_spawnattr_t at;
-    char **e = env ? env : g_env;
     int n = 0;
     while (e && e[n]) n++;
-    char **ev = need(calloc((size_t)n + 3, sizeof *ev)), mark[] = "PICOSOFT_GUEST_ENV=1";
+    char **ev = need(calloc((size_t)n + 3, sizeof *ev)), mark[] = "PICOSOFT_GUEST_ENV=1", tell[] = "PICOSOFT_EXIT_FD=3";
     int k = 0;
     ev[k++] = mark;
-    for (int i = 0; i < n; i++) if (strncmp(e[i], "PICOSOFT_GUEST_ENV=", 19)) ev[k++] = e[i];
+    ev[k++] = tell;
+    for (int i = 0; i < n; i++) if (strncmp(e[i], "PICOSOFT_GUEST_ENV=", 19) && strncmp(e[i], "PICOSOFT_EXIT_FD=", 17)) ev[k++] = e[i];
     posix_spawn_file_actions_init(&fa);
     posix_spawnattr_init(&at);
     int hi[3];
     for (int i = 0; i < 3; i++) hi[i] = fcntl(fds[i] >= 0 ? fds[i] : i, F_DUPFD_CLOEXEC, 10); /* clear of 0-2, so the order does not matter */
     for (int i = 0; i < 3; i++) if (hi[i] >= 0) posix_spawn_file_actions_adddup2(&fa, hi[i], i);
+    posix_spawn_file_actions_adddup2(&fa, to, 3);
 #ifdef __APPLE__
     posix_spawnattr_setflags(&at, POSIX_SPAWN_CLOEXEC_DEFAULT);
 #endif
     char *argv[] = {ps_opt.self, "run", "--bottle-path", ps_opt.bottle, "--cwd", (char *)(cwd ? cwd : "."), "--cmdline", (char *)cmdline, (char *)exe, NULL};
-    char *sh[] = {ps_opt.self, "cmd-c", "--bottle-path", ps_opt.bottle, (char *)cmdline, NULL};
-    int r = posix_spawn(&pid, ps_opt.self, &fa, &at, shell ? sh : argv, ev);
+    char *sh[] = {ps_opt.self, "cmd-c", "--bottle-path", ps_opt.bottle, "--cwd", (char *)(cwd ? cwd : "."), (char *)cmdline, NULL};
+    int r = posix_spawn(pid, ps_opt.self, &fa, &at, exe ? argv : sh, ev);
+    close(to);
     for (int i = 0; i < 3; i++) if (hi[i] >= 0) close(hi[i]);
     posix_spawn_file_actions_destroy(&fa);
     posix_spawnattr_destroy(&at);
     free(ev);
+    if (r) close(told[0]); else *from = told[0];
+    return r;
+}
+static Obj *spawn(Cpu *c, const char *exe, const char *cmdline, char **env, const char *cwd, const int fds[3]) {
+    pid_t pid;
+    int from, r = start_self(exe, cmdline, env ? env : g_env, cwd, fds, &pid, &from);
     if (r) { set_err(c, err_of(r)); return NULL; }
     Obj *o = obj_new(T_PROC);
-    o->pid = pid; o->exit = 259; o->refs = 1;
+    o->pid = pid; o->fd = from; o->exit = 259; o->refs = 1;
     pthread_t t;
-    if (pthread_create(&t, NULL, proc_wait, o)) { kill(pid, SIGKILL); waitpid(pid, NULL, 0); obj_free(o); set_err(c, E_MEM); return NULL; }
+    if (pthread_create(&t, NULL, proc_wait, o)) { kill(pid, SIGKILL); proc_end(pid, from); obj_free(o); set_err(c, E_MEM); return NULL; }
     pthread_detach(t);
     return o;
 }
@@ -1827,6 +1861,7 @@ static char *exe_search(Cpu *c, const char *name) { /* host path of a program, o
     char dir[PATH_MAX];
     struct stat st;
     bool path = strpbrk(name, "\\/:") != NULL;
+    if (name[0] == '/' && name[1] != '/') name = full_path(c, name); /* on the current drive, as with a backslash */
     snprintf(dir, sizeof dir, "%s", ps_opt.exe);
     char *s = strrchr(dir, '/');
     if (s) *s = 0;
@@ -1855,6 +1890,14 @@ static char *exe_search(Cpu *c, const char *name) { /* host path of a program, o
     return NULL;
 }
 static int std_fd(Cpu *c, u64 h, int dflt) { Obj *o = h ? h_get(c, h, T_FILE) : NULL; return o ? o->fd : dflt; }
+static bool is_batch(const char *p) { size_t n = strlen(p); return n > 4 && (!strcasecmp(p + n - 4, ".bat") || !strcasecmp(p + n - 4, ".cmd")); }
+static const char *after_first(const char *s) { /* a command line without the program's name */
+    bool q = false;
+    while (*s == ' ' || *s == '\t') s++;
+    for (; *s && (q || (*s != ' ' && *s != '\t')); s++) if (*s == '"') q = !q;
+    while (*s == ' ' || *s == '\t') s++;
+    return s;
+}
 AW(CreateProcess) {
     char *app = str_in(c, W, A(0)), *cmd = str_in(c, W, A(1)), *cwd = str_in(c, W, A(7)), *exe = NULL;
     u64 envp = A(6);
@@ -1868,6 +1911,22 @@ AW(CreateProcess) {
     for (const char *p = first; *p; p++) if (*p == '\\' || *p == '/') base = p + 1;
     bool shell = !strcasecmp(base, "cmd.exe") || !strcasecmp(base, "cmd");
     if (!shell && !(exe = exe_search(c, first))) return fail(c, E_NOFILE);
+    if (cwd) { struct stat st; if (stat(host_path(c, cwd), &st) || !S_ISDIR(st.st_mode)) return fail(c, E_DIR); }
+    if (shell) { const char *a = after_first(cmd); cmd = tmp(c, strlen(a) + 1); strcpy(cmd, a); }
+    else if (is_batch(exe)) { /* the system gives a batch file to cmd.exe */
+        char full[PATH_MAX];
+        const char *w = win_path(c, realpath(exe, full) ? full : exe), *a = after_first(cmd);
+        char *l = tmp(c, strlen(w) + strlen(a) + 12);
+        sprintf(l, "/s /c \"\"%s\" %s\"", w, a);
+        cmd = l; exe = NULL;
+    } else {
+        char mz[2] = "";
+        int fd = open(exe, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return fail_errno(c);
+        bool ok = read(fd, mz, 2) == 2 && mz[0] == 'M' && mz[1] == 'Z';
+        close(fd);
+        if (!ok) return fail(c, 193);
+    }
     /* Reading the environment reuses the short-lived text buffers, so these are copied first. */
     char *own[3] = {exe ? strdup(exe) : NULL, strdup(cmd), cwd ? strdup(host_path(c, cwd)) : NULL};
     exe = own[0]; cmd = own[1];
@@ -1888,8 +1947,7 @@ AW(CreateProcess) {
     if (si) memcpy(&fl, si + 60, 4);
     int fds[3];
     for (int i = 0; i < 3; i++) { u64 h = g_std[i]; if (fl & 0x100) memcpy(&h, si + 80 + 8 * i, 8); fds[i] = std_fd(c, h, i); }
-    if (shell) { char *p = cmd; while (*p && strncasecmp(p, "/c", 2)) p++; cmd = *p ? p + 2 : p; while (*cmd == ' ') cmd++; }
-    Obj *o = spawn(c, exe, cmd, env, own[2], fds, shell);
+    Obj *o = spawn(c, exe, cmd, env, own[2], fds);
     for (int i = 0; i < 3; i++) free(own[i]);
     for (int i = 0; i < en; i++) free(env[i]);
     free(env);
@@ -1903,7 +1961,10 @@ AW(CreateProcess) {
 }
 static i32 run_command(Cpu *c, const char *cmd) {
     int fds[3] = {0, 1, 2};
-    Obj *o = spawn(c, NULL, cmd, NULL, NULL, fds, true);
+    char *line = need(malloc(strlen(cmd) + 4));
+    sprintf(line, "/c %s", cmd);
+    Obj *o = spawn(c, NULL, line, NULL, NULL, fds);
+    free(line);
     if (!o) return -1;
     u64 h = h_add(o);
     wait_objs(c, &o, 1, false, 0xffffffff);
@@ -1914,7 +1975,29 @@ static i32 run_command(Cpu *c, const char *cmd) {
 API(CreateJobObjectW) { return h_add(obj_new(T_JOB)); }
 ALIAS(CreateJobObjectA, CreateJobObjectW) CONST(SetInformationJobObject, 1) CONST(QueryInformationJobObject, 0)
 API(AssignProcessToJobObject) { Obj *j = h_get(c, A(0), T_JOB), *p = h_get(c, A(1), T_PROC); if (!j || !p) return 0; p->job = j; return 1; }
-API(TerminateJobObject) { Obj *j = h_get(c, A(0), T_JOB); if (!j) return 0; for (u32 i = 0; i < g_hn; i++) { Obj *p = g_h[i]; if (p && p->type == T_PROC && p->job == j && !p->signaled) { p->max = 1; p->count = I(1); kill(p->pid, SIGKILL); } } return 1; }
+static void kill_tree(pid_t pid) { /* a job ends with everything that its programs started */
+    pid_t kids[256];
+    int n = 0;
+#ifdef __APPLE__
+    n = proc_listchildpids(pid, kids, sizeof kids);
+#else
+    char p[64];
+    snprintf(p, sizeof p, "/proc/%d/task/%d/children", (int)pid, (int)pid);
+    FILE *f = fopen(p, "re");
+    for (int k; f && n < 256 && fscanf(f, "%d", &k) == 1;) kids[n++] = k;
+    if (f) fclose(f);
+#endif
+    kill(pid, SIGKILL);
+    for (int i = 0; i < n && i < 256; i++) kill_tree(kids[i]);
+}
+API(TerminateJobObject) {
+    Obj *j = h_get(c, A(0), T_JOB);
+    if (!j) return 0;
+    pthread_mutex_lock(&g_lock);
+    for (u32 i = 0; i < g_hn; i++) { Obj *p = g_h[i]; if (p && p->type == T_PROC && p->job == j && !p->signaled) { p->max = 1; p->count = I(1); kill_tree(p->pid); } }
+    pthread_mutex_unlock(&g_lock);
+    return 1;
+}
 API(IsProcessInJob) { PUT(u32, 2, 0); return 1; }
 API(InitializeProcThreadAttributeList) { u64 *n = P(u64, 3); if (!A(0) || *n < 64) { *n = 64; return fail(c, E_BUF); } memset(P(void, 0), 0, 64); return 1; }
 CONST(UpdateProcThreadAttribute, 1) CONST(DeleteProcThreadAttributeList, 0)
@@ -5185,7 +5268,7 @@ API(SHGetKnownFolderPath) {
     *P(u64, 3) = 0;
     return 0x80070002;
 }
-static u64 shell_open(Cpu *c, const char *f, const char *args, const char *dir, Obj **proc) { char *e = exe_search(c, f); if (!e) return fail(c, E_NOFILE); char *cmd = tmp(c, strlen(f) + (args ? strlen(args) : 0) + 8); sprintf(cmd, "\"%s\"%s%s", f, args ? " " : "", args ? args : ""); int fds[3] = {0, 1, 2}; Obj *o = spawn(c, e, cmd, NULL, dir && *dir ? host_path(c, dir) : NULL, fds, false); if (proc) *proc = o; return o != NULL; }
+static u64 shell_open(Cpu *c, const char *f, const char *args, const char *dir, Obj **proc) { char *e = exe_search(c, f); if (!e) return fail(c, E_NOFILE); char *cmd = tmp(c, strlen(f) + (args ? strlen(args) : 0) + 8); sprintf(cmd, "\"%s\"%s%s", f, args ? " " : "", args ? args : ""); int fds[3] = {0, 1, 2}; Obj *o = spawn(c, e, cmd, NULL, dir && *dir ? host_path(c, dir) : NULL, fds); if (proc) *proc = o; return o != NULL; }
 AW(ShellExecuteEx) { u8 *p = P(u8, 0); u64 f, a, d; Obj *o = NULL; memcpy(&f, p + 24, 8); memcpy(&a, p + 32, 8); memcpy(&d, p + 40, 8); u64 r = f ? shell_open(c, str_in(c, W, f), str_in(c, W, a), str_in(c, W, d), &o) : 0; u64 h = o ? h_add(o) : 0; memcpy(p + 104, &h, 8); return r; }
 AW(ShellExecute) { return shell_open(c, str_in(c, W, A(2)), str_in(c, W, A(3)), str_in(c, W, A(4)), NULL) ? 42 : 2; }
 API(StrStrIW) { u16 *a = P(u16, 0); size_t n = len16(P(u16, 1)), m = len16(a); for (size_t i = 0; i + n <= m; i++) if (!cmp16(a + i, (i64)n, P(u16, 1), (i64)n, true)) return (u64)(a + i); return 0; }
@@ -5984,6 +6067,7 @@ _Noreturn void ps_exit(u32 code) {
     shot_write();
     if (g_tio_set) tcsetattr(0, TCSANOW, &g_tio);
     fflush(stderr);
+    exit_tell(code);
     _exit(code & 255 ? (int)(code & 255) : code ? 1 : 0);
 }
 static void *watchdog(void *a) {
@@ -6120,6 +6204,19 @@ int64_t ps_can_run_arm64(void) {
     return 0;
 #endif
 }
+/* For the built-in command shell: runs a program to its end, and tells whoever started the shell its exit code. */
+int64_t ps_shell_start(ClackString exe, ClackString line, ClackString bottle, ClackString self, int64_t in, int64_t out, int64_t err) {
+    ClackString s[4] = {exe, line, bottle, self};
+    ClackCStr t[4];
+    int n = 0, from, r = EINVAL, fds[3] = {(int)in, (int)out, (int)err};
+    pid_t pid;
+    while (n < 4 && clack_cstr_open(&t[n], s[n])) n++;
+    if (n == 4) { ps_opt.bottle = (char *)t[2].p; ps_opt.self = (char *)t[3].p; r = start_self(t[0].p, t[1].p, environ, ".", fds, &pid, &from); }
+    i32 code = r ? 0 : (i32)proc_end(pid, from);
+    while (n) clack_cstr_free(t[--n].heap);
+    return r ? (int64_t)r + (1ll << 32) : code;
+}
+int64_t ps_tell_exit(int64_t code) { exit_tell((u32)code); return 0; }
 int64_t ps_gui_present(void) { return ps_gui_available(); }
 /* Takes the lock that running programs use, for `picosoft reg`. */
 int64_t ps_lock_file(ClackString path) { ClackCStr p; if (!clack_cstr_open(&p, path)) return -1; int fd = open(p.p, O_RDWR | O_CREAT | O_CLOEXEC, 0600); clack_cstr_free(p.heap); if (fd >= 0) flock(fd, LOCK_EX); return fd; }

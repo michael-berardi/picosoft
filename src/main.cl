@@ -21,6 +21,8 @@ extern "C" {
     #[axiom]
     fn ps_api_total() -> i64;
     #[axiom]
+    fn ps_tell_exit(code: i64) -> i64;
+    #[axiom]
     fn ps_can_run_arm64() -> i64;
     #[axiom]
     fn ps_gui_present() -> i64;
@@ -166,6 +168,8 @@ fn run(args: &[String]) -> Result<i32, String> {
     let r = parse_run(args)?;
     let child = !r.bottle_path.is_empty();
     let dir = if child { r.bottle_path.clone() } else { bottle::open(r.bottle.as_str())? };
+    // Without links, as the system reports the current folder: otherwise a folder on C: looks like one on Z:.
+    let dir = std::fs::canonicalize(dir.as_str()).map(|p| p.display().to_string()).unwrap_or(dir);
     let exe = locate(r.exe.as_str(), bottle::drive_c(dir.as_str()).as_str(), r.search)?;
     if !r.cwd.is_empty() {
         let to = paths::to_host(r.cwd.as_str(), bottle::drive_c(dir.as_str()).as_str())?;
@@ -395,10 +399,13 @@ fn gc(args: &[String]) -> Result<i32, String> {
     Ok(0)
 }
 
-/// system() and "cmd /c" of a running program: cmd-c --bottle-path <folder> <line>
+/// system(), cmd.exe and batch files of a running program: cmd-c --bottle-path <folder> --cwd <folder> <what follows cmd.exe>
 fn shell(args: &[String]) -> Result<i32, String> {
-    if args.len() != 3 || args[0] != "--bottle-path" { return Err("cmd-c is for programs that PicoSoft runs".to_string()); }
-    Ok(cmd::run(args[2].as_str(), args[1].as_str(), myself()?.as_str()))
+    if args.len() != 5 || args[0] != "--bottle-path" || args[2] != "--cwd" { return Err("cmd-c is for programs that PicoSoft runs".to_string()); }
+    if let Err(e) = std::env::set_current_dir(args[3].as_str()) { return Err(format!("cannot start in {}: {}", args[3], e)); }
+    let code = cmd::run(args[4].as_str(), args[1].as_str(), myself()?.as_str());
+    unsafe { ps_tell_exit(code as i64); }
+    Ok(code)
 }
 
 fn main() {

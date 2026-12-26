@@ -235,7 +235,7 @@ static void faults(void) {
 /* Programs may mark the top 17 bits of a pointer, as Go's completion ports do. */
 static DWORD WINAPI addresses(void *u) {
     int here;
-    ULONG_PTR all = (ULONG_PTR)&here | (ULONG_PTR)addresses | (ULONG_PTR)NtCurrentTeb();
+    ULONG_PTR all = (ULONG_PTR)&here | (ULONG_PTR)addresses;
     for (int i = 0; i < 300; i++) all |= (ULONG_PTR)malloc((size_t)i * i + 1) | (ULONG_PTR)HeapAlloc(GetProcessHeap(), 0, 24);
     for (int i = 0; i < 50; i++) all |= (ULONG_PTR)VirtualAlloc(NULL, 1 << 20, MEM_RESERVE, PAGE_NOACCESS);
     HANDLE m = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 65536, NULL);

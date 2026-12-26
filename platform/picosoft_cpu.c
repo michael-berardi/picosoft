@@ -1890,7 +1890,7 @@ static void on_signal(int sig, siginfo_t *si, void *ucv) {
     if (sig != SIGTRAP && !w && (u64)si->si_addr - SHARED < sizeof g_shared && shared_read(*(u32 *)pc, (u64)si->si_addr, uc->uc_mcontext->__ss.__x)) { uc->uc_mcontext->__ss.__pc += 4; return; }
 #elif defined(__linux__) && defined(__aarch64__)
     u64 pc = uc->uc_mcontext.pc;
-    for (const u8 *p = uc->uc_mcontext.__reserved, *end = p + sizeof uc->uc_mcontext.__reserved; p + sizeof(struct esr_context) <= end;) {
+    for (const u8 *p = (const void *)uc->uc_mcontext.__reserved, *end = p + sizeof uc->uc_mcontext.__reserved; p + sizeof(struct esr_context) <= end;) {
         const struct esr_context *e = (const void *)p; /* the kernel's records; this one says what kind of access failed */
         if (e->head.magic == ESR_MAGIC) { w = e->esr >> 6 & 1; break; }
         if (!e->head.magic || !e->head.size) break;

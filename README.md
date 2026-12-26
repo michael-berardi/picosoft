@@ -1,18 +1,20 @@
 # PicoSoft
 
-Run 64-bit Windows programs on Apple silicon Macs in milliseconds: one 1.1 MB binary, with no Wine, no virtual machine and no Windows installation.
+PicoSoft runs 64-bit Windows test programs on Apple silicon without Windows, Wine or a virtual machine. It matched the expected output of all 784 programs in Clack’s Windows compatibility suite.
 
-Running Windows test builds or tools on a Mac usually means a 989 MB CrossOver bundle that no longer launches on macOS 27 without macOS Rosetta, or 399 MB of QEMU and multi-gigabyte VM disks. PicoSoft runs real C, C++, Go and Clack Windows executables natively in 6 ms using 591-byte bottles.
+One 1.2 MB executable interprets x86-64 code and runs ARM64 instructions directly on Apple silicon. A new bottle starts with 591 bytes of file contents. No Windows disk image or background service is required.
 
-| Measure (Apple M5 Max, macOS 27) | PicoSoft 0.1.0 | Stock CrossOver | Stock QEMU 11.1.2 |
-| --- | ---: | ---: | ---: |
-| Install size on disk | 1.1 MB | 989 MB | 399 MB |
-| New bottle or prefix | 591 bytes | ~500 MB+ | multi-GB disk |
-| Run Win64 hello.exe (median) | 6 ms | Fails (no x86-64) | 143 ms (help only) |
+| Check | Result |
+| --- | ---: |
+| Clack Windows compatibility programs on macOS | 784 of 784 |
+| Native Win32 checks from Bezel | 120 of 120 |
+| Win64 hello.exe on an Apple M5 Max, median of 15 runs | 7.1 ms |
 
-Measured on one Mac with macOS 27; [details](docs/BENCHMARKS.md), [architecture](docs/ARCHITECTURE.md), [updates](docs/updates.md).
+[Measurements and limits](docs/BENCHMARKS.md) · [Architecture](docs/ARCHITECTURE.md) · [Updates](docs/updates.md)
 
 ## Install
+
+On an Apple silicon Mac (macOS 14+) or an ARM64 Linux system with glibc (tested on Debian 13):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/michael-berardi/picosoft/main/install.sh | sh
@@ -37,7 +39,7 @@ picosoft inspect app.exe
 picosoft test build/windows
 ```
 
-PicoSoft suits command-line tools, compatibility tests and simple windowed programs. It has no Direct3D, audio or services, and interprets x86-64 code so heavy computation is slow. 32-bit programs use the optional Linack backend. Linux C sources compile cleanly on Debian 13; full Linux runtime testing is in progress. [All limits](docs/ARCHITECTURE.md#limits).
+PicoSoft suits command-line tools, compatibility tests and simple windowed programs. It has no Direct3D, audio or services, and interprets x86-64 code so heavy computation is slow. There is no built-in 32-bit support. On Linux, drawing is offscreen only. [All limits](docs/ARCHITECTURE.md#limits).
 
 A Windows program runs with your own user permissions; PicoSoft is not a sandbox.
 

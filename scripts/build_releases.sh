@@ -21,6 +21,7 @@ if [ "$OS" = macos ] && [ -n "${CODESIGN_IDENTITY:-}" ]; then
     rm -f "$DIST/notary.zip"
   fi
 fi
-COPYFILE_DISABLE=1 tar --uid 0 --gid 0 --uname root --gname wheel -czf "$DIST/picosoft-$VERSION-$OS-$ARCH.tar.gz" -C "$DIST/stage" .
+if [ "$OS" = linux ]; then owner=(--owner=0 --group=0 --numeric-owner); else owner=(--uid 0 --gid 0 --uname root --gname wheel); fi
+COPYFILE_DISABLE=1 tar "${owner[@]}" -czf "$DIST/picosoft-$VERSION-$OS-$ARCH.tar.gz" -C "$DIST/stage" .
 rm -rf "$DIST/stage"
 (cd "$DIST" && shasum -a 256 picosoft-*.tar.gz > SHA256SUMS && cat SHA256SUMS)

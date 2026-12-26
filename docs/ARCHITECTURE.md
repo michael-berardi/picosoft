@@ -14,9 +14,9 @@ C: is the bottle's `drive_c` folder and Z: is the host's root. The registry is o
 
 ## Limits
 
-- 32-bit programs are not run natively. With Linack installed and `PICOSOFT_LINACK_IMAGE` naming an image that holds a compatibility layer, they are handed over to it.
+- 32-bit programs are not run natively. With Linack installed and `PICOSOFT_LINACK_IMAGE` naming an image that holds a compatibility layer, they can be handed over to it. That image must itself support i386 execution. Rosetta alone cannot run a 32-bit Linux loader.
 - ARM64 programs that keep code and writable data within one 16 KB page are refused on macOS. ARM64 C++ exceptions and `setjmp` are not supported.
 - There is no AVX, Direct3D, OpenGL, audio, COM servers, services, drivers or Windows certificate store. Go programs therefore cannot verify HTTPS certificates.
 - A call to a missing function ends the program with a message that names it. `picosoft inspect` lists missing imports beforehand.
-- The Linux sources have not been built or tested yet.
+- Linux ARM64 is tested on Debian 13 with glibc and libcurl. Windows are offscreen only. Run `CLACK_SOURCE=/path/to/clack scripts/test-linux.sh` on a Mac to repeat the Linux build and Windows tests inside Linack.
 - Drawing is tested offscreen. Windows on screen (`--gui`, the default for windowed programs) have not been tested by hand yet.

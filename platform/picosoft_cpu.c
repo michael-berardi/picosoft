@@ -1,0 +1,2622 @@
+/* PicoSoft guest CPU: x86-64 decoder and threaded interpreter, PE loader, exception
+ * unwinding, and direct execution of ARM64 images on ARM64 hosts.
+ *
+ * Guest addresses are host addresses. Each thread decodes code into its own blocks of
+ * operations, so running code takes no locks. x86 guest code is only ever read as data:
+ * no memory is made executable for it. */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#endif
+#include "picosoft_platform.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <fenv.h>
+#include <math.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+#if defined(__aarch64__)
+#include <sys/ucontext.h>
+#endif
+#ifdef __APPLE__
+#include <libkern/OSCacheControl.h>
+#endif
+
+typedef __int128 i128;
+typedef unsigned __int128 u128;
+
+_Thread_local Cpu *ps_cpu;
+static atomic_uint g_gen = 1;
+static u64 g_thunk_n;
+static const ApiDef *g_api, *g_api_end;
+
+typedef struct Block { u64 rip; struct Block *next; struct Op *ops; } Block;
+typedef struct Op {
+    const void *h;
+    i64 disp;
+    u64 imm, rip, tgt;
+    union { u64 nxt; void *fn; };
+    Block *l0, *l1;
+    u16 id;
+    u8 reg, rm, base, idx, scale, seg, sz, cc, rep, mem, lock, a32;
+} Op;
+typedef void (*OpFn)(Cpu *, const Op *);
+typedef void (*SseFn)(Xmm *, const Xmm *, u32, Cpu *);
+
+#if defined(__aarch64__)
+#define FENCE_LD() __asm__ volatile("dmb ishld" ::: "memory")
+#define FENCE_ST() __asm__ volatile("dmb ish" ::: "memory")
+#else
+#define FENCE_LD() __asm__ volatile("" ::: "memory")
+#define FENCE_ST() __asm__ volatile("" ::: "memory")
+#endif
+
+/* ---- flags ---- */
+enum { K_FL, K_ADD, K_SUB, K_LOGIC, K_INC, K_DEC, K_RCO };
+enum { F_CF = 1, F_PF = 4, F_AF = 16, F_ZF = 64, F_SF = 128, F_DF = 1024, F_OF = 2048 };
+#define KIND(k, lg) ((u32)(k) | (u32)(lg) << 4)
+
+static inline u32 top_bit(const Cpu *c) { return (8u << (c->cck >> 4)) - 1; }
+static inline bool get_cf(const Cpu *c) {
+    switch (c->cck & 15) {
+    case K_FL: return c->fl & F_CF;
+    case K_ADD: return c->ccr < c->cca;
+    case K_SUB: return c->cca < c->ccb;
+    case K_LOGIC: return false;
+    case K_RCO: return c->cca;
+    default: return c->ccb;
+    }
+}
+static inline bool get_of(const Cpu *c) {
+    switch (c->cck & 15) {
+    case K_FL: return c->fl & F_OF;
+    case K_ADD: return ((c->cca ^ c->ccr) & (c->ccb ^ c->ccr)) >> top_bit(c) & 1;
+    case K_SUB: return ((c->cca ^ c->ccb) & (c->cca ^ c->ccr)) >> top_bit(c) & 1;
+    case K_LOGIC: return false;
+    case K_INC: return c->ccr == 1ull << top_bit(c);
+    case K_DEC: return c->ccr == (1ull << top_bit(c)) - 1;
+    default: return c->ccb;
+    }
+}
+static inline bool get_zf(const Cpu *c) { return (c->cck & 15) ? c->ccr == 0 : (c->fl & F_ZF) != 0; }
+static inline bool get_sf(const Cpu *c) { return (c->cck & 15) ? c->ccr >> top_bit(c) & 1 : (c->fl & F_SF) != 0; }
+static inline bool get_pf(const Cpu *c) { return (c->cck & 15) ? !__builtin_parity((u32)c->ccr & 255) : (c->fl & F_PF) != 0; }
+u32 ps_flags(Cpu *c) {
+    if (c->cck & 15) {
+        u32 k = c->cck & 15, f = c->fl & F_DF;
+        f |= get_cf(c) ? F_CF : 0;
+        f |= get_pf(c) ? F_PF : 0;
+        if (k == K_ADD || k == K_SUB) f |= (u32)(c->cca ^ c->ccb ^ c->ccr) & F_AF;
+        f |= get_zf(c) ? F_ZF : 0;
+        f |= get_sf(c) ? F_SF : 0;
+        f |= get_of(c) ? F_OF : 0;
+        c->fl = f;
+        c->cck = K_FL;
+    }
+    return c->fl | 0x202;
+}
+static inline bool cond(const Cpu *c, u32 cc) {
+    bool v;
+    switch (cc >> 1) {
+    case 0: v = get_of(c); break;
+    case 1: v = get_cf(c); break;
+    case 2: v = get_zf(c); break;
+    case 3: v = get_cf(c) || get_zf(c); break;
+    case 4: v = get_sf(c); break;
+    case 5: v = get_pf(c); break;
+    case 6: v = get_sf(c) != get_of(c); break;
+    default: v = get_zf(c) || get_sf(c) != get_of(c); break;
+    }
+    return v != (cc & 1);
+}
+static inline void set_fl(Cpu *c, u32 f) { c->fl = (c->fl & F_DF) | f; c->cck = K_FL; }
+static inline void set_rco(Cpu *c, u64 r, bool cf, bool of, u32 lg) { c->ccr = r; c->cca = cf; c->ccb = of; c->cck = KIND(K_RCO, lg); }
+
+/* ---- operands ---- */
+static inline u32 lg2(u32 sz) { return (u32)__builtin_ctz(sz); }
+static inline u64 maskof(u32 sz) { return sz == 8 ? ~0ull : (1ull << (sz * 8)) - 1; }
+static inline u64 ea(const Cpu *c, const Op *o) { return c->r[o->base] + (c->r[o->idx] << o->scale) + c->r[o->seg] + (u64)o->disp; }
+static inline u64 rdmem(Cpu *c, const Op *o, u64 a, u32 sz) {
+    u64 v = 0;
+    c->cur = o;
+    switch (sz) {
+    case 1: v = *(volatile u8 *)a; break;
+    case 2: { u16 t; memcpy(&t, (void *)a, 2); v = t; break; }
+    case 4: { u32 t; memcpy(&t, (void *)a, 4); v = t; break; }
+    default: memcpy(&v, (void *)a, 8);
+    }
+    if (PS_UNLIKELY(c->multi)) FENCE_LD();
+    return v;
+}
+static inline void wrmem(Cpu *c, const Op *o, u64 a, u32 sz, u64 v) {
+    c->cur = o;
+    if (PS_UNLIKELY(c->multi)) FENCE_ST();
+    memcpy((void *)a, &v, sz);
+}
+static inline u64 getr(const Cpu *c, u32 n, u32 sz) {
+    switch (sz) {
+    case 1: return ((const u8 *)c->r)[n];
+    case 2: return (u16)c->r[n];
+    case 4: return (u32)c->r[n];
+    default: return c->r[n];
+    }
+}
+static inline void setr(Cpu *c, u32 n, u32 sz, u64 v) {
+    switch (sz) {
+    case 1: ((u8 *)c->r)[n] = (u8)v; break;
+    case 2: c->r[n] = (c->r[n] & ~0xffffull) | (u16)v; break;
+    case 4: c->r[n] = (u32)v; break;
+    default: c->r[n] = v;
+    }
+}
+static u64 rrm(Cpu *c, const Op *o, u32 sz) { return o->mem ? rdmem(c, o, ea(c, o), sz) : getr(c, o->rm, sz); }
+static void wrm(Cpu *c, const Op *o, u32 sz, u64 v) { if (o->mem) wrmem(c, o, ea(c, o), sz, v); else setr(c, o->rm, sz, v); }
+static inline i64 sext(u64 v, u32 sz) { u32 s = 64 - sz * 8; return (i64)(v << s) >> s; }
+static void fault(Cpu *c, const Op *o, u32 code) { c->cur = o; ps_throw(c, code, 0, 0); }
+
+/* ---- general operations kept out of the main loop ---- */
+static u64 alu(Cpu *c, u32 k, u64 a, u64 b, u32 sz) {
+    u64 m = maskof(sz), r;
+    u32 lg = lg2(sz), tb = sz * 8 - 1;
+    switch (k) {
+    case 0: r = (a + b) & m; c->cca = a; c->ccb = b; c->cck = KIND(K_ADD, lg); break;
+    case 2: { u64 cf = get_cf(c); r = (a + b + cf) & m; set_rco(c, r, cf ? r <= a : r < a, ((a ^ r) & (b ^ r)) >> tb & 1, lg); return r; }
+    case 3: { u64 cf = get_cf(c); r = (a - b - cf) & m; set_rco(c, r, cf ? a <= b : a < b, ((a ^ b) & (a ^ r)) >> tb & 1, lg); return r; }
+    case 5: case 7: r = (a - b) & m; c->cca = a; c->ccb = b; c->cck = KIND(K_SUB, lg); break;
+    case 1: r = a | b; c->cck = KIND(K_LOGIC, lg); break;
+    case 4: r = a & b; c->cck = KIND(K_LOGIC, lg); break;
+    default: r = a ^ b; c->cck = KIND(K_LOGIC, lg);
+    }
+    c->ccr = r;
+    return r;
+}
+static pthread_mutex_t g_split = PTHREAD_MUTEX_INITIALIZER;
+static bool cas(u64 a, u32 sz, u64 *old, u64 nw) {
+    if (PS_UNLIKELY((a & 15) + sz > 16)) { /* crosses what the host can swap at once */
+        pthread_mutex_lock(&g_split);
+        u64 v = 0;
+        memcpy(&v, (void *)a, sz);
+        bool ok = v == *old;
+        if (ok) memcpy((void *)a, &nw, sz); else *old = v;
+        pthread_mutex_unlock(&g_split);
+        return ok;
+    }
+#define CASN(T) { T e = (T)*old; bool ok = __atomic_compare_exchange_n((T *)a, &e, (T)nw, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); *old = e; return ok; }
+    switch (sz) { case 1: CASN(u8) case 2: CASN(u16) case 4: CASN(u32) default: CASN(u64) }
+#undef CASN
+}
+static void f_lock_alu(Cpu *c, const Op *o) { /* cc: operation; rep: immediate form */
+    u64 a = ea(c, o), b = o->rep ? o->imm & maskof(o->sz) : getr(c, o->reg, o->sz), old = rdmem(c, o, a, o->sz), r;
+    bool cf = get_cf(c);
+    do { set_fl(c, cf ? F_CF : 0); r = alu(c, o->cc, old, b, o->sz); } while (!cas(a, o->sz, &old, r));
+}
+static void f_incdec(Cpu *c, const Op *o) {
+    u64 cf = get_cf(c), m = maskof(o->sz), v, r;
+    if (o->mem && o->lock) {
+        u64 a = ea(c, o);
+        v = rdmem(c, o, a, o->sz);
+        do r = (o->cc ? v - 1 : v + 1) & m; while (!cas(a, o->sz, &v, r));
+    } else {
+        v = rrm(c, o, o->sz);
+        r = (o->cc ? v - 1 : v + 1) & m;
+        wrm(c, o, o->sz, r);
+    }
+    c->ccr = r; c->ccb = cf; c->cck = KIND(o->cc ? K_DEC : K_INC, lg2(o->sz));
+}
+static void f_unary(Cpu *c, const Op *o) { /* cc: 2 not, 3 neg, 4 mul, 5 imul, 6 div, 7 idiv */
+    u32 sz = o->sz, lg = lg2(sz);
+    u64 m = maskof(sz), v;
+    if (o->cc < 4) {
+        u64 r;
+        if (o->mem && o->lock) {
+            u64 a = ea(c, o);
+            v = rdmem(c, o, a, sz);
+            do r = (o->cc == 2 ? ~v : 0 - v) & m; while (!cas(a, sz, &v, r));
+        } else {
+            v = rrm(c, o, sz);
+            r = (o->cc == 2 ? ~v : 0 - v) & m;
+            wrm(c, o, sz, r);
+        }
+        if (o->cc == 3) { c->cca = 0; c->ccb = v; c->ccr = r; c->cck = KIND(K_SUB, lg); }
+        return;
+    }
+    v = rrm(c, o, sz);
+    u64 *r = c->r;
+    if (o->cc == 4) {
+        if (sz == 1) { u32 p = (u32)(u8)r[RAX] * (u32)v; setr(c, RAX, 2, p); set_rco(c, p & 255, p >> 8, p >> 8, 0); return; }
+        if (sz == 8) { u128 p = (u128)r[RAX] * v; r[RAX] = (u64)p; r[RDX] = (u64)(p >> 64); set_rco(c, r[RAX], r[RDX] != 0, r[RDX] != 0, 3); return; }
+        u64 p = getr(c, RAX, sz) * v, hi = p >> (sz * 8);
+        setr(c, RAX, sz, p); setr(c, RDX, sz, hi);
+        set_rco(c, p & m, hi != 0, hi != 0, lg);
+        return;
+    }
+    if (o->cc == 5) {
+        i128 p = (i128)sext(getr(c, RAX, sz), sz) * sext(v, sz);
+        bool big = p != (i128)sext((u64)p, sz);
+        if (sz == 1) setr(c, RAX, 2, (u64)p);
+        else { setr(c, RAX, sz, (u64)p); setr(c, RDX, sz, (u64)(p >> (sz * 8))); }
+        set_rco(c, (u64)p & m, big, big, lg);
+        return;
+    }
+    if (!v) fault(c, o, 0xC0000094);
+    if (o->cc == 6) {
+        u128 n = sz == 1 ? (u128)(u16)r[RAX] : (u128)getr(c, RDX, sz) << (sz * 8) | getr(c, RAX, sz);
+        u128 q = (n >> 64) ? n / v : (u128)((u64)n / v), rem = n - q * v;
+        if (q > m) fault(c, o, 0xC0000095);
+        if (sz == 1) setr(c, RAX, 2, (u64)q | (u64)rem << 8);
+        else { setr(c, RAX, sz, (u64)q); setr(c, RDX, sz, (u64)rem); }
+        return;
+    }
+    i128 n = sz == 1 ? (i128)(i16)r[RAX] : sz == 8 ? (i128)((u128)r[RDX] << 64 | r[RAX])
+           : (i128)sext(getr(c, RDX, sz) << (sz * 8) | getr(c, RAX, sz), sz * 2);
+    i64 d = sext(v, sz);
+    i128 q = n / d, rem = n % d;
+    if (q != (i128)sext((u64)q, sz)) fault(c, o, 0xC0000095);
+    if (sz == 1) setr(c, RAX, 2, ((u64)q & 255) | ((u64)rem & 255) << 8);
+    else { setr(c, RAX, sz, (u64)q); setr(c, RDX, sz, (u64)rem); }
+}
+static void f_shift(Cpu *c, const Op *o) { /* cc: rol ror rcl rcr shl shr sal sar; rep: count in CL */
+    u32 sz = o->sz, bits = sz * 8, lg = lg2(sz);
+    u32 n = (u32)(o->rep ? c->r[RCX] : o->imm) & (sz == 8 ? 63 : 31);
+    if (!n) { if (o->mem) (void)rrm(c, o, sz); else if (sz == 4) setr(c, o->rm, 4, getr(c, o->rm, 4)); return; }
+    u64 m = maskof(sz), v = rrm(c, o, sz), r;
+    bool cf, of, hi;
+    if (o->cc < 4) {
+        u32 f = ps_flags(c) & ~(u32)(F_CF | F_OF);
+        if (o->cc < 2) {
+            u32 k = n % bits;
+            if (o->cc == 0) { r = k ? (v << k | v >> (bits - k)) & m : v; cf = r & 1; of = (r >> (bits - 1) & 1) ^ cf; }
+            else { r = k ? (v >> k | v << (bits - k)) & m : v; cf = r >> (bits - 1) & 1; of = cf ^ (r >> (bits - 2) & 1); }
+        } else {
+            u32 k = n % (bits + 1);
+            cf = c->fl & F_CF;
+            r = v;
+            of = false;
+            for (u32 i = 0; i < k; i++) {
+                if (o->cc == 2) { hi = r >> (bits - 1) & 1; r = (r << 1 | cf) & m; cf = hi; of = (r >> (bits - 1) & 1) ^ cf; }
+                else { of = (r >> (bits - 1) & 1) ^ cf; hi = r & 1; r = r >> 1 | (u64)cf << (bits - 1); cf = hi; }
+            }
+        }
+        wrm(c, o, sz, r);
+        c->fl = f | (cf ? F_CF : 0) | (of ? F_OF : 0);
+        return;
+    }
+    if (o->cc == 5) { r = n < bits ? v >> n : 0; cf = n <= bits && (v >> (n - 1) & 1); of = v >> (bits - 1) & 1; }
+    else if (o->cc == 7) { i64 s = sext(v, sz); r = (u64)(s >> (n < bits ? n : bits - 1)) & m; cf = s >> (n <= bits ? n - 1 : bits - 1) & 1; of = false; }
+    else { r = n < bits ? v << n & m : 0; cf = n <= bits && (v >> (bits - n) & 1); of = (r >> (bits - 1) & 1) ^ cf; }
+    wrm(c, o, sz, r);
+    set_rco(c, r, cf, of, lg);
+}
+static void f_shd(Cpu *c, const Op *o) { /* cc: 0 shld, 1 shrd */
+    u32 sz = o->sz, bits = sz * 8, n = (u32)(o->rep ? c->r[RCX] : o->imm) & (sz == 8 ? 63 : 31);
+    if (!n) return;
+    u64 m = maskof(sz), a = rrm(c, o, sz), b = getr(c, o->reg, sz), r;
+    bool cf;
+    if (n > bits) n %= bits;
+    if (o->cc == 0) { r = (n == bits ? b : a << n | b >> (bits - n)) & m; cf = a >> (bits - n) & 1; }
+    else { r = (n == bits ? b : a >> n | b << (bits - n)) & m; cf = a >> (n - 1) & 1; }
+    wrm(c, o, sz, r);
+    set_rco(c, r, cf, (a ^ r) >> (bits - 1) & 1, lg2(sz));
+}
+static void f_xchg(Cpu *c, const Op *o) {
+    u64 b = getr(c, o->reg, o->sz), v = rrm(c, o, o->sz);
+    if (o->mem) { u64 a = ea(c, o); while (!cas(a, o->sz, &v, b)) {} }
+    else setr(c, o->rm, o->sz, b);
+    setr(c, o->reg, o->sz, v);
+}
+static void f_cmpxchg(Cpu *c, const Op *o) {
+    u32 sz = o->sz;
+    u64 want = getr(c, RAX, sz), nw = getr(c, o->reg, sz), v = want;
+    if (o->mem) {
+        u64 a = ea(c, o);
+        c->cur = o;
+        if (!cas(a, sz, &v, nw)) setr(c, RAX, sz, v);
+    } else {
+        v = getr(c, o->rm, sz);
+        if (v == want) setr(c, o->rm, sz, nw); else setr(c, RAX, sz, v);
+    }
+    alu(c, 7, want, v, sz);
+}
+static void f_xadd(Cpu *c, const Op *o) {
+    u64 b = getr(c, o->reg, o->sz), v = rrm(c, o, o->sz), m = maskof(o->sz);
+    if (o->mem) { u64 a = ea(c, o); while (!cas(a, o->sz, &v, (v + b) & m)) {} }
+    setr(c, o->reg, o->sz, v);
+    if (!o->mem) setr(c, o->rm, o->sz, v + b);
+    alu(c, 0, v, b, o->sz);
+}
+static void f_cx16(Cpu *c, const Op *o) {
+    u64 a = ea(c, o), *r = c->r;
+    u32 f = ps_flags(c) & ~(u32)F_ZF;
+    c->cur = o;
+    if (o->sz == 8) {
+        if (a & 15) fault(c, o, 0xC0000005);
+        u128 want = (u128)r[RDX] << 64 | r[RAX], nw = (u128)r[RCX] << 64 | r[RBX];
+#if defined(__aarch64__) || defined(__SIZEOF_INT128__)
+        if (__atomic_compare_exchange_n((u128 *)a, &want, nw, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) f |= F_ZF;
+        else { r[RAX] = (u64)want; r[RDX] = (u64)(want >> 64); }
+#endif
+    } else {
+        u64 want = (u64)(u32)r[RDX] << 32 | (u32)r[RAX];
+        if (cas(a, 8, &want, (u64)(u32)r[RCX] << 32 | (u32)r[RBX])) f |= F_ZF;
+        else { r[RAX] = (u32)want; r[RDX] = want >> 32; }
+    }
+    c->fl = f;
+}
+static void f_bt(Cpu *c, const Op *o) { /* cc: 0 bt, 1 bts, 2 btr, 3 btc; rep: immediate bit */
+    u32 sz = o->sz, bits = sz * 8, f = ps_flags(c) & ~(u32)F_CF;
+    i64 n = o->rep ? (i64)(o->imm & (bits - 1)) : sext(getr(c, o->reg, sz), sz);
+    u64 v, r, bit = 1ull << ((u64)n & (bits - 1));
+    if (o->mem) {
+        u64 a = ea(c, o) + (o->rep ? 0 : (u64)((n >> (3 + lg2(sz))) * (i64)sz));
+        v = rdmem(c, o, a, sz);
+        do {
+            r = o->cc == 1 ? v | bit : o->cc == 2 ? v & ~bit : v ^ bit;
+            if (!o->cc) break;
+            if (!o->lock) { wrmem(c, o, a, sz, r); break; }
+        } while (!cas(a, sz, &v, r));
+    } else {
+        v = getr(c, o->rm, sz);
+        r = o->cc == 1 ? v | bit : o->cc == 2 ? v & ~bit : v ^ bit;
+        if (o->cc) setr(c, o->rm, sz, r);
+    }
+    c->fl = f | (v & bit ? F_CF : 0);
+}
+static void f_bitscan(Cpu *c, const Op *o) { /* cc: 0 bsf, 1 bsr, 2 tzcnt, 3 lzcnt, 4 popcnt */
+    u32 sz = o->sz, bits = sz * 8;
+    u64 v = rrm(c, o, sz), r;
+    if (o->cc == 4) { r = (u64)__builtin_popcountll(v); setr(c, o->reg, sz, r); set_fl(c, v ? 0 : F_ZF); return; }
+    if (o->cc >= 2) {
+        r = !v ? bits : o->cc == 2 ? (u64)__builtin_ctzll(v) : (u64)__builtin_clzll(v) - (64 - bits);
+        setr(c, o->reg, sz, r);
+        set_fl(c, (v ? 0 : F_CF) | (r ? 0 : F_ZF));
+        return;
+    }
+    if (!v) { set_fl(c, F_ZF); return; }
+    setr(c, o->reg, sz, o->cc ? 63u - (u32)__builtin_clzll(v) : (u32)__builtin_ctzll(v));
+    set_fl(c, 0);
+}
+static void f_bswap(Cpu *c, const Op *o) { c->r[o->rm] = o->sz == 8 ? __builtin_bswap64(c->r[o->rm]) : __builtin_bswap32((u32)c->r[o->rm]); }
+static void f_movbe(Cpu *c, const Op *o) {
+    u64 v = o->cc ? getr(c, o->reg, o->sz) : rrm(c, o, o->sz);
+    v = __builtin_bswap64(v) >> (64 - o->sz * 8);
+    if (o->cc) wrm(c, o, o->sz, v); else setr(c, o->reg, o->sz, v);
+}
+static void f_crc32(Cpu *c, const Op *o) {
+    u64 v = rrm(c, o, o->sz);
+    u32 crc = (u32)c->r[o->reg];
+    for (u32 i = 0; i < o->sz; i++) {
+        crc ^= (u8)(v >> (8 * i));
+        for (int k = 0; k < 8; k++) crc = crc >> 1 ^ (crc & 1 ? 0x82F63B78u : 0);
+    }
+    c->r[o->reg] = crc;
+}
+static void f_cbw(Cpu *c, const Op *o) { setr(c, RAX, o->sz, (u64)sext(getr(c, RAX, o->sz / 2), o->sz / 2)); }
+static void f_cwd(Cpu *c, const Op *o) { setr(c, RDX, o->sz, sext(getr(c, RAX, o->sz), o->sz) < 0 ? ~0ull : 0); }
+static void f_flagop(Cpu *c, const Op *o) {
+    u32 f = ps_flags(c);
+    switch (o->cc) {
+    case 0: f &= ~(u32)F_CF; break;
+    case 1: f |= F_CF; break;
+    case 2: f &= ~(u32)F_DF; break;
+    case 3: f |= F_DF; break;
+    case 4: f ^= F_CF; break;
+    case 5: ((u8 *)c->r)[1] = (u8)((f & 0xD5) | 2); return;
+    case 6: f = (f & (F_OF | F_DF)) | (((u8 *)c->r)[1] & 0xD5); break;
+    }
+    c->fl = f & (F_CF | F_PF | F_AF | F_ZF | F_SF | F_DF | F_OF);
+}
+static void push(Cpu *c, const Op *o, u64 v) { wrmem(c, o, c->r[RSP] - 8, 8, v); c->r[RSP] -= 8; }
+static u64 pop(Cpu *c, const Op *o) { u64 v = rdmem(c, o, c->r[RSP], 8); c->r[RSP] += 8; return v; }
+static void f_pushf(Cpu *c, const Op *o) { push(c, o, ps_flags(c)); }
+static void f_popf(Cpu *c, const Op *o) { u64 v = pop(c, o); c->fl = (u32)v & (F_CF | F_PF | F_AF | F_ZF | F_SF | F_DF | F_OF); c->cck = K_FL; }
+static void f_pushm(Cpu *c, const Op *o) {
+    if (o->sz == 2) { u64 v = o->rep ? o->imm : rrm(c, o, 2); wrmem(c, o, c->r[RSP] - 2, 2, v); c->r[RSP] -= 2; }
+    else push(c, o, rrm(c, o, 8));
+}
+static void f_popm(Cpu *c, const Op *o) {
+    u64 v = rdmem(c, o, c->r[RSP], o->sz);
+    c->r[RSP] += o->sz;
+    wrm(c, o, o->sz, v);
+}
+static void f_leave(Cpu *c, const Op *o) { u64 v = rdmem(c, o, c->r[RBP], 8); c->r[RSP] = c->r[RBP] + 8; c->r[RBP] = v; }
+static void f_enter(Cpu *c, const Op *o) { push(c, o, c->r[RBP]); c->r[RBP] = c->r[RSP]; c->r[RSP] -= o->imm; }
+static void f_movx(Cpu *c, const Op *o) { u64 v = rrm(c, o, o->cc & 15); setr(c, o->reg, o->sz, o->cc & 16 ? (u64)sext(v, o->cc & 15) : v); }
+static void f_cmov16(Cpu *c, const Op *o) { u64 v = rrm(c, o, 2); if (cond(c, o->cc)) setr(c, o->reg, 2, v); }
+static void f_imul3(Cpu *c, const Op *o) { /* rep: has an immediate */
+    i64 a = sext(rrm(c, o, o->sz), o->sz), b = o->rep ? (i64)o->imm : sext(getr(c, o->reg, o->sz), o->sz);
+    i128 p = (i128)a * b;
+    bool big = p != (i128)sext((u64)p, o->sz);
+    setr(c, o->reg, o->sz, (u64)p);
+    set_rco(c, (u64)p & maskof(o->sz), big, big, lg2(o->sz));
+}
+static void f_xlat(Cpu *c, const Op *o) { ((u8 *)c->r)[0] = (u8)rdmem(c, o, c->r[RBX] + (u8)c->r[RAX] + c->r[o->seg], 1); }
+static void f_string(Cpu *c, const Op *o) { /* cc: opcode & 0xFE; rep: 0, 2 (F2) or 3 (F3) */
+    u64 *r = c->r, n = o->rep ? r[RCX] : 1;
+    u32 sz = o->sz;
+    i64 d = c->fl & F_DF ? -(i64)sz : (i64)sz;
+    u64 a = getr(c, RAX, sz);
+    if (!n) return;
+    c->cur = o;
+    switch (o->cc) {
+    case 0xA4: {
+        u64 s = r[RSI] + r[o->seg], t = r[RDI], len = n * sz;
+        if (d > 0 && (t <= s || t - s >= len)) {
+            if (c->multi) FENCE_ST();
+            memmove((void *)t, (void *)s, len);
+            if (c->multi) FENCE_LD();
+            r[RSI] += len; r[RDI] += len; if (o->rep) r[RCX] = 0;
+            return;
+        }
+        for (; n; n--) { wrmem(c, o, r[RDI], sz, rdmem(c, o, r[RSI] + r[o->seg], sz)); r[RSI] += (u64)d; r[RDI] += (u64)d; if (o->rep) r[RCX]--; }
+        return;
+    }
+    case 0xAA:
+        if (d > 0 && sz == 1) { if (c->multi) FENCE_ST(); memset((void *)r[RDI], (int)a, n); r[RDI] += n; if (o->rep) r[RCX] = 0; return; }
+        for (; n; n--) { wrmem(c, o, r[RDI], sz, a); r[RDI] += (u64)d; if (o->rep) r[RCX]--; }
+        return;
+    case 0xAC:
+        for (; n; n--) { setr(c, RAX, sz, rdmem(c, o, r[RSI] + r[o->seg], sz)); r[RSI] += (u64)d; if (o->rep) r[RCX]--; }
+        return;
+    case 0xA6: {
+        u64 x = 0, y = 0;
+        while (n--) {
+            x = rdmem(c, o, r[RSI] + r[o->seg], sz); y = rdmem(c, o, r[RDI], sz);
+            r[RSI] += (u64)d; r[RDI] += (u64)d; if (o->rep) r[RCX]--;
+            if ((o->rep == 3 && x != y) || (o->rep == 2 && x == y)) break;
+        }
+        alu(c, 7, x, y, sz);
+        return;
+    }
+    default: {
+        u64 y = 0;
+        while (n--) {
+            y = rdmem(c, o, r[RDI], sz); r[RDI] += (u64)d; if (o->rep) r[RCX]--;
+            if ((o->rep == 3 && a != y) || (o->rep == 2 && a == y)) break;
+        }
+        alu(c, 7, a, y, sz);
+    }
+    }
+}
+static void f_cpuid(Cpu *c, const Op *o) {
+    (void)o;
+    u32 a = 0, b = 0, cx = 0, d = 0, leaf = (u32)c->r[RAX];
+    static const char brand[48] = "PicoSoft x86-64 Compatible Processor";
+    switch (leaf) {
+    case 0: a = 7; b = 0x756e6547; d = 0x49656e69; cx = 0x6c65746e; break;
+    case 1: a = 0x000306A9; b = 0x00010800; cx = 1u | 1u << 9 | 1u << 13 | 1u << 19 | 1u << 20 | 1u << 22 | 1u << 23;
+        d = 1u | 1u << 4 | 1u << 8 | 1u << 15 | 1u << 23 | 1u << 24 | 1u << 25 | 1u << 26; break;
+    case 7: b = 1u << 9; break;
+    case 0x80000000: a = 0x80000008; break;
+    case 0x80000001: cx = 1u | 1u << 5; d = 1u << 11 | 1u << 20 | 1u << 27 | 1u << 29; break;
+    case 0x80000002: case 0x80000003: case 0x80000004: {
+        const char *p = brand + (leaf - 0x80000002) * 16;
+        memcpy(&a, p, 4); memcpy(&b, p + 4, 4); memcpy(&cx, p + 8, 4); memcpy(&d, p + 12, 4); break;
+    }
+    case 0x80000008: a = 0x3030; break;
+    }
+    c->r[RAX] = a; c->r[RBX] = b; c->r[RCX] = cx; c->r[RDX] = d;
+}
+static void f_rdtsc(Cpu *c, const Op *o) { /* a steady 1 GHz clock */
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    u64 v = (u64)t.tv_sec * 1000000000ull + (u64)t.tv_nsec;
+    c->r[RAX] = (u32)v; c->r[RDX] = v >> 32;
+    if (o->cc) c->r[RCX] = 0;
+}
+static void f_fence(Cpu *c, const Op *o) { (void)c; (void)o; atomic_thread_fence(memory_order_seq_cst); }
+
+/* ---- SSE ---- */
+static const u64 NAN64 = 0xFFF8000000000000ull;
+static const u32 NAN32 = 0xFFC00000u;
+static double fix64(double a, double b) { double r; if (a != a) return a; if (b != b) return b; memcpy(&r, &NAN64, 8); return r; }
+static float fix32(float a, float b) { float r; if (a != a) return a; if (b != b) return b; memcpy(&r, &NAN32, 4); return r; }
+#define FARITH(NAME, OP) \
+    static inline double NAME##d(double a, double b) { double r = a OP b; return PS_UNLIKELY(r != r) ? fix64(a, b) : r; } \
+    static inline float NAME##f(float a, float b) { float r = a OP b; return PS_UNLIKELY(r != r) ? fix32(a, b) : r; }
+FARITH(x_add, +) FARITH(x_sub, -) FARITH(x_mul, *) FARITH(x_div, /)
+static inline double x_mind(double a, double b) { return a < b ? a : b; }
+static inline double x_maxd(double a, double b) { return a > b ? a : b; }
+static inline float x_minf(float a, float b) { return a < b ? a : b; }
+static inline float x_maxf(float a, float b) { return a > b ? a : b; }
+static inline double x_sqrtd(double a, double b) { (void)a; double r = sqrt(b); return r != r ? fix64(b, b) : r; }
+static inline float x_sqrtf(float a, float b) { (void)a; float r = sqrtf(b); return r != r ? fix32(b, b) : r; }
+#define S(NAME) static void NAME(Xmm *d, const Xmm *s, u32 imm, Cpu *c)
+#define NOUSE (void)imm; (void)c
+#define FP4(N) \
+    S(s_##N##pd) { NOUSE; for (int i = 0; i < 2; i++) d->f[i] = x_##N##d(d->f[i], s->f[i]); } \
+    S(s_##N##ps) { NOUSE; for (int i = 0; i < 4; i++) d->s[i] = x_##N##f(d->s[i], s->s[i]); } \
+    S(s_##N##sd) { NOUSE; d->f[0] = x_##N##d(d->f[0], s->f[0]); } \
+    S(s_##N##ss) { NOUSE; d->s[0] = x_##N##f(d->s[0], s->s[0]); }
+FP4(add) FP4(sub) FP4(mul) FP4(div) FP4(min) FP4(max) FP4(sqrt)
+S(s_rcpps) { NOUSE; for (int i = 0; i < 4; i++) d->s[i] = 1.0f / s->s[i]; }
+S(s_rcpss) { NOUSE; d->s[0] = 1.0f / s->s[0]; }
+S(s_rsqrtps) { NOUSE; for (int i = 0; i < 4; i++) d->s[i] = 1.0f / sqrtf(s->s[i]); }
+S(s_rsqrtss) { NOUSE; d->s[0] = 1.0f / sqrtf(s->s[0]); }
+S(s_and) { NOUSE; d->q[0] &= s->q[0]; d->q[1] &= s->q[1]; }
+S(s_andn) { NOUSE; d->q[0] = ~d->q[0] & s->q[0]; d->q[1] = ~d->q[1] & s->q[1]; }
+S(s_or) { NOUSE; d->q[0] |= s->q[0]; d->q[1] |= s->q[1]; }
+S(s_xor) { NOUSE; d->q[0] ^= s->q[0]; d->q[1] ^= s->q[1]; }
+S(s_mov) { NOUSE; *d = *s; }
+#define LANES(NAME, F, T, N, EXPR) S(NAME) { NOUSE; for (int i = 0; i < N; i++) { T a = d->F[i], b = s->F[i]; d->F[i] = EXPR; } }
+LANES(s_paddb, b, u8, 16, (u8)(a + b)) LANES(s_paddw, w, u16, 8, (u16)(a + b)) LANES(s_paddd, d, u32, 4, a + b) LANES(s_paddq, q, u64, 2, a + b)
+LANES(s_psubb, b, u8, 16, (u8)(a - b)) LANES(s_psubw, w, u16, 8, (u16)(a - b)) LANES(s_psubd, d, u32, 4, a - b) LANES(s_psubq, q, u64, 2, a - b)
+static inline i32 clampi(i32 v, i32 lo, i32 hi) { return v < lo ? lo : v > hi ? hi : v; }
+LANES(s_paddsb, sb, i8, 16, (i8)clampi(a + b, -128, 127)) LANES(s_paddsw, sw, i16, 8, (i16)clampi(a + b, -32768, 32767))
+LANES(s_psubsb, sb, i8, 16, (i8)clampi(a - b, -128, 127)) LANES(s_psubsw, sw, i16, 8, (i16)clampi(a - b, -32768, 32767))
+LANES(s_paddusb, b, u8, 16, (u8)clampi(a + b, 0, 255)) LANES(s_paddusw, w, u16, 8, (u16)clampi(a + b, 0, 65535))
+LANES(s_psubusb, b, u8, 16, (u8)clampi(a - b, 0, 255)) LANES(s_psubusw, w, u16, 8, (u16)clampi(a - b, 0, 65535))
+LANES(s_pcmpeqb, b, u8, 16, a == b ? 0xff : 0) LANES(s_pcmpeqw, w, u16, 8, a == b ? 0xffff : 0) LANES(s_pcmpeqd, d, u32, 4, a == b ? ~0u : 0) LANES(s_pcmpeqq, q, u64, 2, a == b ? ~0ull : 0)
+LANES(s_pcmpgtb, sb, i8, 16, a > b ? -1 : 0) LANES(s_pcmpgtw, sw, i16, 8, a > b ? -1 : 0) LANES(s_pcmpgtd, sd, i32, 4, a > b ? -1 : 0) LANES(s_pcmpgtq, sq, i64, 2, a > b ? -1 : 0)
+LANES(s_pmullw, w, u16, 8, (u16)((u32)a * b)) LANES(s_pmulld, d, u32, 4, a * b)
+LANES(s_pmulhw, sw, i16, 8, (i16)((i32)a * b >> 16)) LANES(s_pmulhuw, w, u16, 8, (u16)((u32)a * b >> 16))
+LANES(s_pmulhrsw, sw, i16, 8, (i16)((((i32)a * b >> 14) + 1) >> 1))
+LANES(s_pminub, b, u8, 16, a < b ? a : b) LANES(s_pmaxub, b, u8, 16, a > b ? a : b) LANES(s_pminsw, sw, i16, 8, a < b ? a : b) LANES(s_pmaxsw, sw, i16, 8, a > b ? a : b)
+LANES(s_pminsb, sb, i8, 16, a < b ? a : b) LANES(s_pmaxsb, sb, i8, 16, a > b ? a : b) LANES(s_pminuw, w, u16, 8, a < b ? a : b) LANES(s_pmaxuw, w, u16, 8, a > b ? a : b)
+LANES(s_pminsd, sd, i32, 4, a < b ? a : b) LANES(s_pmaxsd, sd, i32, 4, a > b ? a : b) LANES(s_pminud, d, u32, 4, a < b ? a : b) LANES(s_pmaxud, d, u32, 4, a > b ? a : b)
+LANES(s_pavgb, b, u8, 16, (u8)((a + b + 1) >> 1)) LANES(s_pavgw, w, u16, 8, (u16)((a + b + 1) >> 1))
+LANES(s_psignb, sb, i8, 16, (i8)(b < 0 ? -a : b ? a : 0)) LANES(s_psignw, sw, i16, 8, (i16)(b < 0 ? -a : b ? a : 0)) LANES(s_psignd, sd, i32, 4, b < 0 ? (i32)(0u - (u32)a) : b ? a : 0)
+S(s_pabsb) { NOUSE; for (int i = 0; i < 16; i++) d->b[i] = (u8)(s->sb[i] < 0 ? -s->sb[i] : s->sb[i]); }
+S(s_pabsw) { NOUSE; for (int i = 0; i < 8; i++) d->w[i] = (u16)(s->sw[i] < 0 ? -s->sw[i] : s->sw[i]); }
+S(s_pabsd) { NOUSE; for (int i = 0; i < 4; i++) d->d[i] = s->sd[i] < 0 ? 0u - s->d[i] : s->d[i]; }
+S(s_pmaddwd) { NOUSE; for (int i = 0; i < 4; i++) d->d[i] = (u32)((i32)d->sw[2 * i] * s->sw[2 * i]) + (u32)((i32)d->sw[2 * i + 1] * s->sw[2 * i + 1]); }
+S(s_pmaddubsw) { NOUSE; for (int i = 0; i < 8; i++) d->sw[i] = (i16)clampi(d->b[2 * i] * s->sb[2 * i] + d->b[2 * i + 1] * s->sb[2 * i + 1], -32768, 32767); }
+S(s_pmuludq) { NOUSE; for (int i = 0; i < 2; i++) d->q[i] = (u64)d->d[2 * i] * s->d[2 * i]; }
+S(s_pmuldq) { NOUSE; for (int i = 0; i < 2; i++) d->sq[i] = (i64)d->sd[2 * i] * s->sd[2 * i]; }
+S(s_psadbw) { NOUSE; for (int k = 0; k < 2; k++) { u32 t = 0; for (int i = 0; i < 8; i++) t += (u32)abs(d->b[8 * k + i] - s->b[8 * k + i]); d->q[k] = t; } }
+#define SHIFTS(NAME, F, N, BITS, OP, OVER) S(NAME) { NOUSE; u64 n = s->q[0]; for (int i = 0; i < N; i++) d->F[i] = n < BITS ? d->F[i] OP n : OVER; }
+SHIFTS(s_psllw, w, 8, 16, <<, 0) SHIFTS(s_pslld, d, 4, 32, <<, 0) SHIFTS(s_psllq, q, 2, 64, <<, 0)
+SHIFTS(s_psrlw, w, 8, 16, >>, 0) SHIFTS(s_psrld, d, 4, 32, >>, 0) SHIFTS(s_psrlq, q, 2, 64, >>, 0)
+SHIFTS(s_psraw, sw, 8, 16, >>, (d->sw[i] >> 15)) SHIFTS(s_psrad, sd, 4, 32, >>, (d->sd[i] >> 31))
+S(s_pslldq) { (void)c; (void)s; Xmm t = {0}; for (u32 i = imm; i < 16; i++) t.b[i] = d->b[i - imm]; *d = t; }
+S(s_psrldq) { (void)c; (void)s; Xmm t = {0}; for (u32 i = imm; i < 16; i++) t.b[i - imm] = d->b[i]; *d = t; }
+#define UNPCK(NAME, F, N, HI) S(NAME) { NOUSE; Xmm t; for (int i = 0; i < N / 2; i++) { t.F[2 * i] = d->F[i + HI]; t.F[2 * i + 1] = s->F[i + HI]; } *d = t; }
+UNPCK(s_punpcklbw, b, 16, 0) UNPCK(s_punpcklwd, w, 8, 0) UNPCK(s_punpckldq, d, 4, 0) UNPCK(s_punpcklqdq, q, 2, 0)
+UNPCK(s_punpckhbw, b, 16, 8) UNPCK(s_punpckhwd, w, 8, 4) UNPCK(s_punpckhdq, d, 4, 2) UNPCK(s_punpckhqdq, q, 2, 1)
+S(s_packsswb) { NOUSE; Xmm t; for (int i = 0; i < 8; i++) { t.sb[i] = (i8)clampi(d->sw[i], -128, 127); t.sb[i + 8] = (i8)clampi(s->sw[i], -128, 127); } *d = t; }
+S(s_packuswb) { NOUSE; Xmm t; for (int i = 0; i < 8; i++) { t.b[i] = (u8)clampi(d->sw[i], 0, 255); t.b[i + 8] = (u8)clampi(s->sw[i], 0, 255); } *d = t; }
+S(s_packssdw) { NOUSE; Xmm t; for (int i = 0; i < 4; i++) { t.sw[i] = (i16)clampi(d->sd[i], -32768, 32767); t.sw[i + 4] = (i16)clampi(s->sd[i], -32768, 32767); } *d = t; }
+S(s_packusdw) { NOUSE; Xmm t; for (int i = 0; i < 4; i++) { t.w[i] = (u16)clampi(d->sd[i], 0, 65535); t.w[i + 4] = (u16)clampi(s->sd[i], 0, 65535); } *d = t; }
+S(s_pshufd) { (void)c; Xmm t; for (int i = 0; i < 4; i++) t.d[i] = s->d[imm >> (2 * i) & 3]; *d = t; }
+S(s_pshuflw) { (void)c; Xmm t = *s; for (int i = 0; i < 4; i++) t.w[i] = s->w[imm >> (2 * i) & 3]; *d = t; }
+S(s_pshufhw) { (void)c; Xmm t = *s; for (int i = 0; i < 4; i++) t.w[4 + i] = s->w[4 + (imm >> (2 * i) & 3)]; *d = t; }
+S(s_pshufb) { NOUSE; Xmm t; for (int i = 0; i < 16; i++) t.b[i] = s->b[i] & 128 ? 0 : d->b[s->b[i] & 15]; *d = t; }
+S(s_shufps) { (void)c; Xmm t; t.d[0] = d->d[imm & 3]; t.d[1] = d->d[imm >> 2 & 3]; t.d[2] = s->d[imm >> 4 & 3]; t.d[3] = s->d[imm >> 6 & 3]; *d = t; }
+S(s_shufpd) { (void)c; Xmm t; t.q[0] = d->q[imm & 1]; t.q[1] = s->q[imm >> 1 & 1]; *d = t; }
+S(s_palignr) { (void)c; u8 t[48] = {0}; memcpy(t, s, 16); memcpy(t + 16, d, 16); if (imm < 32) memcpy(d, t + imm, 16); else memset(d, 0, 16); }
+S(s_movsd) { NOUSE; d->q[0] = s->q[0]; }
+S(s_movss) { NOUSE; d->d[0] = s->d[0]; }
+S(s_movq) { NOUSE; d->q[0] = s->q[0]; d->q[1] = 0; }
+S(s_movhlps) { NOUSE; d->q[0] = s->q[1]; }
+S(s_movlhps) { NOUSE; d->q[1] = s->q[0]; }
+S(s_movddup) { NOUSE; d->q[1] = d->q[0] = s->q[0]; }
+S(s_movsldup) { NOUSE; Xmm t = *s; d->d[0] = d->d[1] = t.d[0]; d->d[2] = d->d[3] = t.d[2]; }
+S(s_movshdup) { NOUSE; Xmm t = *s; d->d[0] = d->d[1] = t.d[1]; d->d[2] = d->d[3] = t.d[3]; }
+S(s_haddps) { NOUSE; Xmm t; t.s[0] = d->s[0] + d->s[1]; t.s[1] = d->s[2] + d->s[3]; t.s[2] = s->s[0] + s->s[1]; t.s[3] = s->s[2] + s->s[3]; *d = t; }
+S(s_haddpd) { NOUSE; Xmm t; t.f[0] = d->f[0] + d->f[1]; t.f[1] = s->f[0] + s->f[1]; *d = t; }
+S(s_hsubps) { NOUSE; Xmm t; t.s[0] = d->s[0] - d->s[1]; t.s[1] = d->s[2] - d->s[3]; t.s[2] = s->s[0] - s->s[1]; t.s[3] = s->s[2] - s->s[3]; *d = t; }
+S(s_hsubpd) { NOUSE; Xmm t; t.f[0] = d->f[0] - d->f[1]; t.f[1] = s->f[0] - s->f[1]; *d = t; }
+S(s_addsubps) { NOUSE; for (int i = 0; i < 4; i++) d->s[i] = i & 1 ? d->s[i] + s->s[i] : d->s[i] - s->s[i]; }
+S(s_addsubpd) { NOUSE; d->f[0] -= s->f[0]; d->f[1] += s->f[1]; }
+S(s_phadd) { (void)c; Xmm t; /* imm: 1 w, 2 d, 3 sw; +4 subtract */
+    if ((imm & 3) == 2) for (int i = 0; i < 2; i++) { t.d[i] = imm & 4 ? d->d[2 * i] - d->d[2 * i + 1] : d->d[2 * i] + d->d[2 * i + 1]; t.d[i + 2] = imm & 4 ? s->d[2 * i] - s->d[2 * i + 1] : s->d[2 * i] + s->d[2 * i + 1]; }
+    else for (int i = 0; i < 4; i++) {
+        i32 a = imm & 4 ? d->sw[2 * i] - d->sw[2 * i + 1] : d->sw[2 * i] + d->sw[2 * i + 1], b = imm & 4 ? s->sw[2 * i] - s->sw[2 * i + 1] : s->sw[2 * i] + s->sw[2 * i + 1];
+        if ((imm & 3) == 3) { a = clampi(a, -32768, 32767); b = clampi(b, -32768, 32767); }
+        t.w[i] = (u16)a; t.w[i + 4] = (u16)b;
+    }
+    *d = t; }
+#define PMOV(NAME, DF, SF, N) S(NAME) { NOUSE; Xmm t; for (int i = 0; i < N; i++) t.DF[i] = s->SF[i]; *d = t; }
+PMOV(s_sxbw, sw, sb, 8) PMOV(s_sxbd, sd, sb, 4) PMOV(s_sxbq, sq, sb, 2) PMOV(s_sxwd, sd, sw, 4) PMOV(s_sxwq, sq, sw, 2) PMOV(s_sxdq, sq, sd, 2)
+PMOV(s_zxbw, w, b, 8) PMOV(s_zxbd, d, b, 4) PMOV(s_zxbq, q, b, 2) PMOV(s_zxwd, d, w, 4) PMOV(s_zxwq, q, w, 2) PMOV(s_zxdq, q, d, 2)
+S(s_pblendvb) { (void)imm; for (int i = 0; i < 16; i++) if (c->x[0].b[i] & 128) d->b[i] = s->b[i]; }
+S(s_blendvps) { (void)imm; Xmm m = c->x[0]; for (int i = 0; i < 4; i++) if (m.sd[i] < 0) d->d[i] = s->d[i]; }
+S(s_blendvpd) { (void)imm; Xmm m = c->x[0]; for (int i = 0; i < 2; i++) if (m.sq[i] < 0) d->q[i] = s->q[i]; }
+S(s_pblendw) { (void)c; for (int i = 0; i < 8; i++) if (imm >> i & 1) d->w[i] = s->w[i]; }
+S(s_blendps) { (void)c; for (int i = 0; i < 4; i++) if (imm >> i & 1) d->d[i] = s->d[i]; }
+S(s_blendpd) { (void)c; for (int i = 0; i < 2; i++) if (imm >> i & 1) d->q[i] = s->q[i]; }
+S(s_insertps) { (void)c; u32 v = s->d[imm >> 6 & 3]; d->d[imm >> 4 & 3] = v; for (int i = 0; i < 4; i++) if (imm >> i & 1) d->d[i] = 0; }
+S(s_dpps) { (void)c; float t = 0; for (int i = 0; i < 4; i++) if (imm >> (4 + i) & 1) t += d->s[i] * s->s[i]; for (int i = 0; i < 4; i++) d->s[i] = imm >> i & 1 ? t : 0; }
+S(s_dppd) { (void)c; double t = 0; for (int i = 0; i < 2; i++) if (imm >> (4 + i) & 1) t += d->f[i] * s->f[i]; for (int i = 0; i < 2; i++) d->f[i] = imm >> i & 1 ? t : 0; }
+S(s_phminposuw) { NOUSE; u32 k = 0; for (u32 i = 1; i < 8; i++) if (s->w[i] < s->w[k]) k = i; u16 v = s->w[k]; memset(d, 0, 16); d->w[0] = v; d->w[1] = (u16)k; }
+S(s_ptest) { NOUSE; set_fl(c, ((d->q[0] & s->q[0]) | (d->q[1] & s->q[1]) ? 0 : F_ZF) | ((~d->q[0] & s->q[0]) | (~d->q[1] & s->q[1]) ? 0 : F_CF)); }
+#define FCMP(a, b, k) ((((k) & 3) == 0 ? a == b : ((k) & 3) == 1 ? a < b : ((k) & 3) == 2 ? a <= b : (a != a || b != b)) != (((k) >> 2) & 1))
+S(s_cmpps) { (void)c; for (int i = 0; i < 4; i++) d->d[i] = FCMP(d->s[i], s->s[i], imm) ? ~0u : 0; }
+S(s_cmppd) { (void)c; for (int i = 0; i < 2; i++) d->q[i] = FCMP(d->f[i], s->f[i], imm) ? ~0ull : 0; }
+S(s_cmpss) { (void)c; d->d[0] = FCMP(d->s[0], s->s[0], imm) ? ~0u : 0; }
+S(s_cmpsd) { (void)c; d->q[0] = FCMP(d->f[0], s->f[0], imm) ? ~0ull : 0; }
+S(s_ucomisd) { (void)imm; double a = d->f[0], b = s->f[0]; set_fl(c, a != a || b != b ? F_ZF | F_PF | F_CF : a == b ? F_ZF : a < b ? F_CF : 0); }
+S(s_ucomiss) { (void)imm; float a = d->s[0], b = s->s[0]; set_fl(c, a != a || b != b ? F_ZF | F_PF | F_CF : a == b ? F_ZF : a < b ? F_CF : 0); }
+static double rnd(double v, u32 mode) {
+    switch (mode & 3) { case 0: return __builtin_roundeven(v); case 1: return floor(v); case 2: return ceil(v); default: return trunc(v); }
+}
+static inline i32 to32(double v) { return v > -2147483649.0 && v < 2147483648.0 ? (i32)v : INT32_MIN; }
+static inline i64 to64(double v) { return v >= -9223372036854775808.0 && v < 9223372036854775808.0 ? (i64)v : INT64_MIN; }
+#define RC(c) ((c)->mxcsr >> 13)
+S(s_roundps) { u32 m = imm & 4 ? RC(c) : imm; for (int i = 0; i < 4; i++) d->s[i] = (float)rnd(s->s[i], m); }
+S(s_roundpd) { u32 m = imm & 4 ? RC(c) : imm; for (int i = 0; i < 2; i++) d->f[i] = rnd(s->f[i], m); }
+S(s_roundss) { d->s[0] = (float)rnd(s->s[0], imm & 4 ? RC(c) : imm); }
+S(s_roundsd) { d->f[0] = rnd(s->f[0], imm & 4 ? RC(c) : imm); }
+S(s_ps2pd) { NOUSE; double a = s->s[0], b = s->s[1]; d->f[0] = a; d->f[1] = b; }
+S(s_pd2ps) { NOUSE; float a = (float)s->f[0], b = (float)s->f[1]; d->s[0] = a; d->s[1] = b; d->q[1] = 0; }
+S(s_ss2sd) { NOUSE; d->f[0] = s->s[0]; }
+S(s_sd2ss) { NOUSE; d->s[0] = (float)s->f[0]; }
+S(s_dq2ps) { NOUSE; for (int i = 0; i < 4; i++) d->s[i] = (float)s->sd[i]; }
+S(s_ps2dq) { (void)imm; for (int i = 0; i < 4; i++) d->sd[i] = to32(rnd(s->s[i], RC(c))); }
+S(s_tps2dq) { NOUSE; for (int i = 0; i < 4; i++) d->sd[i] = to32(s->s[i]); }
+S(s_dq2pd) { NOUSE; double a = s->sd[0], b = s->sd[1]; d->f[0] = a; d->f[1] = b; }
+S(s_pd2dq) { (void)imm; i32 a = to32(rnd(s->f[0], RC(c))), b = to32(rnd(s->f[1], RC(c))); d->sd[0] = a; d->sd[1] = b; d->q[1] = 0; }
+S(s_tpd2dq) { NOUSE; i32 a = to32(s->f[0]), b = to32(s->f[1]); d->sd[0] = a; d->sd[1] = b; d->q[1] = 0; }
+/* PCMPESTRM/I and PCMPISTRM/I; the form is in bits 8 (index) and 9 (implicit length). */
+S(s_pcmpstr) {
+    bool index = imm >> 8 & 1, implicit = imm >> 9 & 1, wide = imm & 1, sgn = imm & 2;
+    int n = wide ? 8 : 16, la = n, lb = n;
+#define EL(x, i) (wide ? (sgn ? (i32)(x)->sw[i] : (i32)(x)->w[i]) : (sgn ? (i32)(x)->sb[i] : (i32)(x)->b[i]))
+    if (implicit) { for (la = 0; la < n && EL(d, la); la++) {} for (lb = 0; lb < n && EL(s, lb); lb++) {} }
+    else { i64 a = (i32)c->r[RAX], b = (i32)c->r[RDX]; a = a < 0 ? -a : a; b = b < 0 ? -b : b; la = a > n ? n : (int)a; lb = b > n ? n : (int)b; }
+    u32 res = 0;
+    for (int j = 0; j < n; j++) {
+        bool hit = false;
+        switch (imm >> 2 & 3) {
+        case 0: for (int i = 0; i < la && !hit; i++) hit = j < lb && EL(d, i) == EL(s, j); break;
+        case 1: for (int i = 0; i + 1 < la && !hit; i += 2) hit = j < lb && EL(s, j) >= EL(d, i) && EL(s, j) <= EL(d, i + 1); break;
+        case 2: hit = (j < la && j < lb) ? EL(d, j) == EL(s, j) : (j >= la && j >= lb); break;
+        default: hit = true; for (int i = 0; i + j < n && i < la && hit; i++) hit = i + j < lb && EL(d, i) == EL(s, i + j);
+        }
+        res |= (u32)hit << j;
+    }
+    if (imm & 16) res ^= imm & 32 ? (1u << lb) - 1 : (1u << n) - 1;
+    if (index) c->r[RCX] = !res ? (u32)n : imm & 64 ? 31u - (u32)__builtin_clz(res) : (u32)__builtin_ctz(res);
+    else if (imm & 64) for (int i = 0; i < 16; i++) c->x[0].b[i] = res >> (wide ? i / 2 : i) & 1 ? 255 : 0;
+    else { c->x[0].q[0] = res; c->x[0].q[1] = 0; }
+    set_fl(c, (res ? F_CF : 0) | (lb < n ? F_ZF : 0) | (la < n ? F_SF : 0) | (res & 1 ? F_OF : 0));
+#undef EL
+}
+static const Xmm *sse_src(Cpu *c, const Op *o, Xmm *t, u32 sz) {
+    if (!o->mem) return &c->x[o->rm];
+    u64 a = ea(c, o);
+    c->cur = o;
+    t->q[0] = t->q[1] = 0;
+    memcpy(t, (void *)a, sz);
+    if (c->multi) FENCE_LD();
+    return t;
+}
+static void f_sse_store(Cpu *c, const Op *o) { /* cc: source byte offset */
+    u64 a = ea(c, o);
+    c->cur = o;
+    if (c->multi) FENCE_ST();
+    memcpy((void *)a, c->x[o->reg].b + o->cc, o->rep);
+}
+static void f_movd_to(Cpu *c, const Op *o) { u64 v = rrm(c, o, o->sz); c->x[o->reg].q[0] = v; c->x[o->reg].q[1] = 0; }
+static void f_movd_from(Cpu *c, const Op *o) { wrm(c, o, o->sz, c->x[o->reg].q[0]); }
+static void f_movhp(Cpu *c, const Op *o) { c->x[o->reg].q[1] = rdmem(c, o, ea(c, o), 8); }
+static void f_movlp(Cpu *c, const Op *o) { c->x[o->reg].q[0] = rdmem(c, o, ea(c, o), 8); }
+static void f_si2f(Cpu *c, const Op *o) { i64 v = sext(rrm(c, o, o->sz), o->sz); if (o->cc) c->x[o->reg].s[0] = (float)v; else c->x[o->reg].f[0] = (double)v; }
+static void f_f2si(Cpu *c, const Op *o) { /* cc: 1 single, 2 round by mode */
+    Xmm t;
+    const Xmm *s = sse_src(c, o, &t, o->cc & 1 ? 4 : 8);
+    double v = o->cc & 1 ? s->s[0] : s->f[0];
+    if (o->cc & 2) v = rnd(v, RC(c));
+    if (o->sz == 8) c->r[o->reg] = (u64)to64(v); else c->r[o->reg] = (u32)to32(v);
+}
+static void f_movmsk(Cpu *c, const Op *o) { /* cc: 0 pd, 1 ps, 2 bytes */
+    const Xmm *s = &c->x[o->rm];
+    u32 v = 0;
+    if (o->cc == 0) v = (u32)(s->q[0] >> 63 | (s->q[1] >> 63) << 1);
+    else if (o->cc == 1) for (int i = 0; i < 4; i++) v |= (s->d[i] >> 31) << i;
+    else for (int k = 0; k < 2; k++) v |= (u32)(((s->q[k] & 0x8080808080808080ull) >> 7) * 0x0102040810204080ull >> 56) << (8 * k);
+    c->r[o->reg] = v;
+}
+static void f_pinsr(Cpu *c, const Op *o) {
+    u32 e = o->cc;
+    u64 v = o->mem ? rdmem(c, o, ea(c, o), e) : c->r[o->rm];
+    memcpy(c->x[o->reg].b + (o->imm & (16 / e - 1)) * e, &v, e);
+}
+static void f_pextr(Cpu *c, const Op *o) {
+    u32 e = o->cc;
+    u64 v = 0;
+    memcpy(&v, c->x[o->reg].b + (o->imm & (16 / e - 1)) * e, e);
+    if (o->mem) wrmem(c, o, ea(c, o), e, v); else c->r[o->rm] = v;
+}
+static void f_pextrw(Cpu *c, const Op *o) { c->r[o->reg] = c->x[o->rm].w[o->imm & 7]; }
+static void set_mxcsr(Cpu *c, u32 v) {
+    static const int modes[4] = {FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO};
+    if ((v ^ c->mxcsr) >> 13 & 3) fesetround(modes[v >> 13 & 3]);
+    c->mxcsr = v;
+}
+/* ---- x87, in double precision; plain moves keep all 80 bits ---- */
+static X87 *st(Cpu *c, u32 i) { return &c->st[(c->top + i) & 7]; }
+static double f80_get(u64 m, u16 e) {
+    int x = e & 0x7fff;
+    double v = x == 0x7fff ? (m << 1 ? NAN : INFINITY) : m ? ldexp((double)m, x - 16383 - 63) : 0.0;
+    return e & 0x8000 ? -v : v;
+}
+static void f80_put(double v, u64 *m, u16 *e) {
+    u16 s = signbit(v) ? 0x8000 : 0;
+    if (v != v) { *m = 0xC000000000000000ull; *e = s | 0x7fff; return; }
+    if (isinf(v)) { *m = 1ull << 63; *e = s | 0x7fff; return; }
+    if (v == 0) { *m = 0; *e = s; return; }
+    int x;
+    double f = frexp(fabs(v), &x);
+    *m = (u64)ldexp(f, 64);
+    *e = s | (u16)(x - 1 + 16383);
+}
+static void fpush(Cpu *c, double v) { c->top = (c->top - 1) & 7; c->ftag |= (u8)(1u << c->top); *st(c, 0) = (X87){.v = v}; }
+static void fpop(Cpu *c) { c->ftag &= (u8)~(1u << c->top); c->top = (c->top + 1) & 7; }
+static void fset(Cpu *c, u32 i, double v) { *st(c, i) = (X87){.v = v}; }
+static double farith(u32 k, double a, double b) {
+    switch (k) { case 0: return x_addd(a, b); case 1: return x_muld(a, b); case 4: return x_subd(a, b); case 5: return x_subd(b, a); case 6: return x_divd(a, b); default: return x_divd(b, a); }
+}
+static void fcom(Cpu *c, double a, double b) {
+    u16 f = a != a || b != b ? 0x4500 : a == b ? 0x4000 : a < b ? 0x0100 : 0;
+    c->fsw = (u16)((c->fsw & ~0x4700) | f);
+}
+static void fcomi(Cpu *c, double a, double b) { set_fl(c, a != a || b != b ? F_ZF | F_PF | F_CF : a == b ? F_ZF : a < b ? F_CF : 0); }
+static double fround87(Cpu *c, double v) { return rnd(v, c->fcw >> 10); }
+static u16 fstatus(Cpu *c) { return (u16)((c->fsw & ~0x3800) | c->top << 11); }
+static void f_x87(Cpu *c, const Op *o) { /* cc: opcode & 7; reg: modrm.reg; rm: i; imm: whole modrm */
+    u32 op = o->cc, k = o->reg;
+    if (o->mem) {
+        u64 a = ea(c, o);
+        c->cur = o;
+        if (op == 0 || op == 2 || op == 4 || op == 6) {
+            double b;
+            if (op == 0) { float t; memcpy(&t, (void *)a, 4); b = t; }
+            else if (op == 4) memcpy(&b, (void *)a, 8);
+            else b = op == 2 ? (double)(i32)rdmem(c, o, a, 4) : (double)(i16)rdmem(c, o, a, 2);
+            if (k == 2 || k == 3) { fcom(c, st(c, 0)->v, b); if (k == 3) fpop(c); }
+            else fset(c, 0, farith(k, st(c, 0)->v, b));
+            return;
+        }
+        switch (op << 4 | k) {
+        case 0x10: { float t; memcpy(&t, (void *)a, 4); fpush(c, t); return; }
+        case 0x12: case 0x13: { float t = (float)st(c, 0)->v; memcpy((void *)a, &t, 4); if (k == 3) fpop(c); return; }
+        case 0x14: memcpy(&c->fcw, (void *)a, 2); { u16 w[14]; memcpy(w, (void *)a, 28); c->fsw = w[2]; c->top = w[2] >> 11 & 7; } return;
+        case 0x15: c->fcw = (u16)rdmem(c, o, a, 2); return;
+        case 0x16: { u16 w[14] = {0}; w[0] = c->fcw; w[1] = 0xffff; w[2] = fstatus(c); w[3] = 0xffff; w[4] = c->ftag ? 0 : 0xffff; memcpy((void *)a, w, 28); return; }
+        case 0x17: wrmem(c, o, a, 2, c->fcw); return;
+        case 0x30: fpush(c, (double)(i32)rdmem(c, o, a, 4)); return;
+        case 0x31: wrmem(c, o, a, 4, (u32)to32(st(c, 0)->v)); fpop(c); return;
+        case 0x32: case 0x33: wrmem(c, o, a, 4, (u32)to32(fround87(c, st(c, 0)->v))); if (k == 3) fpop(c); return;
+        case 0x35: {
+            u8 t[10]; memcpy(t, (void *)a, 10); u64 m; u16 e; memcpy(&m, t, 8); memcpy(&e, t + 8, 2);
+            fpush(c, f80_get(m, e)); X87 *s = st(c, 0); s->m = m; s->e = e; s->raw = 1; return;
+        }
+        case 0x37: { X87 *s = st(c, 0); u64 m = s->m; u16 e = s->e; if (!s->raw) f80_put(s->v, &m, &e); memcpy((void *)a, &m, 8); memcpy((void *)(a + 8), &e, 2); fpop(c); return; }
+        case 0x50: { double t; memcpy(&t, (void *)a, 8); fpush(c, t); return; }
+        case 0x51: wrmem(c, o, a, 8, (u64)to64(st(c, 0)->v)); fpop(c); return;
+        case 0x52: case 0x53: memcpy((void *)a, &st(c, 0)->v, 8); if (k == 3) fpop(c); return;
+        case 0x57: wrmem(c, o, a, 2, fstatus(c)); return;
+        case 0x70: fpush(c, (double)(i16)rdmem(c, o, a, 2)); return;
+        case 0x71: wrmem(c, o, a, 2, (u64)(i64)to32(st(c, 0)->v)); fpop(c); return;
+        case 0x72: case 0x73: wrmem(c, o, a, 2, (u64)(i64)to32(fround87(c, st(c, 0)->v))); if (k == 3) fpop(c); return;
+        case 0x75: {
+            i64 v = (i64)rdmem(c, o, a, 8);
+            fpush(c, (double)v);
+            if (v) { u64 m = v < 0 ? 0 - (u64)v : (u64)v; int z = __builtin_clzll(m); X87 *s = st(c, 0); s->m = m << z; s->e = (u16)((v < 0 ? 0x8000 : 0) | (16383 + 63 - z)); s->raw = 1; }
+            return;
+        }
+        case 0x77: {
+            X87 *s = st(c, 0);
+            i64 v = INT64_MIN;
+            int x = (s->e & 0x7fff) - 16383;
+            if (s->raw && x >= 0 && x < 63 && !(s->m << (x + 1))) { u64 m = s->m >> (63 - x); v = s->e & 0x8000 ? (i64)(0 - m) : (i64)m; }
+            else v = to64(fround87(c, s->v));
+            wrmem(c, o, a, 8, (u64)v); fpop(c); return;
+        }
+        }
+        fault(c, o, 0xC000001D);
+    }
+    u32 i = o->rm & 7, all = op << 8 | (u32)o->imm;
+    double a = st(c, 0)->v, b = st(c, i)->v;
+    if (op == 0) { if (k == 2 || k == 3) { fcom(c, a, b); if (k == 3) fpop(c); } else fset(c, 0, farith(k, a, b)); return; }
+    if ((op == 4 || op == 6) && k != 2 && k != 3) {
+        /* DC/DE swap the meaning of the reversed forms */
+        static const u8 swap[8] = {0, 1, 2, 3, 5, 4, 7, 6};
+        fset(c, i, farith(swap[k], a, b)); if (op == 6) fpop(c); return;
+    }
+    switch (all) {
+    case 0x1E0: { X87 *s = st(c, 0); s->v = -s->v; s->e ^= 0x8000; return; }
+    case 0x1E1: { X87 *s = st(c, 0); s->v = fabs(s->v); s->e &= 0x7fff; return; }
+    case 0x1E4: fcom(c, a, 0); return;
+    case 0x1E5: { u16 f = isnan(a) ? 0x0100 : isinf(a) ? 0x0500 : a == 0 ? 0x4000 : 0x0400; if (!(c->ftag >> c->top & 1)) f = 0x4100; c->fsw = (u16)((c->fsw & ~0x4700) | f | (signbit(a) ? 0x200 : 0)); return; }
+    case 0x1E8: fpush(c, 1.0); return;
+    case 0x1E9: fpush(c, 3.3219280948873623479); return;
+    case 0x1EA: fpush(c, 1.4426950408889634074); return;
+    case 0x1EB: fpush(c, 3.1415926535897932385); return;
+    case 0x1EC: fpush(c, 0.30102999566398119521); return;
+    case 0x1ED: fpush(c, 0.69314718055994530942); return;
+    case 0x1EE: fpush(c, 0.0); return;
+    case 0x1F0: fset(c, 0, expm1(a * 0.69314718055994530942)); return;
+    case 0x1F1: { double y = st(c, 1)->v; fset(c, 1, y * log2(a)); fpop(c); return; }
+    case 0x1F2: fset(c, 0, tan(a)); fpush(c, 1.0); c->fsw &= (u16)~0x400; return;
+    case 0x1F3: { double y = st(c, 1)->v; fset(c, 1, atan2(y, a)); fpop(c); return; }
+    case 0x1F4: if (a == 0) { fset(c, 0, -INFINITY); fpush(c, a); } else { int x; double m = frexp(a, &x); fset(c, 0, x - 1); fpush(c, m * 2); } return;
+    case 0x1F5: case 0x1F8: {
+        double d = st(c, 1)->v; int q = 0;
+        double r = all == 0x1F5 ? remquo(a, d, &q) : fmod(a, d);
+        if (all == 0x1F8) q = (int)fmod(trunc(a / d), 8);
+        u32 uq = (u32)(q < 0 ? -q : q);
+        fset(c, 0, r);
+        c->fsw = (u16)((c->fsw & ~0x4700) | (uq & 1 ? 0x200 : 0) | (uq & 2 ? 0x4000 : 0) | (uq & 4 ? 0x100 : 0));
+        return;
+    }
+    case 0x1F6: c->top = (c->top - 1) & 7; return;
+    case 0x1F7: c->top = (c->top + 1) & 7; return;
+    case 0x1F9: { double y = st(c, 1)->v; fset(c, 1, y * log1p(a) * 1.4426950408889634074); fpop(c); return; }
+    case 0x1FA: fset(c, 0, x_sqrtd(a, a)); return;
+    case 0x1FB: fset(c, 0, sin(a)); fpush(c, cos(a)); c->fsw &= (u16)~0x400; return;
+    case 0x1FC: fset(c, 0, fround87(c, a)); return;
+    case 0x1FD: { double n = trunc(st(c, 1)->v); fset(c, 0, n > 40000 ? a * INFINITY : n < -40000 ? a * 0.0 : ldexp(a, (int)n)); return; }
+    case 0x1FE: fset(c, 0, sin(a)); c->fsw &= (u16)~0x400; return;
+    case 0x1FF: fset(c, 0, cos(a)); c->fsw &= (u16)~0x400; return;
+    case 0x1D0: return;
+    case 0x2E9: fcom(c, a, st(c, 1)->v); fpop(c); fpop(c); return;
+    case 0x3E2: c->fsw &= 0x7f00; return;
+    case 0x3E3: c->fcw = 0x37f; c->fsw = 0; c->top = 0; c->ftag = 0; return;
+    case 0x6D9: fcom(c, a, st(c, 1)->v); fpop(c); fpop(c); return;
+    case 0x7E0: setr(c, RAX, 2, fstatus(c)); return;
+    }
+    if (op == 1 && k == 0) { X87 t = *st(c, i); fpush(c, 0); *st(c, 0) = t; return; }
+    if (op == 1 && k == 1) { X87 t = *st(c, i); *st(c, i) = *st(c, 0); *st(c, 0) = t; return; }
+    if (op == 2 || (op == 3 && k < 4)) {
+        bool v = k == 0 ? get_cf(c) : k == 1 ? get_zf(c) : k == 2 ? get_cf(c) || get_zf(c) : get_pf(c);
+        if (v != (op == 3)) *st(c, 0) = *st(c, i);
+        return;
+    }
+    if (op == 3 && (k == 5 || k == 6)) { fcomi(c, a, b); return; }
+    if (op == 7 && (k == 5 || k == 6)) { fcomi(c, a, b); fpop(c); return; }
+    if (op == 5 && k == 0) { c->ftag &= (u8)~(1u << ((c->top + i) & 7)); return; }
+    if (op == 5 && (k == 2 || k == 3)) { *st(c, i) = *st(c, 0); if (k == 3) fpop(c); return; }
+    if (op == 5 && (k == 4 || k == 5)) { fcom(c, a, b); if (k == 5) fpop(c); return; }
+    fault(c, o, 0xC000001D);
+}
+static void f_grp15(Cpu *c, const Op *o) { /* cc: 0 fxsave, 1 fxrstor, 2 ldmxcsr, 3 stmxcsr */
+    u64 a = ea(c, o);
+    c->cur = o;
+    if (o->cc == 2) { set_mxcsr(c, (u32)rdmem(c, o, a, 4)); return; }
+    if (o->cc == 3) { wrmem(c, o, a, 4, c->mxcsr); return; }
+    u8 *p = (u8 *)a;
+    if (o->cc == 0) {
+        memset(p, 0, 416);
+        u16 sw = fstatus(c);
+        memcpy(p, &c->fcw, 2); memcpy(p + 2, &sw, 2); p[4] = c->ftag; memcpy(p + 24, &c->mxcsr, 4);
+        for (u32 i = 0; i < 8; i++) { X87 *s = st(c, i); u64 m = s->m; u16 e = s->e; if (!s->raw) f80_put(s->v, &m, &e); memcpy(p + 32 + 16 * i, &m, 8); memcpy(p + 40 + 16 * i, &e, 2); }
+        memcpy(p + 160, c->x, 256);
+    } else {
+        u16 sw; u32 mx;
+        memcpy(&c->fcw, p, 2); memcpy(&sw, p + 2, 2); c->fsw = sw; c->top = sw >> 11 & 7; c->ftag = p[4]; memcpy(&mx, p + 24, 4); set_mxcsr(c, mx);
+        for (u32 i = 0; i < 8; i++) { X87 *s = st(c, i); memcpy(&s->m, p + 32 + 16 * i, 8); memcpy(&s->e, p + 40 + 16 * i, 2); s->v = f80_get(s->m, s->e); s->raw = 1; }
+        memcpy(c->x, p + 160, 256);
+    }
+}
+static void f_trap(Cpu *c, const Op *o) { fault(c, o, (u32)o->imm); }
+
+/* ---- operation list: the enum and the label table come from the same names ---- */
+#define SZ(X, n) X(n##1) X(n##2) X(n##4) X(n##8)
+#define FORMS(X, n) SZ(X, n##_RR) SZ(X, n##_RM) SZ(X, n##_MR) SZ(X, n##_RI) SZ(X, n##_MI)
+#define CCS(X, n) X(n##0) X(n##1) X(n##2) X(n##3) X(n##4) X(n##5) X(n##6) X(n##7) X(n##8) X(n##9) X(n##10) X(n##11) X(n##12) X(n##13) X(n##14) X(n##15)
+#define FPS(X, n) X(n##SD_RR) X(n##SD_RM) X(n##SS_RR) X(n##SS_RM)
+#define OPLIST(X) \
+    FORMS(X, ADD) FORMS(X, OR) FORMS(X, ADC) FORMS(X, SBB) FORMS(X, AND) FORMS(X, SUB) FORMS(X, XOR) FORMS(X, CMP) FORMS(X, TEST) FORMS(X, MOV) \
+    X(LEA2) X(LEA4) X(LEA8) X(ZX1_R) X(ZX1_M) X(ZX2_R) X(ZX2_M) X(SX14_R) X(SX14_M) X(SX18_R) X(SX18_M) X(SX24_R) X(SX24_M) X(SX28_R) X(SX28_M) X(SX48_R) X(SX48_M) \
+    SZ(X, INC) SZ(X, DEC) X(SHL4) X(SHL8) X(SHR4) X(SHR8) X(SAR4) X(SAR8) \
+    X(IMUL_RR4) X(IMUL_RR8) X(IMUL_RM4) X(IMUL_RM8) X(IMUL_RI4) X(IMUL_RI8) \
+    X(PUSH_R) X(PUSH_I) X(POP_R) X(CMOV_RR4) X(CMOV_RR8) X(CMOV_RM4) X(CMOV_RM8) X(SETCC_R) X(SETCC_M) \
+    X(JMP) X(CALL) X(CALL_R) X(CALL_M) X(JMP_R) X(JMP_M) X(RET) X(RETI) X(JLOOP) \
+    CCS(X, JCC_) CCS(X, CJRR4_) CCS(X, CJRR8_) CCS(X, CJRI4_) CCS(X, CJRI8_) CCS(X, TJRR4_) CCS(X, TJRR8_) CCS(X, TJRI4_) CCS(X, TJRI8_) \
+    X(MOVX_RR) X(MOVX_RM) X(MOVX_MR) X(MOVQX_RM) X(MOVQX_MR) X(MOVDX_RM) X(MOVDX_MR) \
+    FPS(X, FADD) FPS(X, FMUL) FPS(X, FSUB) FPS(X, FDIV) X(PXOR_RR) \
+    X(SSE_RR) X(SSE_RM16) X(SSE_RM8) X(SSE_RM4) X(SSE_RM2) X(SSE_IMM) \
+    X(EA32) X(FN) X(NOP) X(THUNK) X(HOSTRET)
+#define ENUM(n) OP_##n,
+enum { OPLIST(ENUM) OP_COUNT };
+#undef ENUM
+static const void *const *g_labels;
+static Block *find(Cpu *c, u64 rip);
+static ApiFn ps_thunk_target(u64 addr);
+#define TABN 16384
+#define HASH(rip) (((rip) ^ (rip) >> 14) & (TABN - 1))
+
+/* Runs guest code from c->rip until it returns to the host. */
+static __attribute__((noinline)) void interp(Cpu *c) {
+#define LABEL(n) &&L_##n,
+    static const void *const labels[] = {OPLIST(LABEL)};
+#undef LABEL
+    if (!c) { g_labels = labels; return; }
+    u64 *const r = c->r;
+    Xmm *const x = c->x;
+    const Op *o;
+#define L(n) L_##n
+#define DISPATCH goto *o->h
+#define NEXT do { o++; DISPATCH; } while (0)
+#define GO(link, addr) do { \
+        Block *b_ = o->link; \
+        if (PS_UNLIKELY(!b_)) { u32 e_ = c->epoch; c->cur = o; b_ = find(c, o->addr); if (e_ == c->epoch) ((Op *)(uintptr_t)o)->link = b_; } \
+        o = b_->ops; DISPATCH; } while (0)
+#define GR1(n) (((u8 *)r)[n])
+#define GR2(n) ((u16)r[n])
+#define GR4(n) ((u32)r[n])
+#define GR8(n) (r[n])
+#define PR1(n, v) (((u8 *)r)[n] = (u8)(v))
+#define PR2(n, v) (r[n] = (r[n] & ~0xffffull) | (u16)(v))
+#define PR4(n, v) (r[n] = (u32)(v))
+#define PR8(n, v) (r[n] = (u64)(v))
+#define FLAGS(K, lg) c->cca = a; c->ccb = b; c->ccr = v; c->cck = KIND(K, lg)
+#define DO_ADD(T, lg) v = (T)(a + b); FLAGS(K_ADD, lg)
+#define DO_SUB(T, lg) v = (T)(a - b); FLAGS(K_SUB, lg)
+#define DO_CMP(T, lg) DO_SUB(T, lg)
+#define DO_AND(T, lg) v = (T)(a & b); c->ccr = v; c->cck = KIND(K_LOGIC, lg)
+#define DO_TEST(T, lg) DO_AND(T, lg)
+#define DO_OR(T, lg) v = (T)(a | b); c->ccr = v; c->cck = KIND(K_LOGIC, lg)
+#define DO_XOR(T, lg) v = (T)(a ^ b); c->ccr = v; c->cck = KIND(K_LOGIC, lg)
+#define DO_ADC(T, lg) { bool cf = get_cf(c); v = (T)(a + b + cf); set_rco(c, v, cf ? v <= a : v < a, (T)((a ^ v) & (b ^ v)) >> (sizeof(T) * 8 - 1), lg); }
+#define DO_SBB(T, lg) { bool cf = get_cf(c); v = (T)(a - b - cf); set_rco(c, v, cf ? a <= b : a < b, (T)((a ^ b) & (a ^ v)) >> (sizeof(T) * 8 - 1), lg); }
+#define KEEP(x) x
+#define DROP(x) (void)v
+#define ALU1(N, S, T, lg, W) \
+    L(N##_RR##S): { T a = GR##S(o->reg), b = GR##S(o->rm), v; DO_##N(T, lg); W(PR##S(o->reg, v)); NEXT; } \
+    L(N##_RM##S): { T b = (T)rdmem(c, o, ea(c, o), S), a = GR##S(o->reg), v; DO_##N(T, lg); W(PR##S(o->reg, v)); NEXT; } \
+    L(N##_MR##S): { u64 at = ea(c, o); T a = (T)rdmem(c, o, at, S), b = GR##S(o->reg), v; DO_##N(T, lg); W(wrmem(c, o, at, S, v)); (void)at; NEXT; } \
+    L(N##_RI##S): { T a = GR##S(o->reg), b = (T)o->imm, v; DO_##N(T, lg); W(PR##S(o->reg, v)); NEXT; } \
+    L(N##_MI##S): { u64 at = ea(c, o); T a = (T)rdmem(c, o, at, S), b = (T)o->imm, v; DO_##N(T, lg); W(wrmem(c, o, at, S, v)); (void)at; NEXT; }
+#define ALU(N, W) ALU1(N, 1, u8, 0, W) ALU1(N, 2, u16, 1, W) ALU1(N, 4, u32, 2, W) ALU1(N, 8, u64, 3, W)
+#define MOVS(S) \
+    L(MOV_RR##S): PR##S(o->reg, GR##S(o->rm)); NEXT; \
+    L(MOV_RM##S): { u64 v = rdmem(c, o, ea(c, o), S); PR##S(o->reg, v); NEXT; } \
+    L(MOV_MR##S): wrmem(c, o, ea(c, o), S, GR##S(o->reg)); NEXT; \
+    L(MOV_RI##S): PR##S(o->reg, o->imm); NEXT; \
+    L(MOV_MI##S): wrmem(c, o, ea(c, o), S, o->imm); NEXT; \
+    L(INC##S): { u64 cf = get_cf(c); PR##S(o->reg, GR##S(o->reg) + 1); c->ccr = GR##S(o->reg); c->ccb = cf; c->cck = KIND(K_INC, __builtin_ctz(S)); NEXT; } \
+    L(DEC##S): { u64 cf = get_cf(c); PR##S(o->reg, GR##S(o->reg) - 1); c->ccr = GR##S(o->reg); c->ccb = cf; c->cck = KIND(K_DEC, __builtin_ctz(S)); NEXT; }
+/* Condition cc after comparing a with b (v = a - b). */
+#define C_0(T, S) get_of(c)
+#define C_1(T, S) !get_of(c)
+#define C_2(T, S) a < b
+#define C_3(T, S) a >= b
+#define C_4(T, S) a == b
+#define C_5(T, S) a != b
+#define C_6(T, S) a <= b
+#define C_7(T, S) a > b
+#define C_8(T, S) (S)(T)(a - b) < 0
+#define C_9(T, S) (S)(T)(a - b) >= 0
+#define C_10(T, S) get_pf(c)
+#define C_11(T, S) !get_pf(c)
+#define C_12(T, S) (S)a < (S)b
+#define C_13(T, S) (S)a >= (S)b
+#define C_14(T, S) (S)a <= (S)b
+#define C_15(T, S) (S)a > (S)b
+#define TAKE(t) do { if (t) GO(l0, tgt); else GO(l1, nxt); } while (0)
+#define CJ1(n) \
+    L(JCC_##n): TAKE(cond(c, n)); \
+    L(CJRR4_##n): { u32 a = GR4(o->reg), b = GR4(o->rm), v = a - b; FLAGS(K_SUB, 2); TAKE(C_##n(u32, i32)); } \
+    L(CJRR8_##n): { u64 a = GR8(o->reg), b = GR8(o->rm), v = a - b; FLAGS(K_SUB, 3); TAKE(C_##n(u64, i64)); } \
+    L(CJRI4_##n): { u32 a = GR4(o->reg), b = (u32)o->imm, v = a - b; FLAGS(K_SUB, 2); TAKE(C_##n(u32, i32)); } \
+    L(CJRI8_##n): { u64 a = GR8(o->reg), b = o->imm, v = a - b; FLAGS(K_SUB, 3); TAKE(C_##n(u64, i64)); } \
+    L(TJRR4_##n): { u32 a = GR4(o->reg) & GR4(o->rm), b = 0; c->ccr = a; c->cck = KIND(K_LOGIC, 2); (void)b; TAKE(C_##n(u32, i32)); } \
+    L(TJRR8_##n): { u64 a = GR8(o->reg) & GR8(o->rm), b = 0; c->ccr = a; c->cck = KIND(K_LOGIC, 3); (void)b; TAKE(C_##n(u64, i64)); } \
+    L(TJRI4_##n): { u32 a = GR4(o->reg) & (u32)o->imm, b = 0; c->ccr = a; c->cck = KIND(K_LOGIC, 2); (void)b; TAKE(C_##n(u32, i32)); } \
+    L(TJRI8_##n): { u64 a = GR8(o->reg) & o->imm, b = 0; c->ccr = a; c->cck = KIND(K_LOGIC, 3); (void)b; TAKE(C_##n(u64, i64)); }
+#define SHIFT1(S, T, ST, lg) \
+    L(SHL##S): { u32 n = (u32)o->imm; T a = GR##S(o->reg), v = a << n; bool cf = a >> (S * 8 - n) & 1; set_rco(c, v, cf, (bool)(v >> (S * 8 - 1)) ^ cf, lg); PR##S(o->reg, v); NEXT; } \
+    L(SHR##S): { u32 n = (u32)o->imm; T a = GR##S(o->reg), v = a >> n; set_rco(c, v, a >> (n - 1) & 1, a >> (S * 8 - 1), lg); PR##S(o->reg, v); NEXT; } \
+    L(SAR##S): { u32 n = (u32)o->imm; ST a = (ST)GR##S(o->reg), v = a >> n; set_rco(c, (T)v, a >> (n - 1) & 1, false, lg); PR##S(o->reg, v); NEXT; }
+#define FPOP(N, F) \
+    L(N##SD_RR): x[o->reg].f[0] = F##d(x[o->reg].f[0], x[o->rm].f[0]); NEXT; \
+    L(N##SD_RM): { u64 t = rdmem(c, o, ea(c, o), 8); double d; memcpy(&d, &t, 8); x[o->reg].f[0] = F##d(x[o->reg].f[0], d); NEXT; } \
+    L(N##SS_RR): x[o->reg].s[0] = F##f(x[o->reg].s[0], x[o->rm].s[0]); NEXT; \
+    L(N##SS_RM): { u32 t = (u32)rdmem(c, o, ea(c, o), 4); float d; memcpy(&d, &t, 4); x[o->reg].s[0] = F##f(x[o->reg].s[0], d); NEXT; }
+#define SSEM(S) L(SSE_RM##S): { Xmm t; const Xmm *s = sse_src(c, o, &t, S); ((SseFn)o->fn)(&x[o->reg], s, (u32)o->imm, c); NEXT; }
+
+lookup: {
+        u64 rip = c->rip;
+        Block *b = c->tab[HASH(rip)];
+        if (PS_UNLIKELY(!b || b->rip != rip)) b = find(c, rip);
+        o = b->ops;
+        DISPATCH;
+    }
+    ALU(ADD, KEEP) ALU(OR, KEEP) ALU(ADC, KEEP) ALU(SBB, KEEP) ALU(AND, KEEP) ALU(SUB, KEEP) ALU(XOR, KEEP) ALU(CMP, DROP) ALU(TEST, DROP)
+    MOVS(1) MOVS(2) MOVS(4) MOVS(8)
+    L(LEA2): PR2(o->reg, ea(c, o)); NEXT;
+    L(LEA4): PR4(o->reg, ea(c, o)); NEXT;
+    L(LEA8): PR8(o->reg, ea(c, o)); NEXT;
+    L(ZX1_R): r[o->reg] = GR1(o->rm); NEXT;
+    L(ZX1_M): { u64 v = rdmem(c, o, ea(c, o), 1); r[o->reg] = v; NEXT; }
+    L(ZX2_R): r[o->reg] = GR2(o->rm); NEXT;
+    L(ZX2_M): { u64 v = rdmem(c, o, ea(c, o), 2); r[o->reg] = v; NEXT; }
+    L(SX14_R): r[o->reg] = (u32)(i32)(i8)GR1(o->rm); NEXT;
+    L(SX14_M): { u64 v = rdmem(c, o, ea(c, o), 1); r[o->reg] = (u32)(i32)(i8)v; NEXT; }
+    L(SX18_R): r[o->reg] = (u64)(i64)(i8)GR1(o->rm); NEXT;
+    L(SX18_M): { u64 v = rdmem(c, o, ea(c, o), 1); r[o->reg] = (u64)(i64)(i8)v; NEXT; }
+    L(SX24_R): r[o->reg] = (u32)(i32)(i16)r[o->rm]; NEXT;
+    L(SX24_M): { u64 v = rdmem(c, o, ea(c, o), 2); r[o->reg] = (u32)(i32)(i16)v; NEXT; }
+    L(SX28_R): r[o->reg] = (u64)(i64)(i16)r[o->rm]; NEXT;
+    L(SX28_M): { u64 v = rdmem(c, o, ea(c, o), 2); r[o->reg] = (u64)(i64)(i16)v; NEXT; }
+    L(SX48_R): r[o->reg] = (u64)(i64)(i32)r[o->rm]; NEXT;
+    L(SX48_M): { u64 v = rdmem(c, o, ea(c, o), 4); r[o->reg] = (u64)(i64)(i32)v; NEXT; }
+    SHIFT1(4, u32, i32, 2) SHIFT1(8, u64, i64, 3)
+#define IMUL4(DST, A, B) { i64 p = (i64)(i32)(A) * (i32)(B); bool big = p != (i32)p; r[DST] = (u32)p; set_rco(c, (u32)p, big, big, 2); }
+#define IMUL8(DST, A, B) { i64 p; bool big = __builtin_mul_overflow((i64)(A), (i64)(B), &p); r[DST] = (u64)p; set_rco(c, (u64)p, big, big, 3); }
+    L(IMUL_RR4): IMUL4(o->reg, r[o->reg], r[o->rm]) NEXT;
+    L(IMUL_RR8): IMUL8(o->reg, r[o->reg], r[o->rm]) NEXT;
+    L(IMUL_RM4): { u64 m = rdmem(c, o, ea(c, o), 4); IMUL4(o->reg, r[o->reg], m) NEXT; }
+    L(IMUL_RM8): { u64 m = rdmem(c, o, ea(c, o), 8); IMUL8(o->reg, r[o->reg], m) NEXT; }
+    L(IMUL_RI4): IMUL4(o->reg, r[o->rm], o->imm) NEXT;
+    L(IMUL_RI8): IMUL8(o->reg, r[o->rm], o->imm) NEXT;
+    L(PUSH_R): wrmem(c, o, r[RSP] - 8, 8, r[o->reg]); r[RSP] -= 8; NEXT;
+    L(PUSH_I): wrmem(c, o, r[RSP] - 8, 8, o->imm); r[RSP] -= 8; NEXT;
+    L(POP_R): { u64 v = rdmem(c, o, r[RSP], 8); r[RSP] += 8; r[o->reg] = v; NEXT; }
+    L(CMOV_RR4): r[o->reg] = (u32)r[cond(c, o->cc) ? o->rm : o->reg]; NEXT;
+    L(CMOV_RR8): if (cond(c, o->cc)) r[o->reg] = r[o->rm]; NEXT;
+    L(CMOV_RM4): { u64 v = rdmem(c, o, ea(c, o), 4); r[o->reg] = cond(c, o->cc) ? v : (u32)r[o->reg]; NEXT; }
+    L(CMOV_RM8): { u64 v = rdmem(c, o, ea(c, o), 8); if (cond(c, o->cc)) r[o->reg] = v; NEXT; }
+    L(SETCC_R): PR1(o->rm, cond(c, o->cc)); NEXT;
+    L(SETCC_M): wrmem(c, o, ea(c, o), 1, cond(c, o->cc)); NEXT;
+    CJ1(0) CJ1(1) CJ1(2) CJ1(3) CJ1(4) CJ1(5) CJ1(6) CJ1(7) CJ1(8) CJ1(9) CJ1(10) CJ1(11) CJ1(12) CJ1(13) CJ1(14) CJ1(15)
+    L(JMP): GO(l0, tgt);
+    L(CALL): wrmem(c, o, r[RSP] - 8, 8, o->nxt); r[RSP] -= 8; GO(l0, tgt);
+    L(CALL_R): { u64 t = r[o->rm]; wrmem(c, o, r[RSP] - 8, 8, o->nxt); r[RSP] -= 8; c->rip = t; goto lookup; }
+    L(CALL_M): { u64 t = rdmem(c, o, ea(c, o), 8); wrmem(c, o, r[RSP] - 8, 8, o->nxt); r[RSP] -= 8; c->rip = t; goto lookup; }
+    L(JMP_R): c->rip = r[o->rm]; c->cur = o; goto lookup;
+    L(JMP_M): c->rip = rdmem(c, o, ea(c, o), 8); goto lookup;
+    L(RET): c->rip = rdmem(c, o, r[RSP], 8); r[RSP] += 8; goto lookup;
+    L(RETI): c->rip = rdmem(c, o, r[RSP], 8); r[RSP] += 8 + o->imm; goto lookup;
+    L(JLOOP): { /* cc: 0 loopne, 1 loope, 2 loop, 3 jrcxz */
+        bool t;
+        if (o->cc == 3) t = r[RCX] == 0;
+        else { r[RCX]--; t = r[RCX] != 0 && (o->cc == 2 || get_zf(c) == (o->cc == 1)); }
+        TAKE(t);
+    }
+    L(MOVX_RR): x[o->reg] = x[o->rm]; NEXT;
+    L(MOVX_RM): { Xmm t; u64 a = ea(c, o); c->cur = o; memcpy(&t, (void *)a, 16); if (PS_UNLIKELY(c->multi)) FENCE_LD(); x[o->reg] = t; NEXT; }
+    L(MOVX_MR): { u64 a = ea(c, o); c->cur = o; if (PS_UNLIKELY(c->multi)) FENCE_ST(); memcpy((void *)a, &x[o->reg], 16); NEXT; }
+    L(MOVQX_RM): { u64 v = rdmem(c, o, ea(c, o), 8); x[o->reg].q[0] = v; x[o->reg].q[1] = 0; NEXT; }
+    L(MOVQX_MR): wrmem(c, o, ea(c, o), 8, x[o->reg].q[0]); NEXT;
+    L(MOVDX_RM): { u64 v = rdmem(c, o, ea(c, o), 4); x[o->reg].q[0] = v; x[o->reg].q[1] = 0; NEXT; }
+    L(MOVDX_MR): wrmem(c, o, ea(c, o), 4, x[o->reg].d[0]); NEXT;
+    FPOP(FADD, x_add) FPOP(FMUL, x_mul) FPOP(FSUB, x_sub) FPOP(FDIV, x_div)
+    L(PXOR_RR): x[o->reg].q[0] ^= x[o->rm].q[0]; x[o->reg].q[1] ^= x[o->rm].q[1]; NEXT;
+    L(SSE_RR): ((SseFn)o->fn)(&x[o->reg], &x[o->rm], (u32)o->imm, c); NEXT;
+    SSEM(16) SSEM(8) SSEM(4) SSEM(2)
+    L(SSE_IMM): { Xmm t; t.q[0] = o->imm; t.q[1] = 0; ((SseFn)o->fn)(&x[o->rm], &t, (u32)o->imm, c); NEXT; }
+    L(EA32): r[REA] = (u32)(r[o->base] + (r[o->idx] << o->scale) + (u64)o->disp); NEXT;
+    L(FN): ((OpFn)o->fn)(c, o); NEXT;
+    L(NOP): NEXT;
+    L(THUNK): {
+        c->cur = o;
+        u64 v = ((ApiFn)o->fn)(c);
+        r[RAX] = v;
+        c->rip = *(u64 *)r[RSP];
+        r[RSP] += 8;
+        goto lookup;
+    }
+    L(HOSTRET): return;
+}
+
+/* ---- decoder ---- */
+typedef struct Dec { const u8 *p; u8 rex, osz, f2, f3, lock, seg, a32, mod, riprel, m; } Dec;
+static i64 imms(Dec *d, u32 sz) {
+    switch (sz) {
+    case 1: return *(const i8 *)d->p++;
+    case 2: { i16 v; memcpy(&v, d->p, 2); d->p += 2; return v; }
+    case 4: { i32 v; memcpy(&v, d->p, 4); d->p += 4; return v; }
+    default: { i64 v; memcpy(&v, d->p, 8); d->p += 8; return v; }
+    }
+}
+static void modrm(Dec *d, Op *o) {
+    u8 m = *d->p++, rm = m & 7;
+    d->m = m;
+    d->mod = m >> 6;
+    o->reg = (m >> 3 & 7) | (d->rex & 4) << 1;
+    if (d->mod == 3) { o->mem = 0; o->rm = rm | (d->rex & 1) << 3; return; }
+    o->mem = 1;
+    o->seg = d->seg;
+    if (rm == 4) {
+        u8 s = *d->p++;
+        u8 i = (s >> 3 & 7) | (d->rex & 2) << 2;
+        o->idx = i == 4 ? RZERO : i;
+        o->scale = s >> 6;
+        if ((s & 7) == 5 && d->mod == 0) { o->base = RZERO; o->disp = imms(d, 4); }
+        else o->base = (s & 7) | (d->rex & 1) << 3;
+    } else if (rm == 5 && d->mod == 0) { d->riprel = 1; o->base = RZERO; o->disp = imms(d, 4); }
+    else o->base = rm | (d->rex & 1) << 3;
+    if (d->mod == 1) o->disp = imms(d, 1);
+    else if (d->mod == 2) o->disp = imms(d, 4);
+}
+static u8 breg(const Dec *d, u8 n) { return d->rex || n < 4 ? n * 8 : (u8)((n - 4) * 8 + 1); }
+static void bregs(const Dec *d, Op *o) { o->reg = breg(d, o->reg); if (!o->mem) o->rm = breg(d, o->rm); }
+static void swap(Op *o) { u8 t = o->reg; o->reg = o->rm; o->rm = t; }
+static void fn(Op *o, OpFn f) { o->id = OP_FN; o->fn = (void *)f; }
+static void sse(Op *o, SseFn f, u32 sz) { o->id = !o->mem ? OP_SSE_RR : sz == 16 ? OP_SSE_RM16 : sz == 8 ? OP_SSE_RM8 : sz == 4 ? OP_SSE_RM4 : OP_SSE_RM2; o->fn = (void *)f; }
+static void trap(Op *o, u32 code) { o->mem = 0; o->imm = code; fn(o, f_trap); }
+
+static const SseFn sse66[256] = { /* 66 0F xx, 16-byte source */
+    [0x60] = s_punpcklbw, [0x61] = s_punpcklwd, [0x62] = s_punpckldq, [0x63] = s_packsswb, [0x64] = s_pcmpgtb, [0x65] = s_pcmpgtw, [0x66] = s_pcmpgtd, [0x67] = s_packuswb,
+    [0x68] = s_punpckhbw, [0x69] = s_punpckhwd, [0x6A] = s_punpckhdq, [0x6B] = s_packssdw, [0x6C] = s_punpcklqdq, [0x6D] = s_punpckhqdq,
+    [0x74] = s_pcmpeqb, [0x75] = s_pcmpeqw, [0x76] = s_pcmpeqd, [0xD1] = s_psrlw, [0xD2] = s_psrld, [0xD3] = s_psrlq, [0xD4] = s_paddq, [0xD5] = s_pmullw,
+    [0xD8] = s_psubusb, [0xD9] = s_psubusw, [0xDA] = s_pminub, [0xDB] = s_and, [0xDC] = s_paddusb, [0xDD] = s_paddusw, [0xDE] = s_pmaxub, [0xDF] = s_andn,
+    [0xE0] = s_pavgb, [0xE1] = s_psraw, [0xE2] = s_psrad, [0xE3] = s_pavgw, [0xE4] = s_pmulhuw, [0xE5] = s_pmulhw, [0xE8] = s_psubsb, [0xE9] = s_psubsw,
+    [0xEA] = s_pminsw, [0xEB] = s_or, [0xEC] = s_paddsb, [0xED] = s_paddsw, [0xEE] = s_pmaxsw, [0xEF] = s_xor, [0xF1] = s_psllw, [0xF2] = s_pslld, [0xF3] = s_psllq,
+    [0xF4] = s_pmuludq, [0xF5] = s_pmaddwd, [0xF6] = s_psadbw, [0xF8] = s_psubb, [0xF9] = s_psubw, [0xFA] = s_psubd, [0xFB] = s_psubq, [0xFC] = s_paddb, [0xFD] = s_paddw, [0xFE] = s_paddd,
+};
+static const SseFn sse38[0x42] = {
+    [0x00] = s_pshufb, [0x01] = s_phadd, [0x02] = s_phadd, [0x03] = s_phadd, [0x04] = s_pmaddubsw, [0x05] = s_phadd, [0x06] = s_phadd, [0x07] = s_phadd,
+    [0x08] = s_psignb, [0x09] = s_psignw, [0x0A] = s_psignd, [0x0B] = s_pmulhrsw, [0x10] = s_pblendvb, [0x14] = s_blendvps, [0x15] = s_blendvpd, [0x17] = s_ptest,
+    [0x1C] = s_pabsb, [0x1D] = s_pabsw, [0x1E] = s_pabsd, [0x20] = s_sxbw, [0x21] = s_sxbd, [0x22] = s_sxbq, [0x23] = s_sxwd, [0x24] = s_sxwq, [0x25] = s_sxdq,
+    [0x28] = s_pmuldq, [0x29] = s_pcmpeqq, [0x2A] = s_mov, [0x2B] = s_packusdw, [0x30] = s_zxbw, [0x31] = s_zxbd, [0x32] = s_zxbq, [0x33] = s_zxwd, [0x34] = s_zxwq, [0x35] = s_zxdq,
+    [0x37] = s_pcmpgtq, [0x38] = s_pminsb, [0x39] = s_pminsd, [0x3A] = s_pminuw, [0x3B] = s_pminud, [0x3C] = s_pmaxsb, [0x3D] = s_pmaxsd, [0x3E] = s_pmaxuw, [0x3F] = s_pmaxud,
+    [0x40] = s_pmulld, [0x41] = s_phminposuw,
+};
+#define P4(a, b, cc, dd) {a, b, cc, dd}
+static const SseFn sse5x[16][4] = { /* 0F 5x by prefix: none, 66, F3, F2 */
+    [0x1] = P4(s_sqrtps, s_sqrtpd, s_sqrtss, s_sqrtsd), [0x2] = P4(s_rsqrtps, 0, s_rsqrtss, 0), [0x3] = P4(s_rcpps, 0, s_rcpss, 0),
+    [0x4] = P4(s_and, s_and, 0, 0), [0x5] = P4(s_andn, s_andn, 0, 0), [0x6] = P4(s_or, s_or, 0, 0), [0x7] = P4(s_xor, s_xor, 0, 0),
+    [0x8] = P4(s_addps, s_addpd, s_addss, s_addsd), [0x9] = P4(s_mulps, s_mulpd, s_mulss, s_mulsd), [0xA] = P4(s_ps2pd, s_pd2ps, s_ss2sd, s_sd2ss), [0xB] = P4(s_dq2ps, s_ps2dq, s_tps2dq, 0),
+    [0xC] = P4(s_subps, s_subpd, s_subss, s_subsd), [0xD] = P4(s_minps, s_minpd, s_minss, s_minsd), [0xE] = P4(s_divps, s_divpd, s_divss, s_divsd), [0xF] = P4(s_maxps, s_maxpd, s_maxss, s_maxsd),
+};
+
+static void bad_op(Op *o) { trap(o, 0xC000001D); }
+
+/* 0F-prefixed instructions; returns true when the block ends. */
+static bool decode_0f(Dec *d, Op *o, u32 sz) {
+    u8 op = *d->p++;
+    u32 pfx = d->f3 ? 2 : d->f2 ? 3 : d->osz ? 1 : 0;
+    static const u8 srcsz[4] = {16, 16, 4, 8};
+    if (op == 0x38) {
+        op = *d->p++;
+        modrm(d, o);
+        if (op == 0xF0 || op == 0xF1) {
+            if (d->f2) { o->sz = op == 0xF0 ? 1 : sz; if (op == 0xF0 && !o->mem) o->rm = breg(d, o->rm); fn(o, f_crc32); }
+            else { o->sz = sz; o->cc = op & 1; fn(o, f_movbe); }
+            return false;
+        }
+        if (op >= 0x42 || !sse38[op] || pfx != 1) { bad_op(o); return true; }
+        static const u8 hadd[8] = {0, 1, 2, 3, 0, 5, 6, 7};
+        if (op < 8) o->imm = hadd[op];
+        static const u8 pm[6] = {8, 4, 2, 8, 4, 8};
+        sse(o, sse38[op], (op & 0xEF) >= 0x20 && (op & 0xEF) <= 0x25 ? pm[op & 7] : 16);
+        return false;
+    }
+    if (op == 0x3A) {
+        op = *d->p++;
+        modrm(d, o);
+        o->imm = (u8)imms(d, 1);
+        if (pfx != 1) { bad_op(o); return true; }
+        switch (op) {
+        case 0x08: sse(o, s_roundps, 16); return false;
+        case 0x09: sse(o, s_roundpd, 16); return false;
+        case 0x0A: sse(o, s_roundss, 4); return false;
+        case 0x0B: sse(o, s_roundsd, 8); return false;
+        case 0x0C: sse(o, s_blendps, 16); return false;
+        case 0x0D: sse(o, s_blendpd, 16); return false;
+        case 0x0E: sse(o, s_pblendw, 16); return false;
+        case 0x0F: sse(o, s_palignr, 16); return false;
+        case 0x14: o->cc = 1; fn(o, f_pextr); return false;
+        case 0x15: o->cc = 2; fn(o, f_pextr); return false;
+        case 0x16: o->cc = d->rex & 8 ? 8 : 4; fn(o, f_pextr); return false;
+        case 0x17: o->cc = 4; fn(o, f_pextr); return false;
+        case 0x20: o->cc = 1; fn(o, f_pinsr); return false;
+        case 0x21: if (o->mem) o->imm &= 0x3F; sse(o, s_insertps, 4); return false;
+        case 0x22: o->cc = d->rex & 8 ? 8 : 4; fn(o, f_pinsr); return false;
+        case 0x40: sse(o, s_dpps, 16); return false;
+        case 0x41: sse(o, s_dppd, 16); return false;
+        case 0x60: case 0x61: case 0x62: case 0x63: o->imm |= (u64)(op & 1) << 8 | (u64)(op & 2) << 8; sse(o, s_pcmpstr, 16); return false;
+        }
+        bad_op(o);
+        return true;
+    }
+    if (op >= 0x80 && op <= 0x8F) { i64 rel = imms(d, 4); o->tgt = (u64)d->p + (u64)rel; o->nxt = (u64)d->p; o->id = OP_JCC_0 + (op & 15); return true; }
+    if (op >= 0xC8 && op <= 0xCF) { o->rm = (op & 7) | (d->rex & 1) << 3; o->sz = sz; fn(o, f_bswap); return false; }
+    switch (op) {
+    case 0x05: case 0x0B: case 0x34: trap(o, 0xC000001D); return true;
+    case 0x31: fn(o, f_rdtsc); return false;
+    case 0xA2: fn(o, f_cpuid); return false;
+    case 0x77: o->id = OP_NOP; return false;
+    }
+    modrm(d, o);
+    o->sz = sz;
+    if (op >= 0x40 && op <= 0x4F) {
+        o->cc = op & 15;
+        if (sz == 2) fn(o, f_cmov16); else o->id = (o->mem ? OP_CMOV_RM4 : OP_CMOV_RR4) + (sz == 8);
+        return false;
+    }
+    if (op >= 0x90 && op <= 0x9F) { o->cc = op & 15; if (!o->mem) o->rm = breg(d, o->rm); o->id = o->mem ? OP_SETCC_M : OP_SETCC_R; return false; }
+    if (op >= 0x51 && op <= 0x5F) {
+        SseFn f = sse5x[op & 15][pfx];
+        if (!f) { bad_op(o); return true; }
+        u32 s = op == 0x5A ? (pfx == 0 ? 8 : srcsz[pfx]) : op == 0x5B ? 16 : srcsz[pfx];
+        sse(o, f, s);
+        int k = op == 0x58 ? 0 : op == 0x59 ? 1 : op == 0x5C ? 2 : op == 0x5E ? 3 : -1;
+        if (k >= 0 && pfx >= 2) o->id = (u16)(OP_FADDSD_RR + 4 * k + (pfx == 2 ? 2 : 0) + o->mem);
+        if (op == 0x57 && !o->mem) o->id = OP_PXOR_RR;
+        return false;
+    }
+    if (sse66[op] && pfx == 1) { sse(o, sse66[op], 16); if (op == 0xEF && !o->mem) o->id = OP_PXOR_RR; return false; }
+    switch (op) {
+    case 0x01: if (d->m == 0xF9) { o->cc = 1; o->mem = 0; fn(o, f_rdtsc); return false; } break;
+    case 0x0D: case 0x18: case 0x19: case 0x1A: case 0x1B: case 0x1C: case 0x1D: case 0x1E: case 0x1F: o->id = OP_NOP; o->mem = 0; return false;
+    case 0x10: case 0x11: case 0x28: case 0x29: case 0x6F: case 0x7F: {
+        bool store = op == 0x11 || op == 0x29 || op == 0x7F;
+        if (op >= 0x6F && pfx != 1 && pfx != 2) break;
+        if (op < 0x12 && pfx >= 2) {
+            if (!o->mem) { if (store) swap(o); sse(o, pfx == 2 ? s_movss : s_movsd, 16); }
+            else o->id = pfx == 2 ? (store ? OP_MOVDX_MR : OP_MOVDX_RM) : (store ? OP_MOVQX_MR : OP_MOVQX_RM);
+            return false;
+        }
+        if (!o->mem) { if (store) swap(o); o->id = OP_MOVX_RR; } else o->id = store ? OP_MOVX_MR : OP_MOVX_RM;
+        return false;
+    }
+    case 0x12:
+        if (pfx == 3) sse(o, s_movddup, 8); else if (pfx == 2) sse(o, s_movsldup, 16);
+        else if (!o->mem) sse(o, s_movhlps, 16); else fn(o, f_movlp);
+        return false;
+    case 0x16: if (pfx == 2) sse(o, s_movshdup, 16); else if (!o->mem) sse(o, s_movlhps, 16); else fn(o, f_movhp); return false;
+    case 0x13: case 0x17: o->cc = op == 0x17 ? 8 : 0; o->rep = 8; fn(o, f_sse_store); return false;
+    case 0x14: sse(o, pfx ? s_punpcklqdq : s_punpckldq, 16); return false;
+    case 0x15: sse(o, pfx ? s_punpckhqdq : s_punpckhdq, 16); return false;
+    case 0x2A: if (pfx < 2) break; o->sz = d->rex & 8 ? 8 : 4; o->cc = pfx == 2; fn(o, f_si2f); return false;
+    case 0x2B: case 0xE7: o->id = OP_MOVX_MR; return false;
+    case 0x2C: case 0x2D: if (pfx < 2) break; o->sz = d->rex & 8 ? 8 : 4; o->cc = (pfx == 2) | (op & 1) << 1; fn(o, f_f2si); return false;
+    case 0x2E: case 0x2F: sse(o, pfx ? s_ucomisd : s_ucomiss, pfx ? 8 : 4); return false;
+    case 0x50: o->cc = pfx == 0; fn(o, f_movmsk); return false;
+    case 0xD7: if (pfx != 1) break; o->cc = 2; fn(o, f_movmsk); return false;
+    case 0x6E: if (pfx != 1) break; o->sz = d->rex & 8 ? 8 : 4; fn(o, f_movd_to); return false;
+    case 0x7E:
+        if (pfx == 2) { if (o->mem) o->id = OP_MOVQX_RM; else sse(o, s_movq, 8); return false; }
+        if (pfx != 1) break;
+        o->sz = d->rex & 8 ? 8 : 4; fn(o, f_movd_from); return false;
+    case 0xD6: if (pfx != 1) break; if (o->mem) o->id = OP_MOVQX_MR; else { swap(o); sse(o, s_movq, 8); } return false;
+    case 0x70: o->imm = (u8)imms(d, 1); if (!pfx) break; sse(o, pfx == 1 ? s_pshufd : pfx == 2 ? s_pshufhw : s_pshuflw, 16); return false;
+    case 0x71: case 0x72: case 0x73: {
+        static const SseFn sh[3][8] = {{0, 0, s_psrlw, 0, s_psraw, 0, s_psllw, 0}, {0, 0, s_psrld, 0, s_psrad, 0, s_pslld, 0}, {0, 0, s_psrlq, s_psrldq, 0, 0, s_psllq, s_pslldq}};
+        SseFn f = sh[op - 0x71][o->reg & 7];
+        o->imm = (u8)imms(d, 1);
+        if (!f || pfx != 1 || o->mem) break;
+        o->id = OP_SSE_IMM; o->fn = (void *)f;
+        return false;
+    }
+    case 0x7C: if (pfx != 1 && pfx != 3) break; sse(o, pfx == 1 ? s_haddpd : s_haddps, 16); return false;
+    case 0x7D: if (pfx != 1 && pfx != 3) break; sse(o, pfx == 1 ? s_hsubpd : s_hsubps, 16); return false;
+    case 0xD0: if (pfx != 1 && pfx != 3) break; sse(o, pfx == 1 ? s_addsubpd : s_addsubps, 16); return false;
+    case 0xE6: if (!pfx) break; sse(o, pfx == 1 ? s_tpd2dq : pfx == 2 ? s_dq2pd : s_pd2dq, pfx == 2 ? 8 : 16); return false;
+    case 0xF0: if (pfx != 3) break; o->id = OP_MOVX_RM; return false;
+    case 0xC2: { static const SseFn f[4] = {s_cmpps, s_cmppd, s_cmpss, s_cmpsd}; o->imm = (u8)imms(d, 1); sse(o, f[pfx], srcsz[pfx]); return false; }
+    case 0xC3: o->id = (u16)(OP_MOV_MR1 + lg2(sz)); return false;
+    case 0xC4: o->imm = (u8)imms(d, 1); if (pfx != 1) break; o->cc = 2; fn(o, f_pinsr); return false;
+    case 0xC5: o->imm = (u8)imms(d, 1); if (pfx != 1) break; fn(o, f_pextrw); return false;
+    case 0xC6: o->imm = (u8)imms(d, 1); sse(o, pfx ? s_shufpd : s_shufps, 16); return false;
+    case 0xAF: if (sz == 2) fn(o, f_imul3); else o->id = (o->mem ? OP_IMUL_RM4 : OP_IMUL_RR4) + (sz == 8); return false;
+    case 0xB6: case 0xBE: case 0xB7: case 0xBF: {
+        bool sx = op & 8, w = op & 1;
+        if (!w && !o->mem) o->rm = breg(d, o->rm);
+        if (sz == 2) { o->cc = (sx ? 16 : 0) | (w ? 2 : 1); fn(o, f_movx); }
+        else if (!sx) o->id = (w ? OP_ZX2_R : OP_ZX1_R) + o->mem;
+        else o->id = (u16)((w ? OP_SX24_R : OP_SX14_R) + (sz == 8 ? 2 : 0) + o->mem);
+        return false;
+    }
+    case 0xB8: if (!d->f3) break; o->cc = 4; fn(o, f_bitscan); return false;
+    case 0xBC: case 0xBD: o->cc = (op & 1) + (d->f3 ? 2 : 0); fn(o, f_bitscan); return false;
+    case 0xA3: case 0xAB: case 0xB3: case 0xBB: o->cc = op >> 3 & 3; o->lock = d->lock; fn(o, f_bt); return false;
+    case 0xBA: o->imm = (u8)imms(d, 1); if ((o->reg & 7) < 4) break; o->cc = o->reg & 3; o->rep = 1; o->lock = d->lock; fn(o, f_bt); return false;
+    case 0xA4: case 0xAC: o->imm = (u8)imms(d, 1); o->cc = op >> 3 & 1; fn(o, f_shd); return false;
+    case 0xA5: case 0xAD: o->rep = 1; o->cc = op >> 3 & 1; fn(o, f_shd); return false;
+    case 0xAE:
+        if (!o->mem) { fn(o, f_fence); return false; }
+        if ((o->reg & 7) < 4) { o->cc = o->reg & 7; fn(o, f_grp15); return false; }
+        if ((o->reg & 7) == 7) { o->id = OP_NOP; return false; }
+        break;
+    case 0xB0: case 0xC0: o->sz = 1; bregs(d, o); fn(o, op == 0xB0 ? f_cmpxchg : f_xadd); return false;
+    case 0xB1: case 0xC1: fn(o, op == 0xB1 ? f_cmpxchg : f_xadd); return false;
+    case 0xC7: if ((o->reg & 7) != 1 || !o->mem) break; o->sz = d->rex & 8 ? 8 : 4; fn(o, f_cx16); return false;
+    }
+    bad_op(o);
+    return true;
+}
+
+/* Decodes one instruction into *o; returns true when the block ends. */
+static bool decode_one(Dec *d, Op *o) {
+    for (;; d->p++) {
+        u8 b = *d->p;
+        if (b == 0x66) d->osz = 1;
+        else if (b == 0x67) d->a32 = 1;
+        else if (b == 0xF0) d->lock = 1;
+        else if (b == 0xF2) { d->f2 = 1; d->f3 = 0; }
+        else if (b == 0xF3) { d->f3 = 1; d->f2 = 0; }
+        else if (b == 0x65) d->seg = RGS;
+        else if (b == 0x64) d->seg = RFS;
+        else if (b != 0x2E && b != 0x36 && b != 0x3E && b != 0x26) break;
+    }
+    if ((*d->p & 0xF0) == 0x40) d->rex = *d->p++;
+    u8 op = *d->p++;
+    u32 sz = d->rex & 8 ? 8 : d->osz ? 2 : 4, bsz = op & 1 ? sz : 1, izs = sz == 8 ? 4 : sz;
+    if (op == 0x0F) return decode_0f(d, o, sz);
+    if (op < 0x40 && (op & 7) < 6) {
+        u32 k = op >> 3, base = OP_ADD_RR1 + k * 20;
+        o->sz = bsz;
+        if ((op & 7) >= 4) { o->reg = RAX; o->imm = (u64)imms(d, bsz == 1 ? 1 : izs); o->id = (u16)(base + 12 + lg2(bsz)); return false; }
+        modrm(d, o);
+        if (bsz == 1) bregs(d, o);
+        if (d->lock && o->mem && !(op & 2)) { o->cc = k; fn(o, f_lock_alu); return false; }
+        if (!o->mem) { if (!(op & 2)) swap(o); o->id = (u16)(base + lg2(bsz)); }
+        else o->id = (u16)(base + (op & 2 ? 4 : 8) + lg2(bsz));
+        return false;
+    }
+    u8 lowr = (op & 7) | (d->rex & 1) << 3;
+    switch (op) {
+    case 0x50 ... 0x57: if (d->osz) { o->sz = 2; o->rm = lowr; fn(o, f_pushm); } else { o->reg = lowr; o->id = OP_PUSH_R; } return false;
+    case 0x58 ... 0x5F: if (d->osz) { o->sz = 2; o->rm = lowr; fn(o, f_popm); } else { o->reg = lowr; o->id = OP_POP_R; } return false;
+    case 0x63: modrm(d, o); if (sz == 8) o->id = o->mem ? OP_SX48_M : OP_SX48_R; else o->id = o->mem ? OP_MOV_RM4 : OP_MOV_RR4; return false;
+    case 0x68: case 0x6A: o->imm = (u64)imms(d, op == 0x6A ? 1 : d->osz ? 2 : 4); if (d->osz) { o->sz = 2; o->rep = 1; fn(o, f_pushm); } else o->id = OP_PUSH_I; return false;
+    case 0x69: case 0x6B: modrm(d, o); o->sz = sz; o->imm = (u64)imms(d, op == 0x6B ? 1 : izs);
+        if (o->mem || sz == 2) { o->rep = 1; fn(o, f_imul3); } else o->id = OP_IMUL_RI4 + (sz == 8);
+        return false;
+    case 0x70 ... 0x7F: { i64 rel = imms(d, 1); o->tgt = (u64)d->p + (u64)rel; o->nxt = (u64)d->p; o->id = OP_JCC_0 + (op & 15); return true; }
+    case 0x80: case 0x81: case 0x83: {
+        modrm(d, o);
+        u32 k = o->reg & 7;
+        o->sz = bsz;
+        if (bsz == 1 && !o->mem) o->rm = breg(d, o->rm);
+        o->imm = (u64)imms(d, op == 0x81 ? izs : 1);
+        if (d->lock && o->mem) { o->cc = k; o->rep = 1; fn(o, f_lock_alu); return false; }
+        if (!o->mem) o->reg = o->rm;
+        o->id = (u16)(OP_ADD_RR1 + k * 20 + (o->mem ? 16 : 12) + lg2(bsz));
+        return false;
+    }
+    case 0x84: case 0x85: modrm(d, o); if (bsz == 1) bregs(d, o); o->id = (u16)((o->mem ? OP_TEST_RM1 : OP_TEST_RR1) + lg2(bsz)); return false;
+    case 0x86: case 0x87: modrm(d, o); o->sz = bsz; if (bsz == 1) bregs(d, o); fn(o, f_xchg); return false;
+    case 0x88: case 0x89: modrm(d, o); if (bsz == 1) bregs(d, o); if (!o->mem) { swap(o); o->id = (u16)(OP_MOV_RR1 + lg2(bsz)); } else o->id = (u16)(OP_MOV_MR1 + lg2(bsz)); return false;
+    case 0x8A: case 0x8B: modrm(d, o); if (bsz == 1) bregs(d, o); o->id = (u16)((o->mem ? OP_MOV_RM1 : OP_MOV_RR1) + lg2(bsz)); return false;
+    case 0x8D: modrm(d, o); if (!o->mem) break; o->seg = RZERO; o->id = sz == 2 ? OP_LEA2 : sz == 4 || d->a32 ? OP_LEA4 : OP_LEA8; if (d->a32) { d->a32 = 0; } return false;
+    case 0x8F: modrm(d, o); o->sz = d->osz ? 2 : 8; fn(o, f_popm); return false;
+    case 0x90: if (!(d->rex & 1)) { o->id = OP_NOP; return false; } /* fall through */
+    case 0x91 ... 0x97: o->reg = RAX; o->rm = lowr; o->sz = sz; fn(o, f_xchg); return false;
+    case 0x98: o->sz = sz; fn(o, f_cbw); return false;
+    case 0x99: o->sz = sz; fn(o, f_cwd); return false;
+    case 0x9B: o->id = OP_NOP; return false;
+    case 0x9C: fn(o, f_pushf); return false;
+    case 0x9D: fn(o, f_popf); return false;
+    case 0x9E: o->cc = 6; fn(o, f_flagop); return false;
+    case 0x9F: o->cc = 5; fn(o, f_flagop); return false;
+    case 0xA0: case 0xA1: case 0xA2: case 0xA3:
+        o->mem = 1; o->base = RZERO; o->seg = d->seg; o->reg = RAX; o->disp = d->a32 ? (i64)(u32)imms(d, 4) : imms(d, 8); d->a32 = 0;
+        o->id = (u16)((op & 2 ? OP_MOV_MR1 : OP_MOV_RM1) + lg2(bsz)); return false;
+    case 0xA4: case 0xA5: case 0xA6: case 0xA7: case 0xAA: case 0xAB: case 0xAC: case 0xAD: case 0xAE: case 0xAF:
+        if (d->a32) break;
+        o->cc = op & 0xFE; o->sz = bsz; o->rep = d->f3 ? 3 : d->f2 ? 2 : 0; o->seg = d->seg; fn(o, f_string); return false;
+    case 0xA8: case 0xA9: o->reg = RAX; o->imm = (u64)imms(d, bsz == 1 ? 1 : izs); o->id = (u16)(OP_TEST_RI1 + lg2(bsz)); return false;
+    case 0xB0 ... 0xB7: o->reg = breg(d, lowr); o->imm = (u64)imms(d, 1); o->id = OP_MOV_RI1; return false;
+    case 0xB8 ... 0xBF: o->reg = lowr; o->imm = (u64)imms(d, sz); o->id = (u16)(OP_MOV_RI1 + lg2(sz)); return false;
+    case 0xC0: case 0xC1: case 0xD0: case 0xD1: case 0xD2: case 0xD3: {
+        modrm(d, o);
+        o->sz = bsz;
+        o->cc = o->reg & 7;
+        if (o->cc == 6) o->cc = 4;
+        if (bsz == 1 && !o->mem) o->rm = breg(d, o->rm);
+        o->rep = op >= 0xD2;
+        o->imm = op < 0xD0 ? (u8)imms(d, 1) : 1;
+        u32 n = (u32)o->imm & (sz == 8 ? 63 : 31);
+        if (!o->rep && !o->mem && bsz >= 4 && o->cc >= 4 && n) {
+            o->reg = o->rm; o->imm = n;
+            o->id = (o->cc == 4 ? OP_SHL4 : o->cc == 5 ? OP_SHR4 : OP_SAR4) + (bsz == 8);
+        } else fn(o, f_shift);
+        return false;
+    }
+    case 0xC2: o->imm = (u16)imms(d, 2); o->id = OP_RETI; return true;
+    case 0xC3: o->id = OP_RET; return true;
+    case 0xC6: case 0xC7: modrm(d, o); if (o->reg & 7) break; if (bsz == 1 && !o->mem) o->rm = breg(d, o->rm); o->imm = (u64)imms(d, bsz == 1 ? 1 : izs); if (!o->mem) o->reg = o->rm;
+        o->id = (u16)((o->mem ? OP_MOV_MI1 : OP_MOV_RI1) + lg2(bsz)); return false;
+    case 0xC8: o->imm = (u16)imms(d, 2); if (*d->p++) break; fn(o, f_enter); return false;
+    case 0xC9: fn(o, f_leave); return false;
+    case 0xCC: trap(o, 0x80000003); return true;
+    case 0xCD: trap(o, (u8)imms(d, 1) == 0x29 ? 0xC0000409 : 0xC0000005); return true;
+    case 0xD7: o->seg = d->seg; fn(o, f_xlat); return false;
+    case 0xD8 ... 0xDF: modrm(d, o); o->cc = op & 7; o->reg &= 7; if (!o->mem) o->rm &= 7; o->imm = d->m; fn(o, f_x87); return false;
+    case 0xE0: case 0xE1: case 0xE2: case 0xE3: { i64 rel = imms(d, 1); o->tgt = (u64)d->p + (u64)rel; o->nxt = (u64)d->p; o->cc = op & 3; o->id = OP_JLOOP; return true; }
+    case 0xE8: { i64 rel = imms(d, 4); o->tgt = (u64)d->p + (u64)rel; o->nxt = (u64)d->p; o->id = OP_CALL; return true; }
+    case 0xE9: case 0xEB: { i64 rel = imms(d, op == 0xEB ? 1 : 4); o->tgt = (u64)d->p + (u64)rel; o->id = OP_JMP; return true; }
+    case 0xF4: trap(o, 0xC0000096); return true;
+    case 0xF5: o->cc = 4; fn(o, f_flagop); return false;
+    case 0xF8: case 0xF9: o->cc = op & 1; fn(o, f_flagop); return false;
+    case 0xFC: case 0xFD: o->cc = 2 + (op & 1); fn(o, f_flagop); return false;
+    case 0xF6: case 0xF7:
+        modrm(d, o);
+        o->sz = bsz;
+        o->cc = o->reg & 7;
+        if (bsz == 1 && !o->mem) o->rm = breg(d, o->rm);
+        if (o->cc < 2) { o->imm = (u64)imms(d, bsz == 1 ? 1 : izs); if (!o->mem) o->reg = o->rm; o->id = (u16)((o->mem ? OP_TEST_MI1 : OP_TEST_RI1) + lg2(bsz)); }
+        else { o->lock = d->lock; fn(o, f_unary); }
+        return false;
+    case 0xFE: case 0xFF:
+        modrm(d, o);
+        o->cc = o->reg & 7;
+        o->sz = bsz;
+        if (o->cc < 2) {
+            if (bsz == 1 && !o->mem) o->rm = breg(d, o->rm);
+            if (o->mem) { o->lock = d->lock; fn(o, f_incdec); } else { o->reg = o->rm; o->id = (u16)((o->cc ? OP_DEC1 : OP_INC1) + lg2(bsz)); }
+            return false;
+        }
+        if (op == 0xFE) break;
+        o->nxt = (u64)d->p;
+        if (o->cc == 2) { o->id = o->mem ? OP_CALL_M : OP_CALL_R; return true; }
+        if (o->cc == 4) { o->id = o->mem ? OP_JMP_M : OP_JMP_R; return true; }
+        if (o->cc == 6) { if (o->mem || d->osz) { o->sz = d->osz ? 2 : 8; fn(o, f_pushm); } else { o->reg = o->rm; o->id = OP_PUSH_R; } return false; }
+        break;
+    }
+    bad_op(o);
+    return true;
+}
+
+static void flush(Cpu *c) {
+    memset(c->tab, 0, TABN * sizeof *c->tab);
+    c->arena_at = c->arena;
+    c->epoch++;
+    c->gen = atomic_load(&g_gen);
+}
+void ps_code_changed(void) { atomic_fetch_add(&g_gen, 1); }
+
+#define ARENA_OPS (512u * 1024)
+static Block *find(Cpu *c, u64 rip) {
+    if (c->gen != atomic_load_explicit(&g_gen, memory_order_relaxed) || c->arena_at + 300 > c->arena_end) flush(c);
+    Block **head = &c->tab[HASH(rip)];
+    for (Block **p = head, *b; (b = *p); p = &b->next)
+        if (b->rip == rip) { *p = b->next; b->next = *head; *head = b; return b; }
+    _Static_assert(sizeof(Block) <= sizeof(Op), "a block header takes one slot");
+    Block *b = (Block *)(void *)c->arena_at;
+    Op *o = c->arena_at + 1, *first = o;
+    memset(b, 0, sizeof *b);
+    b->rip = rip;
+    b->ops = o;
+    if (rip - PS_THUNK_BASE < g_thunk_n * 16) {
+        memset(o, 0, sizeof *o);
+        o->rip = o->imm = rip;
+        o->id = rip == PS_THUNK_BASE ? OP_HOSTRET : OP_THUNK;
+        o->fn = (void *)ps_thunk_target(rip);
+        o->h = g_labels[o->id];
+        o++;
+    } else {
+        if (!ps_is_code(rip)) {
+            c->rip = rip;
+            c->arena_at->rip = rip; /* reported as the faulting instruction */
+            c->arena_at->id = OP_NOP;
+            c->cur = c->arena_at;
+            ps_throw(c, 0xC0000005, rip, 8);
+        }
+        const u8 *p = (const u8 *)rip;
+        for (int n = 0;; n++) {
+            Dec d = {.p = p, .seg = RZERO};
+            memset(o, 0, sizeof *o);
+            o->rip = (u64)p;
+            o->base = o->idx = o->seg = RZERO;
+            if (n == 120) { o->tgt = (u64)p; o->id = OP_JMP; o->h = g_labels[OP_JMP]; o++; break; }
+            c->cur = o;
+            bool end = decode_one(&d, o);
+            if (d.riprel) o->disp += (i64)d.p;
+            if (d.a32 && o->mem) {
+                Op e = *o;
+                e.id = OP_EA32;
+                e.h = g_labels[OP_EA32];
+                o[1] = *o;
+                o[0] = e;
+                o++;
+                o->base = REA; o->idx = RZERO; o->scale = 0; o->disp = 0;
+            }
+            if (o->id == OP_NOP && !end && n) { p = d.p; continue; }
+            if (end && o > first && o->id >= OP_JCC_0 && o->id <= OP_JCC_15) { /* compare and branch as one operation */
+                Op *q = o - 1;
+                static const struct { u16 from, to; } fuse[] = {
+                    {OP_CMP_RR4, OP_CJRR4_0}, {OP_CMP_RR8, OP_CJRR8_0}, {OP_CMP_RI4, OP_CJRI4_0}, {OP_CMP_RI8, OP_CJRI8_0},
+                    {OP_TEST_RR4, OP_TJRR4_0}, {OP_TEST_RR8, OP_TJRR8_0}, {OP_TEST_RI4, OP_TJRI4_0}, {OP_TEST_RI8, OP_TJRI8_0}};
+                for (u32 i = 0; i < sizeof fuse / sizeof *fuse; i++)
+                    if (q->id == fuse[i].from) { q->id = (u16)(fuse[i].to + (o->id - OP_JCC_0)); q->tgt = o->tgt; q->nxt = o->nxt; o = q; break; }
+            }
+            o->h = g_labels[o->id];
+            o++;
+            p = d.p;
+            if (end) break;
+        }
+    }
+    c->arena_at = o;
+    b->next = *head;
+    *head = b;
+    return b;
+}
+
+/* ---- thunks: addresses that stand for host functions ---- */
+#define MISSING_MAX 4096
+static char *g_missing[MISSING_MAX];
+static atomic_uint g_missing_n;
+static pthread_mutex_t g_missing_lock = PTHREAD_MUTEX_INITIALIZER;
+static ApiFn g_extra[64];
+static u32 g_extra_n;
+static const ApiDef **g_sorted;
+static u8 *g_stubs;                 /* callable code for ARM64 guests */
+
+static int by_name(const void *a, const void *b) { return strcmp((*(const ApiDef *const *)a)->name, (*(const ApiDef *const *)b)->name); }
+/* Ids: 0 return-to-host, then 64 internal, the API table, and names that are not implemented. */
+#define API_AT 65u
+static u64 thunk_at(u32 id) { return g_stubs ? (u64)g_stubs + id * 16ull : PS_THUNK_BASE + id * 16ull; }
+static u32 api_count(void) { return (u32)(g_api_end - g_api); }
+static u64 api_missing(Cpu *c) {
+    const char *n = (const char *)ps_missing_name(c);
+    ps_fatal(0xC0000139, "the program called %s, which PicoSoft does not implement", n);
+}
+static u32 thunk_id(u64 addr) { return (u32)((addr - thunk_at(0)) / 16); }
+static ApiFn thunk_fn(u32 id) {
+    if (id < API_AT) return g_extra[id - 1];
+    id -= API_AT;
+    return id < api_count() ? g_api[id].fn : api_missing;
+}
+static ApiFn ps_thunk_target(u64 addr) { u32 id = (u32)((addr - PS_THUNK_BASE) / 16); return id ? thunk_fn(id) : NULL; }
+static _Thread_local u32 t_native_id;
+u64 ps_missing_name(const Cpu *c) {
+    u32 id = c->native ? t_native_id : (u32)((c->cur->imm - PS_THUNK_BASE) / 16);
+    return (u64)g_missing[id - API_AT - api_count()];
+}
+static const ApiDef *api_find(const char *name) {
+    ApiDef key = {name, NULL};
+    const ApiDef *k = &key, **r = bsearch(&k, g_sorted, api_count(), sizeof *g_sorted, by_name);
+    return r ? *r : NULL;
+}
+u64 ps_thunk(const char *name) { const ApiDef *d = api_find(name); return d ? thunk_at(API_AT + (u32)(d - g_api)) : 0; }
+u64 ps_thunk_fn(ApiFn f) {
+    pthread_mutex_lock(&g_missing_lock);
+    u32 i = 0;
+    while (i < g_extra_n && g_extra[i] != f) i++;
+    if (i == g_extra_n && g_extra_n < 64) g_extra[g_extra_n++] = f;
+    pthread_mutex_unlock(&g_missing_lock);
+    return thunk_at(i + 1);
+}
+const char *ps_thunk_name(u64 addr) {
+    u32 id = thunk_id(addr);
+    if (addr < thunk_at(0) || id < API_AT || id - API_AT >= api_count()) return NULL;
+    return g_api[id - API_AT].name;
+}
+static u64 missing_thunk(const char *dll, const char *name) {
+    char t[400];
+    snprintf(t, sizeof t, "%s!%s", dll, name);
+    pthread_mutex_lock(&g_missing_lock);
+    u32 i = 0, n = atomic_load(&g_missing_n);
+    while (i < n && strcmp(g_missing[i], t)) i++;
+    if (i == n) {
+        if (n == MISSING_MAX) ps_fatal(0xC0000139, "too many functions that PicoSoft does not implement");
+        g_missing[n] = strdup(t);
+        atomic_store(&g_missing_n, n + 1);
+    }
+    pthread_mutex_unlock(&g_missing_lock);
+    return thunk_at(API_AT + api_count() + i);
+}
+static void thunks_init(void) {
+    if (g_sorted) return;
+    ps_api_table(&g_api, &g_api_end);
+    u32 n = api_count();
+    g_sorted = malloc(n * sizeof *g_sorted);
+    if (!g_sorted) ps_fatal(1, "out of memory");
+    for (u32 i = 0; i < n; i++) g_sorted[i] = &g_api[i];
+    qsort(g_sorted, n, sizeof *g_sorted, by_name);
+    g_thunk_n = API_AT + n + MISSING_MAX;
+    interp(NULL);
+}
+
+/* ---- threads and calls ---- */
+#define PAGE 65536ull
+static void *map_guest(u64 hint, u64 size) { /* 64 KB aligned, as Windows allocates */
+    void *p = mmap((void *)hint, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (p == MAP_FAILED) return NULL;
+    if (((u64)p & (PAGE - 1)) == 0) return p;
+    munmap(p, size);
+    p = mmap(NULL, size + PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (p == MAP_FAILED) return NULL;
+    u64 a = ((u64)p + PAGE - 1) & ~(PAGE - 1), pre = a - (u64)p;
+    if (pre) munmap(p, pre);
+    if (PAGE - pre) munmap((void *)(a + ((size + 16383) & ~16383ull)), PAGE - pre);
+    return (void *)a;
+}
+#define GUARD 65536ull
+#define ALT 65536ull
+static u8 *g_peb;
+
+Cpu *ps_cpu_new(u64 stack_size) {
+    Cpu *c = NULL;
+    if (posix_memalign((void **)&c, 64, sizeof *c)) return NULL;
+    memset(c, 0, sizeof *c);
+    stack_size = (stack_size + 0xffff) & ~0xffffull;
+    if (stack_size < 0x40000) stack_size = 0x40000;
+    c->stack_len = stack_size + GUARD;
+    void *s = map_guest(0, c->stack_len);
+    c->tab = calloc(TABN, sizeof *c->tab);
+    size_t alen = ARENA_OPS * sizeof(Op);
+    c->arena = mmap(NULL, alen, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    c->altstack = malloc(ALT);
+    c->teb = NULL;
+    if (posix_memalign((void **)&c->teb, 16384, 0x2000)) c->teb = NULL;
+    if (!s || !c->tab || c->arena == MAP_FAILED || !c->altstack || !c->teb) return NULL;
+    c->stack_map = (u64)s;
+    mprotect(s, GUARD, PROT_NONE);
+    c->stack_lo = c->stack_map + GUARD;
+    c->stack_hi = c->stack_map + c->stack_len;
+    c->arena_at = c->arena;
+    c->arena_end = c->arena + ARENA_OPS;
+    c->gen = atomic_load(&g_gen);
+    c->mxcsr = 0x1f80;
+    c->fcw = 0x37f;
+    c->r[RSP] = c->stack_hi - 0x100;
+    memset(c->teb, 0, 0x2000);
+    u64 *t = (u64 *)(void *)c->teb;
+    t[0] = ~0ull;                    /* no exception list */
+    t[1] = c->stack_hi;
+    t[2] = c->stack_lo;
+    t[6] = (u64)t;                   /* 0x30 Self */
+    t[8] = (u64)getpid();            /* 0x40 */
+    t[12] = (u64)g_peb;              /* 0x60 */
+    memcpy(c->teb + 0x1478, &c->stack_map, 8);
+    c->r[RGS] = (u64)t;
+    return c;
+}
+void ps_cpu_free(Cpu *c) {
+    if (!c) return;
+    munmap((void *)c->stack_map, c->stack_len);
+    munmap(c->arena, ARENA_OPS * sizeof(Op));
+    free(c->tab);
+    free(c->altstack);
+    free(c->teb);
+    free(c);
+}
+
+static void on_fault(Cpu *c);
+static __attribute__((noinline)) void run(Cpu *c) {
+    Frame f;
+    f.top = c->r[RSP];
+    f.prev = c->frame;
+    f.link = c->link;
+    c->link = NULL;
+    int k = _setjmp(f.jb);
+    c = ps_cpu;
+    c->frame = &f;
+    if (k == 2) on_fault(c);
+    c->live = 1;
+    interp(c);
+    c->frame = f.prev;
+}
+#if defined(__aarch64__)
+static u64 native_call(Cpu *c, u64 fn, int n, const u64 *a);
+#endif
+u64 ps_call(Cpu *c, u64 fn, int n, const u64 *args) {
+#if defined(__aarch64__)
+    if (c->native) return native_call(c, fn, n, args);
+#endif
+    static const u8 regs[4] = {RCX, RDX, R8, R9};
+    u64 keep = c->r[RSP], rip = c->rip;
+    const struct Op *cur = c->cur;
+    Link link;
+    link.ctx = c->walk;
+    c->walk = NULL;
+    if (!link.ctx) { memcpy(link.r, c->r, sizeof link.r); memcpy(link.x, c->x + 6, sizeof link.x); }
+    c->link = &link;
+    u64 sp = ((keep - 128) & ~15ull) - 8ull * (u64)((n > 4 ? n + 1 : 4) & ~1) - 16;
+    sp &= ~15ull;
+    for (int i = 0; i < n; i++) {
+        if (i < 4) c->r[regs[i]] = args[i];
+        else ((u64 *)sp)[i] = args[i];
+    }
+    sp -= 8;
+    *(u64 *)sp = PS_THUNK_BASE;
+    c->r[RSP] = sp;
+    c->rip = fn;
+    run(c);
+    c->r[RSP] = keep;
+    c->rip = rip;
+    c->cur = cur;
+    return c->r[RAX];
+}
+
+/* ---- faults ---- */
+_Noreturn void ps_throw(Cpu *c, u32 code, u64 addr, int write) {
+    c->fcode = code;
+    c->faddr = addr;
+    c->fwrite = write;
+    _longjmp(c->frame->jb, 2);
+}
+static void land(void) { _longjmp(ps_cpu->frame->jb, 2); }
+static const char *where(u64 pc, char *buf, size_t n) {
+    Module *m = ps_module_at(pc);
+    if (m) snprintf(buf, n, "%s+0x%llx", m->name, (unsigned long long)(pc - (u64)m->base));
+    else snprintf(buf, n, "0x%llx", (unsigned long long)pc);
+    return buf;
+}
+#if defined(__aarch64__)
+typedef struct Patch { u64 pc; u32 insn; } Patch;
+static Patch *g_patch;
+static u32 g_patch_n;
+static bool teb_step(u64 pc, u64 *x, u64 teb) { /* carries out an instruction that named the TEB register */
+    for (u32 lo = 0, hi = g_patch_n; lo < hi;) {
+        u32 mid = (lo + hi) / 2;
+        if (g_patch[mid].pc < pc) { lo = mid + 1; continue; }
+        if (g_patch[mid].pc > pc) { hi = mid; continue; }
+        u32 i = g_patch[mid].insn, d = i & 31, imm = i >> 10 & 4095;
+        u64 v;
+        if ((i & 0xFFE0FFE0) == 0xAA0003E0) v = teb;                                  /* mov xd, x18 */
+        else if ((i & 0xFFC00000) == 0x91000000) v = teb + imm;                       /* add xd, x18, #n */
+        else if ((i & 0xFFC00000) == 0xF9400000) v = *(u64 *)(teb + imm * 8);         /* ldr x */
+        else if ((i & 0xFFC00000) == 0xB9400000) v = *(u32 *)(teb + imm * 4);         /* ldr w */
+        else if ((i & 0xFFC00000) == 0xF9000000) { *(u64 *)(teb + imm * 8) = d == 31 ? 0 : x[d]; return true; }
+        else if ((i & 0xFFC00000) == 0xB9000000) { *(u32 *)(teb + imm * 4) = d == 31 ? 0 : (u32)x[d]; return true; }
+        else return false;
+        if (d != 31) x[d] = v;
+        return true;
+    }
+    return false;
+}
+#endif
+#if defined(__aarch64__)
+/* Offers a fault in native ARM64 code to the program's vectored handlers, with the registers as an ARM64 CONTEXT. */
+static bool native_fault(Cpu *c, u64 *x, u64 *fp, u64 *lr, u64 *sp, u64 *pc, u32 *psr) {
+    static _Thread_local int depth;
+    u8 ctx[0x390] __attribute__((aligned(16))) = {0};
+    u64 *g = (u64 *)(void *)(ctx + 8), rec[19] = {0};
+    u32 flags = 0x400007, v[2] = {c->fcode, 0};
+    if (!ps_veh_n || depth > 4) return false;
+    memcpy(ctx, &flags, 4);
+    memcpy(ctx + 4, psr, 4);
+    memcpy(g, x, 29 * 8);
+    g[29] = *fp; g[30] = *lr; g[31] = *sp; g[32] = *pc;
+    memcpy(rec, v, 8);
+    rec[2] = *pc;
+    if (c->fcode == 0xC0000005) { rec[3] = 2; rec[4] = (u64)c->fwrite; rec[5] = c->faddr; }
+    u64 ptrs[2] = {(u64)rec, (u64)ctx};
+    for (int i = 0; i < ps_veh_n; i++) {
+        if (!ps_veh[i]) continue;
+        depth++;
+        i32 r = (i32)PS_CALL(c, ps_veh[i], (u64)ptrs);
+        depth--;
+        if (r != -1) continue;
+        memcpy(x, g, 29 * 8);
+        *fp = g[29]; *lr = g[30]; *sp = g[31]; *pc = g[32];
+        return true;
+    }
+    return false;
+}
+#endif
+/* Windows keeps a page of system facts and clocks at 0x7FFE0000. The page is filled when it is read:
+ * some hosts keep that address for themselves, so reads of it are carried out here. */
+#define SHARED 0x7FFE0000ull
+static u8 g_shared[0x1000];
+static void shared_fill(u8 *o) {
+    static const char root[] = "C:\\windows";
+    struct timespec m, r;
+    clock_gettime(CLOCK_MONOTONIC, &m);
+    clock_gettime(CLOCK_REALTIME, &r);
+    u64 up = (u64)m.tv_sec * 10000000 + (u64)m.tv_nsec / 100, now = (u64)r.tv_sec * 10000000 + (u64)r.tv_nsec / 100 + 116444736000000000ull, ticks = up / 156250;
+    u32 mult = 0x0FA00000, v[3] = {19045, 1, 1}, major = 10, hi;
+    u16 cpu[2] = {0x8664, 0x8664};
+    memcpy(o + 4, &mult, 4);
+    /* Readers compare the two copies of the high half, so it is written around the low one. */
+    hi = (u32)(up >> 32); memcpy(o + 0x10, &hi, 4); memcpy(o + 8, &up, 8);
+    hi = (u32)(now >> 32); memcpy(o + 0x1C, &hi, 4); memcpy(o + 0x14, &now, 8);
+    hi = (u32)(ticks >> 32); memcpy(o + 0x328, &hi, 4); memcpy(o + 0x320, &ticks, 8);
+    if (o[0x30]) return;
+    memcpy(o + 0x2C, cpu, 4);
+    for (size_t i = 0; root[i]; i++) o[0x30 + 2 * i] = (u8)root[i];
+    memcpy(o + 0x260, v, 9);
+    memcpy(o + 0x26C, &major, 4);
+    for (int i = 0; i < 64; i++) o[0x274 + i] = i == 3 || i == 6 || i == 8 || i == 10 || i == 12 || i == 13 || i == 36 || i == 37 || i == 38;
+}
+#if defined(__aarch64__)
+static bool shared_read(u32 i, u64 at, u64 *x) { /* the host instruction that faulted, if it is a plain load */
+    u32 sz = i >> 30, opc = i >> 22 & 3, d = i & 31;
+    bool imm = (i & 0x3F000000) == 0x39000000, near = (i & 0x3F200C00) == 0x38000000, idx = (i & 0x3F200C00) == 0x38200800, acq = (i & 0x3FFFFC00) == 0x08DFFC00, rcpc = (i & 0x3FFFFC00) == 0x38BFC000;
+    if (!(imm || near || idx || acq || rcpc) || (!acq && !rcpc && !opc)) return false;
+    u32 n = 1u << sz;
+    u64 v = 0;
+    if (at - SHARED + n > sizeof g_shared) return false;
+    shared_fill(g_shared);
+    memcpy(&v, g_shared + (at - SHARED), n);
+    if (!acq && !rcpc && opc >= 2 && sz < 3) { int k = 64 - 8 * (int)n; v = (u64)((i64)(v << k) >> k); if (opc == 3) v = (u32)v; }
+    if (d != 31) x[d] = v;
+    return true;
+}
+#else
+static void *shared_keep(void *u) { for (;;) { usleep(500); shared_fill(u); } return NULL; }
+static bool shared_map(void) { /* here the page can be mapped; a thread keeps its clocks going */
+    static atomic_int state;
+    int none = 0;
+    if (!atomic_compare_exchange_strong(&state, &none, 1)) { while (atomic_load(&state) == 1) usleep(50); return atomic_load(&state) == 2; }
+    void *p = mmap((void *)SHARED, sizeof g_shared, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    pthread_t t;
+    bool ok = p == (void *)SHARED;
+    if (ok) { shared_fill(p); ok = !pthread_create(&t, NULL, shared_keep, p); if (ok) pthread_detach(t); }
+    atomic_store(&state, ok ? 2 : 3);
+    return ok;
+}
+#endif
+static void on_signal(int sig, siginfo_t *si, void *ucv) {
+    Cpu *c = ps_cpu;
+    ucontext_t *uc = ucv;
+    (void)uc;
+    if (!c || !c->live) { signal(sig, SIG_DFL); return; }
+    int w = 0;
+#if defined(__APPLE__) && defined(__aarch64__)
+    u64 pc = uc->uc_mcontext->__ss.__pc;
+    w = uc->uc_mcontext->__es.__esr >> 6 & 1;
+    if (sig == SIGTRAP && c->native && teb_step(pc, uc->uc_mcontext->__ss.__x, (u64)c->teb)) { uc->uc_mcontext->__ss.__pc += 4; return; }
+    if (sig != SIGTRAP && !w && (u64)si->si_addr - SHARED < sizeof g_shared && shared_read(*(u32 *)pc, (u64)si->si_addr, uc->uc_mcontext->__ss.__x)) { uc->uc_mcontext->__ss.__pc += 4; return; }
+#elif defined(__linux__) && defined(__aarch64__)
+    u64 pc = uc->uc_mcontext.pc;
+    if (sig == SIGTRAP && c->native && teb_step(pc, (u64 *)uc->uc_mcontext.regs, (u64)c->teb)) { uc->uc_mcontext.pc += 4; return; }
+    if (sig == SIGSEGV && (u64)si->si_addr - SHARED < sizeof g_shared && shared_read(*(u32 *)pc, (u64)si->si_addr, (u64 *)uc->uc_mcontext.regs)) { uc->uc_mcontext.pc += 4; return; }
+#else
+    u64 pc = 0;
+    if (sig != SIGTRAP && (u64)si->si_addr - SHARED < sizeof g_shared && shared_map()) return;
+#endif
+    c->fcode = sig == SIGFPE ? 0xC0000094 : sig == SIGILL ? 0xC000001D : sig == SIGTRAP ? 0x80000003 : 0xC0000005;
+    c->faddr = (u64)si->si_addr;
+    c->fwrite = w;
+    if (c->native) {
+#if defined(__APPLE__) && defined(__aarch64__)
+        struct __darwin_arm_thread_state64 *r = &uc->uc_mcontext->__ss;
+        if (native_fault(c, r->__x, &r->__fp, &r->__lr, &r->__sp, &r->__pc, &r->__cpsr)) return;
+#elif defined(__linux__) && defined(__aarch64__)
+        u32 psr = (u32)uc->uc_mcontext.pstate;
+        u64 *r = (u64 *)uc->uc_mcontext.regs;
+        if (native_fault(c, r, r + 29, r + 30, (u64 *)&uc->uc_mcontext.sp, (u64 *)&uc->uc_mcontext.pc, &psr)) return;
+#endif
+        char b[128];
+        ps_fatal(c->fcode, "unhandled exception 0x%08X at %s (address 0x%llx)", c->fcode, where(pc, b, sizeof b), (unsigned long long)c->faddr);
+    }
+#if defined(__APPLE__) && defined(__aarch64__)
+    uc->uc_mcontext->__ss.__pc = (u64)land;
+#elif defined(__APPLE__)
+    uc->uc_mcontext->__ss.__rip = (u64)land;
+    uc->uc_mcontext->__ss.__rsp = (uc->uc_mcontext->__ss.__rsp & ~15ull) - 136;
+#elif defined(__aarch64__)
+    uc->uc_mcontext.pc = (u64)land;
+#else
+    uc->uc_mcontext.gregs[16] = (long long)land;                                       /* RIP */
+    uc->uc_mcontext.gregs[15] = (uc->uc_mcontext.gregs[15] & ~15ll) - 136;             /* RSP */
+#endif
+}
+void ps_signals(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = on_signal;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER;
+    static const int sigs[] = {SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGFPE};
+    for (size_t i = 0; i < sizeof sigs / sizeof *sigs; i++) sigaction(sigs[i], &sa, NULL);
+    signal(SIGPIPE, SIG_IGN);
+}
+static void alt_stack(Cpu *c) {
+    stack_t ss = {.ss_sp = c->altstack, .ss_size = ALT};
+    sigaltstack(&ss, NULL);
+}
+
+/* CONTEXT for x64, by offset */
+enum { CTX_SIZE = 1232, CTX_FLAGS = 0x30, CTX_MXCSR = 0x34, CTX_EFLAGS = 0x44, CTX_REGS = 0x78, CTX_RIP = 0xF8, CTX_FP = 0x100, CTX_XMM = 0x1A0 };
+#define CTXR(ctx) ((u64 *)(void *)((ctx) + CTX_REGS))
+#define CTXPC(ctx) (*(u64 *)(void *)((ctx) + CTX_RIP))
+void ps_capture(Cpu *c, u8 *ctx) {
+    memset(ctx, 0, CTX_SIZE);
+    u32 f = 0x10000F, fl = ps_flags(c);
+    memcpy(ctx + CTX_FLAGS, &f, 4);
+    memcpy(ctx + CTX_MXCSR, &c->mxcsr, 4);
+    memcpy(ctx + CTX_EFLAGS, &fl, 4);
+    memcpy(ctx + CTX_REGS, c->r, 128);
+    memcpy(ctx + CTX_RIP, &c->rip, 8);
+    memcpy(ctx + CTX_FP, &c->fcw, 2);
+    memcpy(ctx + CTX_FP + 24, &c->mxcsr, 4);
+    memcpy(ctx + CTX_XMM, c->x, 256);
+}
+_Noreturn void ps_restore(Cpu *c, const u8 *ctx) {
+    u32 mx, fl;
+    memcpy(c->r, ctx + CTX_REGS, 128);
+    memcpy(&c->rip, ctx + CTX_RIP, 8);
+    memcpy(c->x, ctx + CTX_XMM, 256);
+    memcpy(&mx, ctx + CTX_MXCSR, 4);
+    memcpy(&fl, ctx + CTX_EFLAGS, 4);
+    set_mxcsr(c, mx);
+    set_fl(c, fl & 0x8D5);
+    Frame *f = c->frame;
+    while (f->prev && c->r[RSP] > f->top) f = f->prev; /* leave callbacks that the target is not part of */
+    c->frame = f;
+    _longjmp(f->jb, 1);
+}
+static void on_fault(Cpu *c) {
+    u8 ctx[CTX_SIZE] __attribute__((aligned(16)));
+    u64 rec[19] = {0};
+    const Op *o = c->cur;
+    if (o && o->id == OP_THUNK) { c->rip = *(u64 *)c->r[RSP]; c->r[RSP] += 8; } /* bad pointer given to an API: reported at the call */
+    else if (o) c->rip = o->rip;
+    if (c->fcode == 0xC0000005 && c->faddr >= c->stack_map && c->faddr < c->stack_lo) {
+        c->fcode = 0xC00000FD;
+        mprotect((void *)c->stack_map, GUARD, PROT_READ | PROT_WRITE); /* room to report it */
+    }
+    ps_capture(c, ctx);
+    rec[0] = c->fcode;
+    rec[2] = c->rip;
+    if (c->fcode == 0xC0000005) { rec[3] = 2; rec[4] = (u64)c->fwrite; rec[5] = c->faddr; }
+    if (c->fcode == 0xC0000409) { char b[128]; ps_fatal(c->fcode, "the program stopped itself (fast fail) at %s", where(c->rip, b, sizeof b)); }
+    ps_dispatch(c, (u8 *)rec, ctx);
+}
+
+/* ---- unwinding ---- */
+u64 ps_lookup_entry(u64 pc, u64 *base) {
+    Module *m = ps_module_at(pc);
+    if (!m || !m->pdata_n || m->builtin) return 0;
+    u32 rva = (u32)(pc - (u64)m->base), lo = 0, hi = m->pdata_n;
+    const u32 *t = (const u32 *)(void *)(m->base + m->pdata_rva);
+    *base = (u64)m->base;
+    while (lo < hi) {
+        u32 mid = (lo + hi) / 2;
+        const u32 *e = t + 3 * mid;
+        if (rva < e[0]) hi = mid;
+        else if (rva >= e[1]) lo = mid + 1;
+        else return (u64)e;
+    }
+    return 0;
+}
+/* Undoes one function's frame in ctx. Returns its handler for `type` (1 exception, 2 termination). */
+u64 ps_virtual_unwind(u32 type, u64 base, u64 pc, u64 fe, u8 *ctx, u64 *data, u64 *frame) {
+    u64 *r = CTXR(ctx), handler = 0;
+    Xmm *x = (Xmm *)(void *)(ctx + CTX_XMM);
+    bool first = true, machine = false;
+    const u32 *e = (const u32 *)fe;
+    *frame = r[RSP];
+    for (int depth = 0; depth < 32; depth++) {
+        const u8 *u = (const u8 *)(base + (e[2] & ~1u));
+        u32 flags = u[0] >> 3, n = u[2], fr = u[3] & 15, off = (u32)(u[3] >> 4) * 16;
+        u64 at = first ? pc - (base + e[0]) : ~0ull;
+        const u16 *code = (const u16 *)(const void *)(u + 4);
+        if (first) {
+            bool set = fr != 0 && at >= u[1];
+            if (fr && !set) for (u32 i = 0; i < n; i++) if ((code[i] >> 8 & 15) == 3 && at >= (code[i] & 255u)) set = true;
+            *frame = set ? r[fr] - off : r[RSP];
+        }
+        u64 fbase = *frame;
+        for (u32 i = 0; i < n;) {
+            u32 co = code[i] & 255, op = code[i] >> 8 & 15, info = code[i] >> 12;
+            u32 len = op == 1 ? (info ? 3 : 2) : op == 4 || op == 8 || op == 6 ? 2 : op == 5 || op == 9 ? 3 : 1;
+            if (at >= co) switch (op) {
+            case 0: r[info] = *(u64 *)r[RSP]; r[RSP] += 8; break;
+            case 1: r[RSP] += info ? (u32)code[i + 1] | (u32)code[i + 2] << 16 : code[i + 1] * 8u; break;
+            case 2: r[RSP] += info * 8 + 8; break;
+            case 3: r[RSP] = r[fr] - off; break;
+            case 4: r[info] = *(u64 *)(fbase + code[i + 1] * 8u); break;
+            case 5: r[info] = *(u64 *)(fbase + ((u32)code[i + 1] | (u32)code[i + 2] << 16)); break;
+            case 8: memcpy(&x[info], (void *)(fbase + code[i + 1] * 16u), 16); break;
+            case 9: memcpy(&x[info], (void *)(fbase + ((u32)code[i + 1] | (u32)code[i + 2] << 16)), 16); break;
+            case 10: { u64 *f = (u64 *)(r[RSP] + (info ? 8 : 0)); CTXPC(ctx) = f[0]; r[RSP] = f[3]; machine = true; break; }
+            }
+            i += len;
+        }
+        const u32 *tail = (const u32 *)(const void *)(u + 4 + ((n + 1) & ~1u) * 2);
+        if (flags & 4) { e = tail; first = false; continue; }
+        if ((flags & type) && at >= u[1]) { handler = base + tail[0]; if (data) *data = (u64)(tail + 1); }
+        break;
+    }
+    if (!machine) { CTXPC(ctx) = *(u64 *)r[RSP]; r[RSP] += 8; }
+    return handler;
+}
+u64 ps_unhandled_filter;
+u64 ps_veh[32];
+int ps_veh_n;
+/* DISPATCHER_CONTEXT, by index: pc, base, entry, frame, target, context, handler, data, history, scope */
+static u64 call_handler(Cpu *c, u64 h, u8 *rec, u64 frame, u8 *ctx, u64 *dc, const u8 *walk) { c->walk = walk; return (u32)PS_CALL(c, h, (u64)rec, frame, (u64)ctx, (u64)dc); }
+/* Moves a walk from the start of a callback to the code that caused it. */
+static bool walk_out(Frame **f, u8 *ctx) {
+    const Link *l = *f && (*f)->prev ? (*f)->link : NULL;
+    if (!l) return false;
+    *f = (*f)->prev;
+    if (l->ctx) { memmove(ctx, l->ctx, CTX_SIZE); return true; }
+    memcpy(CTXR(ctx), l->r, sizeof l->r);
+    memcpy(ctx + CTX_XMM + 96, l->x, sizeof l->x);
+    CTXPC(ctx) = *(u64 *)l->r[RSP];
+    CTXR(ctx)[RSP] += 8;
+    return true;
+}
+static bool in_stack(const Cpu *c, u64 sp) { return !(sp & 7) && sp >= c->stack_map && sp < c->stack_hi; }
+
+_Noreturn void ps_dispatch(Cpu *c, u8 *rec, u8 *ctx) {
+    u64 ptrs[2] = {(u64)rec, (u64)ctx};
+    u32 code, *flags = (u32 *)(void *)(rec + 4);
+    memcpy(&code, rec, 4);
+    for (int i = 0; i < ps_veh_n; i++)
+        if (ps_veh[i] && (c->walk = ctx, (i32)PS_CALL(c, ps_veh[i], (u64)ptrs)) == -1) ps_restore(c, ctx);
+    Frame *cb = c->frame;
+    u8 walk[CTX_SIZE] __attribute__((aligned(16)));
+    memcpy(walk, ctx, CTX_SIZE);
+    for (int depth = 0; depth < 4096 && in_stack(c, CTXR(walk)[RSP]); depth++) {
+        u64 pc = CTXPC(walk), base = 0, data = 0, frame = 0, fe = ps_lookup_entry(pc - (depth ? 1 : 0), &base);
+        if (!fe) {
+            if (pc - PS_THUNK_BASE < 16) { if (!walk_out(&cb, walk)) break; continue; }
+            CTXPC(walk) = *(u64 *)CTXR(walk)[RSP];
+            CTXR(walk)[RSP] += 8;
+            continue;
+        }
+        u8 at[CTX_SIZE] __attribute__((aligned(16)));
+        memcpy(at, walk, CTX_SIZE);
+        u64 h = ps_virtual_unwind(1, base, pc, fe, walk, &data, &frame);
+        if (!h) continue;
+        u64 dc[11] = {pc, base, fe, frame, 0, (u64)at, h, data, 0, 0, 0};
+        u64 d = call_handler(c, h, rec, frame, ctx, dc, ctx);
+        if (d == 0 && !(*flags & 1)) ps_restore(c, ctx);
+    }
+    if (ps_unhandled_filter) {
+        i32 v = (i32)PS_CALL(c, ps_unhandled_filter, (u64)ptrs);
+        if (v == -1) ps_restore(c, ctx);
+        if (v == 1) ps_exit(code);
+    }
+    char b[128];
+    u64 info[5];
+    memcpy(info, rec + 24, sizeof info);
+    if (!CTXPC(ctx) && ps_not_found[0]) ps_fatal(code, "the program called a function that does not exist; the last one it looked for in vain was %s", ps_not_found);
+    if (code == 0xC0000005 && info[1] <= 1)
+        ps_fatal(code, "unhandled exception 0x%08X at %s: cannot %s address 0x%llx", code, where(CTXPC(ctx), b, sizeof b), info[1] ? "write" : "read", (unsigned long long)info[2]);
+    ps_fatal(code, "unhandled exception 0x%08X at %s", code, where(CTXPC(ctx), b, sizeof b));
+}
+_Noreturn void ps_unwind_ex(Cpu *c, u64 target, u64 ip, u8 *rec, u64 val) {
+    u8 ctx[CTX_SIZE] __attribute__((aligned(16)));
+    Frame *cb = c->frame;
+    u64 own[19] = {0};
+    if (!rec) { own[0] = 0xC0000027; rec = (u8 *)own; }
+    u32 code, *flags = (u32 *)(void *)(rec + 4);
+    memcpy(&code, rec, 4);
+    *flags |= 2 | (target ? 0 : 4);
+    ps_capture(c, ctx);
+    CTXPC(ctx) = *(u64 *)c->r[RSP];
+    CTXR(ctx)[RSP] += 8;
+    u8 next[CTX_SIZE] __attribute__((aligned(16)));
+    for (int depth = 0; depth < 4096; depth++) {
+        u64 pc = CTXPC(ctx), base = 0, data = 0, frame = 0, fe = ps_lookup_entry(pc - 1, &base);
+        if (!in_stack(c, CTXR(ctx)[RSP])) ps_fatal(0xC0000028, "the program unwound past the end of its stack");
+        if (!fe && pc - PS_THUNK_BASE < 16) { if (!walk_out(&cb, ctx)) ps_fatal(0xC0000028, "the program unwound past the end of its stack"); continue; }
+        if (!fe) { CTXPC(ctx) = *(u64 *)CTXR(ctx)[RSP]; CTXR(ctx)[RSP] += 8; continue; }
+        memcpy(next, ctx, CTX_SIZE);
+        u64 h = ps_virtual_unwind(2, base, pc, fe, next, &data, &frame);
+        bool last = target && frame == target;
+        if (last) *flags |= 0x20;
+        if (h) {
+            u64 dc[11] = {pc, base, fe, frame, ip, (u64)ctx, h, data, 0, 0, 0};
+            call_handler(c, h, rec, frame, ctx, dc, ctx);
+        }
+        if (last) break;
+        if (target && frame > target) ps_fatal(0xC0000029, "the program unwound to a frame that is not on its stack");
+        memcpy(ctx, next, CTX_SIZE);
+    }
+    CTXR(ctx)[RAX] = val;
+    CTXPC(ctx) = ip;
+    if (code == 0x80000029) { /* STATUS_UNWIND_CONSOLIDATE: the record names the function that picks the address */
+        u64 f;
+        memcpy(&f, rec + 32, 8);
+        CTXPC(ctx) = PS_CALL(c, f, (u64)rec);
+    }
+    ps_restore(c, ctx);
+}
+
+/* ---- PE loader ---- */
+Module *ps_modules, *ps_exe;
+static pthread_mutex_t g_load;
+static pthread_once_t g_load_once = PTHREAD_ONCE_INIT;
+static void load_init(void) {
+    pthread_mutexattr_t a;
+    pthread_mutexattr_init(&a);
+    pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(&g_load, &a);
+}
+static u32 rd32(const u8 *p) { u32 v; memcpy(&v, p, 4); return v; }
+static u16 rd16(const u8 *p) { u16 v; memcpy(&v, p, 2); return v; }
+static u64 rd64(const u8 *p) { u64 v; memcpy(&v, p, 8); return v; }
+Module *ps_module_at(u64 a) {
+    for (Module *m = ps_modules; m; m = m->next) if (a - (u64)m->base < m->size) return m;
+    return NULL;
+}
+static void lower(char *d, const char *s, size_t n) { size_t i = 0; for (; s[i] && i + 1 < n; i++) d[i] = s[i] >= 'A' && s[i] <= 'Z' ? (char)(s[i] + 32) : s[i]; d[i] = 0; }
+static void dll_name(char *out, const char *name, size_t n) {
+    const char *b = name;
+    for (const char *p = name; *p; p++) if (*p == '/' || *p == '\\') b = p + 1;
+    lower(out, b, n);
+    size_t l = strlen(out);
+    if (l && out[l - 1] == '.') out[l - 1] = 0;
+    else if (!strchr(out, '.') && l + 5 < n) memcpy(out + l, ".dll", 5);
+}
+Module *ps_module_named(const char *name) {
+    char key[64];
+    dll_name(key, name, sizeof key);
+    for (Module *m = ps_modules; m; m = m->next) if (!strcmp(m->name, key)) return m;
+    return NULL;
+}
+static bool in_image(const Module *m, u64 rva, u64 n) { return rva <= m->size && n <= m->size - rva; }
+static const char *str_at(const Module *m, u64 rva) { /* a text that ends inside the image, or NULL */
+    if (rva >= m->size || !memchr(m->base + rva, 0, (size_t)(m->size - rva))) return NULL;
+    return (const char *)m->base + rva;
+}
+static void ldr_add(Module *m);
+static void module_link(Module *m) { /* programs expect the executable first */
+    Module **p = &ps_modules;
+    while (*p) p = &(*p)->next;
+    *p = m;
+    if (g_peb) ldr_add(m);
+}
+static Module *load_builtin(const char *key) {
+    Module *m = calloc(1, sizeof *m);
+    if (!m) return NULL;
+    snprintf(m->name, sizeof m->name, "%s", key);
+    m->builtin = m->attached = true;
+    m->refs = 1;
+    m->size = 0x1000;
+    m->base = map_guest(0, 0x4000);
+    if (!m->base) { free(m); return NULL; }
+    memcpy(m->base, "MZ", 2);        /* enough of a header for programs that look */
+    m->base[0x3C] = 0x80;
+    memcpy(m->base + 0x80, "PE\0\0\x64\x86", 6);
+    m->base[0x98] = 0x0b; m->base[0x99] = 0x02;
+    module_link(m);
+    return m;
+}
+u64 ps_proc(Module *m, const char *name, u32 ordinal) {
+    if (m->builtin) {
+        if (!name) return 0;
+        u64 v = ps_data_export(name);
+        return v ? v : ps_thunk(name);
+    }
+    if (!m->exp_rva || !in_image(m, m->exp_rva, 40)) return 0;
+    const u8 *e = m->base + m->exp_rva;
+    u32 base = rd32(e + 16), nf = rd32(e + 20), nn = rd32(e + 24), f = rd32(e + 28), nm = rd32(e + 32), od = rd32(e + 36), i = ~0u;
+    if (!in_image(m, f, (u64)nf * 4) || !in_image(m, nm, (u64)nn * 4) || !in_image(m, od, (u64)nn * 2)) return 0;
+    if (name) {
+        u32 lo = 0, hi = nn;
+        while (lo < hi) {
+            u32 mid = (lo + hi) / 2;
+            const char *s = str_at(m, rd32(m->base + nm + 4 * mid));
+            int d = s ? strcmp(name, s) : -1;
+            if (!d) { i = rd16(m->base + od + 2 * mid); break; }
+            if (d < 0) hi = mid; else lo = mid + 1;
+        }
+    } else i = ordinal - base;
+    if (i >= nf) return 0;
+    u32 rva = rd32(m->base + f + 4 * i);
+    if (!rva) return 0;
+    if (rva >= m->exp_rva && rva - m->exp_rva < m->exp_size) { /* forwarded: "OTHER.Name" */
+        const char *s = str_at(m, rva), *dot = s ? strrchr(s, '.') : NULL;
+        char dll[80], err[256];
+        if (!dot || (size_t)(dot - s) > 70) return 0;
+        snprintf(dll, sizeof dll, "%.*s.dll", (int)(dot - s), s);
+        Module *t = ps_load_name(dll, err, sizeof err);
+        if (!t) return 0;
+        return dot[1] == '#' ? ps_proc(t, NULL, (u32)atoi(dot + 2)) : ps_proc(t, dot + 1, 0);
+    }
+    return in_image(m, rva, 1) ? (u64)m->base + rva : 0;
+}
+static const struct { u16 n; const char *s; } ws_ord[] = {
+    {1, "accept"}, {2, "bind"}, {3, "closesocket"}, {4, "connect"}, {5, "getpeername"}, {6, "getsockname"}, {7, "getsockopt"}, {8, "htonl"}, {9, "htons"}, {10, "ioctlsocket"}, {11, "inet_addr"}, {12, "inet_ntoa"},
+    {13, "listen"}, {14, "ntohl"}, {15, "ntohs"}, {16, "recv"}, {17, "recvfrom"}, {18, "select"}, {19, "send"}, {20, "sendto"}, {21, "setsockopt"}, {22, "shutdown"}, {23, "socket"}, {52, "gethostbyname"},
+    {57, "gethostname"}, {111, "WSAGetLastError"}, {112, "WSASetLastError"}, {115, "WSAStartup"}, {116, "WSACleanup"}, {151, "__WSAFDIsSet"}};
+static const struct { u16 n; const char *s; } ole_ord[] = {{2, "SysAllocString"}, {4, "SysAllocStringLen"}, {6, "SysFreeString"}, {7, "SysStringLen"}, {8, "VariantInit"}, {9, "VariantClear"}};
+static const char *ordinal_name(const char *dll, u32 n) {
+    if (!strcmp(dll, "ws2_32.dll") || !strcmp(dll, "wsock32.dll")) { for (size_t i = 0; i < sizeof ws_ord / sizeof *ws_ord; i++) if (ws_ord[i].n == n) return ws_ord[i].s; }
+    if (!strcmp(dll, "oleaut32.dll")) { for (size_t i = 0; i < sizeof ole_ord / sizeof *ole_ord; i++) if (ole_ord[i].n == n) return ole_ord[i].s; }
+    if (!strcmp(dll, "comctl32.dll") && n == 17) return "InitCommonControls";
+    return NULL;
+}
+static bool bind_imports(Module *m, u32 dir, char *err, size_t errn) {
+    for (u32 d = dir; in_image(m, d, 20); d += 20) {
+        const u8 *e = m->base + d;
+        u32 names = rd32(e), dll = rd32(e + 12), iat = rd32(e + 16);
+        if (!dll || !iat) return true;
+        const char *dn = str_at(m, dll);
+        if (!dn) break;
+        Module *t = ps_load_name(dn, err, errn);
+        if (!t) return false;
+        if (!names) names = iat;
+        for (u32 i = 0; in_image(m, names + 8ull * i, 8) && in_image(m, iat + 8ull * i, 8); i++) {
+            u64 v = rd64(m->base + names + 8 * i), to;
+            char ord[24];
+            const char *n;
+            if (!v) break;
+            if (v >> 63) {
+                u32 k = (u32)v & 0xffff;
+                snprintf(ord, sizeof ord, "#%u", k);
+                n = t->builtin ? ordinal_name(t->name, k) : NULL;
+                to = n || !t->builtin ? ps_proc(t, n, k) : 0;
+                n = ord;
+            } else {
+                n = str_at(m, (v & 0x7fffffff) + 2);
+                if (!n) { snprintf(err, errn, "%s has a damaged import table", m->name); return false; }
+                to = ps_proc(t, n, 0);
+            }
+            if (!to) {
+                if (!t->builtin) { snprintf(err, errn, "%s needs %s from %s, which does not have it", m->name, n, t->name); return false; }
+                to = missing_thunk(t->name, n);
+            }
+            memcpy(m->base + iat + 8 * i, &to, 8);
+        }
+    }
+    return true;
+}
+static bool relocate(Module *m, u32 dir, u32 size, u64 delta) {
+    u32 at = dir, end = dir + size;
+    if (!in_image(m, dir, size)) return false;
+    while (at + 8 <= end) {
+        u32 page = rd32(m->base + at), n = rd32(m->base + at + 4);
+        if (n < 8 || n > end - at) return n == 0;
+        for (u32 i = 8; i + 2 <= n; i += 2) {
+            u16 r = rd16(m->base + at + i);
+            u64 rva = (u64)page + (r & 4095);
+            switch (r >> 12) {
+            case 0: break;
+            case 3: { if (!in_image(m, rva, 4)) return false; u32 v = rd32(m->base + rva) + (u32)delta; memcpy(m->base + rva, &v, 4); break; }
+            case 10: { if (!in_image(m, rva, 8)) return false; u64 v = rd64(m->base + rva) + delta; memcpy(m->base + rva, &v, 8); break; }
+            default: return false;
+            }
+        }
+        at += n;
+    }
+    return true;
+}
+#if defined(__aarch64__)
+static bool native_prepare(Module *m, const u8 *sec, u32 nsec, char *err, size_t errn);
+static void native_stubs(void);
+#endif
+#define BAD(...) do { snprintf(err, errn, __VA_ARGS__); goto fail; } while (0)
+Module *ps_load(const char *path, bool exe, char *err, size_t errn) {
+    pthread_once(&g_load_once, load_init);
+    thunks_init();
+    Module *m = NULL;
+    u8 *f = MAP_FAILED;
+    struct stat sb;
+    size_t flen = 0;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0 || fstat(fd, &sb)) { snprintf(err, errn, "cannot open %s: %s", path, strerror(errno)); if (fd >= 0) close(fd); return NULL; }
+    flen = (size_t)sb.st_size;
+    pthread_mutex_lock(&g_load);
+    if (!S_ISREG(sb.st_mode) || flen < 0x100) BAD("%s is not a Windows program", path);
+    f = mmap(NULL, flen, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (f == MAP_FAILED) BAD("cannot read %s: %s", path, strerror(errno));
+    u32 pe = rd32(f + 0x3C);
+    if (memcmp(f, "MZ", 2) || pe > flen - 0x100 || memcmp(f + pe, "PE\0\0", 4)) BAD("%s is not a Windows program", path);
+    const u8 *co = f + pe + 4, *op = co + 20;
+    u16 machine = rd16(co), nsec = rd16(co + 2), opsz = rd16(co + 16);
+    const u8 *sec = op + opsz;
+    if (rd16(op) != 0x20b) BAD("%s is a 32-bit program, which the native engine does not run", path);
+#if defined(__aarch64__)
+    if (machine != 0x8664 && machine != 0xAA64) BAD("%s is for an unknown processor (0x%04x)", path, machine);
+#else
+    if (machine != 0x8664) BAD("%s is for another processor (0x%04x)", path, machine);
+#endif
+    if (opsz < 112 || (u64)(sec - f) + nsec * 40ull > flen || nsec > 96) BAD("%s has damaged headers", path);
+    if (!exe && ps_exe && ps_exe->machine != machine) BAD("%s is for another processor than %s", path, ps_exe->name);
+    m = calloc(1, sizeof *m);
+    if (!m) BAD("out of memory");
+    m->refs = 1;
+    m->is_exe = exe;
+    m->machine = machine;
+    m->path = strdup(path);
+    dll_name(m->name, path, sizeof m->name);
+    m->pref = rd64(op + 24);
+    m->size = ((u64)rd32(op + 56) + 0x3fff) & ~0x3fffull;
+    m->subsystem = rd16(op + 68);
+    m->stack_reserve = rd64(op + 72);
+    u32 hdr = rd32(op + 60), ndir = rd32(op + 108);
+    if (m->size < 0x1000 || m->size > 1ull << 31 || hdr > flen || hdr > m->size) BAD("%s has damaged headers", path);
+    if (ndir > 16) ndir = 16;
+    if (112 + ndir * 8 > opsz) BAD("%s has damaged headers", path);
+#define DIR(i, k) ((i) < ndir ? rd32(op + 112 + 8 * (i) + 4 * (k)) : 0)
+    m->base = map_guest(m->pref, m->size);
+    if (!m->base) BAD("cannot find %llu MB of memory for %s", (unsigned long long)(m->size >> 20), path);
+    memcpy(m->base, f, hdr);
+    for (u32 i = 0; i < nsec; i++) {
+        const u8 *s = sec + 40 * i;
+        u32 vs = rd32(s + 8), va = rd32(s + 12), rs = rd32(s + 16), rp = rd32(s + 20);
+        u32 n = vs && vs < rs ? vs : rs;
+        if (!n) continue;
+        if (rp > flen || n > flen - rp || !in_image(m, va, n)) BAD("%s is cut short or damaged", path);
+        memcpy(m->base + va, f + rp, n);
+    }
+    u32 entry = rd32(op + 16);
+    if (entry) { if (!in_image(m, entry, 1)) BAD("%s has damaged headers", path); m->entry = (u64)m->base + entry; }
+    if ((u64)m->base != m->pref) {
+        u32 n = DIR(5, 1);
+        if (!n || (rd16(co + 18) & 1)) BAD("%s must be loaded at address 0x%llx, which is not free", path, (unsigned long long)m->pref);
+        if (!relocate(m, DIR(5, 0), n, (u64)m->base - m->pref)) BAD("%s has damaged relocations", path);
+        u64 b = (u64)m->base;
+        memcpy(m->base + pe + 24 + 24, &b, 8);
+    }
+    m->exp_rva = DIR(0, 0); m->exp_size = DIR(0, 1);
+    m->rsrc_rva = DIR(2, 0); m->rsrc_size = DIR(2, 1);
+    if (!in_image(m, m->rsrc_rva, m->rsrc_size)) m->rsrc_rva = m->rsrc_size = 0;
+    if (machine == 0x8664 && in_image(m, DIR(3, 0), DIR(3, 1))) { m->pdata_rva = DIR(3, 0); m->pdata_n = DIR(3, 1) / 12; }
+    if (DIR(9, 1) && in_image(m, DIR(9, 0), 40)) m->tls_dir = (u64)m->base + DIR(9, 0);
+#if defined(__aarch64__)
+    if (machine == 0xAA64) native_stubs();
+#endif
+    if (exe) ps_exe = m;
+    module_link(m);
+    if (DIR(1, 1) && !bind_imports(m, DIR(1, 0), err, errn)) goto unlink;
+#if defined(__aarch64__)
+    if (machine == 0xAA64 && !native_prepare(m, m->base + pe + 24 + opsz, nsec, err, errn)) goto unlink;
+#endif
+    if (m->tls_dir) {
+        static u32 next;
+        m->tls_index = next++;
+        u64 at = rd64((u8 *)m->tls_dir + 16);
+        if (!in_image(m, at - (u64)m->base, 4) || m->tls_index >= 512) { snprintf(err, errn, "%s has a damaged thread-local table", path); goto unlink; }
+        memcpy((void *)at, &m->tls_index, 4);
+        if (ps_cpu) ps_tls_thread(ps_cpu);
+    }
+    ps_code_changed();
+    munmap(f, flen);
+    close(fd);
+    pthread_mutex_unlock(&g_load);
+    return m;
+unlink:
+    for (Module **p = &ps_modules; *p; p = &(*p)->next) if (*p == m) { *p = m->next; break; }
+    if (exe) ps_exe = NULL;
+fail:
+    if (m) { if (m->base) munmap(m->base, m->size); free(m->path); free(m); }
+    if (f != MAP_FAILED) munmap(f, flen);
+    close(fd);
+    pthread_mutex_unlock(&g_load);
+    return NULL;
+}
+Module *ps_load_name(const char *name, char *err, size_t errn) {
+    pthread_once(&g_load_once, load_init);
+    thunks_init();
+    char key[64], path[4096];
+    dll_name(key, name, sizeof key);
+    pthread_mutex_lock(&g_load);
+    Module *m = ps_module_named(key);
+    if (m) m->refs++;
+    else if (ps_dll_path(name, path, sizeof path)) m = ps_load(path, false, err, errn);
+    else if (ps_system_dll(key)) m = load_builtin(key);
+    else snprintf(err, errn, "cannot find %s", key);
+    pthread_mutex_unlock(&g_load);
+    return m;
+}
+void ps_unload(Module *m) {
+    pthread_mutex_lock(&g_load);
+    if (m->refs > 1) m->refs--; /* code stays mapped: other threads may still hold pointers into it */
+    pthread_mutex_unlock(&g_load);
+}
+
+/* Thread-local storage of images: a table of blocks at TEB + 0x58. */
+void ps_tls_thread(Cpu *c) {
+    u64 *t;
+    memcpy(&t, c->teb + 0x58, 8);
+    if (!t) { t = calloc(512, 8); if (!t) ps_fatal(1, "out of memory"); memcpy(c->teb + 0x58, &t, 8); }
+    for (Module *m = ps_modules; m; m = m->next) {
+        if (!m->tls_dir || t[m->tls_index]) continue;
+        const u8 *d = (const u8 *)m->tls_dir;
+        u64 lo = rd64(d), hi = rd64(d + 8), zero = rd32(d + 32);
+        u8 *b = NULL;
+        if (hi < lo || posix_memalign((void **)&b, 64, hi - lo + zero + 64)) ps_fatal(1, "out of memory for thread-local data");
+        memcpy(b, (void *)lo, hi - lo);
+        memset(b + (hi - lo), 0, zero + 64);
+        t[m->tls_index] = (u64)b;
+    }
+}
+void ps_tls_free(Cpu *c) {
+    u64 *t;
+    memcpy(&t, c->teb + 0x58, 8);
+    if (!t) return;
+    for (int i = 0; i < 512; i++) free((void *)t[i]);
+    free(t);
+}
+static void tls_callbacks(Cpu *c, Module *m, u32 reason) {
+    if (!m->tls_dir) return;
+    u64 at = rd64((u8 *)m->tls_dir + 24);
+    if (!at) return;
+    for (u64 *p = (u64 *)at; *p; p++) PS_CALL(c, *p, (u64)m->base, reason, 0);
+}
+static bool attach_one(Cpu *c, Module *m, u32 reason) {
+    tls_callbacks(c, m, reason);
+    if (m->is_exe || !m->entry) return true;
+    return (PS_CALL(c, m->entry, (u64)m->base, reason, reason == 1 && c == ps_cpu ? 0 : 1) & 0xffffffff) != 0;
+}
+/* 1 process start (new modules only), 2 thread start, 3 thread end, 0 process end */
+void ps_attach(Cpu *c, u32 reason) {
+    pthread_mutex_lock(&g_load);
+    Module *list[256];
+    int n = 0;
+    for (Module *m = ps_modules; m && n < 256; m = m->next)
+        if (!m->builtin && (reason == 1 ? !m->attached : m->attached)) list[n++] = m;
+    /* Imports were linked after the module that needs them, so the last goes first. */
+    for (int i = 0; i < n; i++) {
+        Module *m = reason == 1 || reason == 2 ? list[n - 1 - i] : list[i];
+        if (reason == 1) m->attached = true;
+        if (!attach_one(c, m, reason) && reason == 1) ps_fatal(0xC0000142, "%s did not start", m->name);
+    }
+    pthread_mutex_unlock(&g_load);
+}
+
+/* ---- PEB and its module list ---- */
+static u8 *g_ldr;
+static u16 *wide(const char *s, u16 *bytes) {
+    size_t n = strlen(s) + 1;
+    u16 *w = calloc(n, 2);
+    if (!w) ps_fatal(1, "out of memory");
+    *bytes = (u16)(ps_utf8_to_16(s, -1, w, (u32)n) * 2 - 2);
+    return w;
+}
+static void ustr(u8 *at, const char *s) { u16 n; u64 p = (u64)wide(s, &n); u16 cap = n + 2; memcpy(at, &n, 2); memcpy(at + 2, &cap, 2); memcpy(at + 8, &p, 8); }
+static void list_add(u64 *head, u64 *e) { u64 *last = (u64 *)head[1]; e[0] = (u64)head; e[1] = (u64)last; last[0] = (u64)e; head[1] = (u64)e; }
+static void ldr_add(Module *m) {
+    u8 *e = calloc(1, 0x120);
+    if (!e) return;
+    char full[600];
+    snprintf(full, sizeof full, "C:\\windows\\system32\\%s", m->name);
+    memcpy(e + 0x30, &m->base, 8);
+    memcpy(e + 0x38, &m->entry, 8);
+    u32 sz = (u32)m->size;
+    memcpy(e + 0x40, &sz, 4);
+    ustr(e + 0x48, full);
+    ustr(e + 0x58, m->name);
+    for (int i = 0; i < 3; i++) list_add((u64 *)(void *)(g_ldr + 0x10 + 16 * i), (u64 *)(void *)(e + 16 * i));
+}
+static void peb_init(void) {
+    if (posix_memalign((void **)&g_peb, 16384, 0x2000)) ps_fatal(1, "out of memory");
+    memset(g_peb, 0, 0x2000);
+    g_ldr = calloc(1, 0x60);
+    u8 *pp = calloc(1, 0x440);
+    if (!g_ldr || !pp) ps_fatal(1, "out of memory");
+    g_ldr[0] = 0x58; g_ldr[4] = 1;
+    for (int i = 0; i < 3; i++) { u64 *h = (u64 *)(void *)(g_ldr + 0x10 + 16 * i); h[0] = h[1] = (u64)h; }
+    u64 heap = 0x10000, v;
+    memcpy(g_peb + 0x10, &ps_exe->base, 8);
+    memcpy(g_peb + 0x18, &g_ldr, 8);
+    memcpy(g_peb + 0x20, &pp, 8);
+    memcpy(g_peb + 0x30, &heap, 8);
+    u32 cpus = (u32)sysconf(_SC_NPROCESSORS_ONLN), major = 10, build = 19045, plat = 2;
+    memcpy(g_peb + 0xB8, &cpus, 4);
+    memcpy(g_peb + 0x118, &major, 4);
+    memcpy(g_peb + 0x120, &build, 2);
+    memcpy(g_peb + 0x124, &plat, 4);
+    v = 0x440; memcpy(pp, &v, 4); memcpy(pp + 4, &v, 4); pp[8] = 1;
+    v = 7; memcpy(pp + 0x20, &v, 8); v = 11; memcpy(pp + 0x28, &v, 8); v = 15; memcpy(pp + 0x30, &v, 8);
+    ustr(pp + 0x60, ps_exe->name);
+    ustr(pp + 0x70, ps_exe->name);
+    for (Module *m = ps_modules; m; m = m->next) ldr_add(m);
+}
+
+void ps_native_enter(Cpu *c) {
+    c->native = ps_exe && ps_exe->machine == 0xAA64;
+    if (c->native) { /* it runs on the host thread's own stack */
+#ifdef __APPLE__
+        u64 hi = (u64)pthread_get_stackaddr_np(pthread_self()), lo = hi - pthread_get_stacksize_np(pthread_self());
+#else
+        pthread_attr_t a;
+        void *low = NULL;
+        size_t n = 0;
+        if (!pthread_getattr_np(pthread_self(), &a)) { pthread_attr_getstack(&a, &low, &n); pthread_attr_destroy(&a); }
+        u64 lo = (u64)low, hi = lo + n;
+#endif
+        memcpy(c->teb + 8, &hi, 8);
+        memcpy(c->teb + 16, &lo, 8);
+    }
+    alt_stack(c);
+    ps_cpu = c;
+    c->live = 1;
+}
+
+/* Starts the loaded program on the calling thread; ends through ps_exit. */
+void ps_run_exe(Cpu *c) {
+    peb_init();
+    memcpy(c->teb + 0x60, &g_peb, 8);
+    ps_native_enter(c);
+    ps_signals();
+    ps_tls_thread(c);
+    ps_attach(c, 1);
+    u32 code = (u32)PS_CALL(c, ps_exe->entry, (u64)g_peb);
+    ps_exit(code);
+}
+
+/* ---- ARM64 images on ARM64 hosts: the processor runs them, only calls to Windows are caught ---- */
+#if defined(__aarch64__)
+__asm__(
+    ".text\n.p2align 4\n"
+#ifdef __APPLE__
+#define SYM(n) "_" #n
+#else
+#define SYM(n) #n
+#endif
+    ".globl " SYM(ps_native_trap) "\n" SYM(ps_native_trap) ":\n"
+    "stp x29, x30, [sp, #-16]!\n mov x29, sp\n sub sp, sp, #128\n"
+    "stp x0, x1, [sp]\n stp x2, x3, [sp, #16]\n stp x4, x5, [sp, #32]\n stp x6, x7, [sp, #48]\n"
+    "stp d0, d1, [sp, #64]\n stp d2, d3, [sp, #80]\n stp d4, d5, [sp, #96]\n stp d6, d7, [sp, #112]\n"
+    "mov x0, sp\n mov w1, w16\n add x2, x29, #16\n mov x3, x30\n"
+    "bl " SYM(ps_native_api) "\n"
+    "ldr d0, [sp, #64]\n mov sp, x29\n ldp x29, x30, [sp], #16\n ret\n");
+void ps_native_trap(void);
+u64 ps_native_api(u64 *regs, u32 id, const u64 *stack, u64 ret);
+__attribute__((used)) u64 ps_native_api(u64 *regs, u32 id, const u64 *stack, u64 ret) {
+    Cpu *c = ps_cpu;
+    /* The call as an x64 one: return address, room for four, then the rest in order. */
+    u64 f[40] __attribute__((aligned(16))) = {ret}, keep[5] = {c->r[RCX], c->r[RDX], c->r[R8], c->r[R9], c->r[RSP]};
+    for (int i = 0; i < 4; i++) f[5 + i] = regs[4 + i];
+    u64 hi = rd64(c->teb + 8);
+    for (int i = 0; i < 24 && (u64)(stack + i + 1) <= hi; i++) f[9 + i] = stack[i];
+    c->r[RCX] = regs[0]; c->r[RDX] = regs[1]; c->r[R8] = regs[2]; c->r[R9] = regs[3];
+    c->r[RSP] = (u64)f;
+    for (int i = 0; i < 8; i++) c->x[i].q[0] = regs[8 + i];
+    c->x[8].q[0] = 0;
+    t_native_id = id;
+    u64 v = thunk_fn(id)(c);
+    regs[8] = c->x[0].q[0];
+    c->r[RCX] = keep[0]; c->r[RDX] = keep[1]; c->r[R8] = keep[2]; c->r[R9] = keep[3]; c->r[RSP] = keep[4];
+    return v;
+}
+static u64 native_call(Cpu *c, u64 fn, int n, const u64 *a) {
+    u64 v[8] = {0};
+    for (int i = 0; i < n && i < 8; i++) v[i] = a[i];
+    u64 sp = c->r[RSP];
+    u64 r = ((u64(*)(u64, u64, u64, u64, u64, u64, u64, u64))fn)(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]);
+    c->r[RSP] = sp;
+    return r;
+}
+static void native_stubs(void) {
+    if (g_stubs) return;
+    size_t len = (g_thunk_n * 16 + 32 + 16383) & ~16383ull;
+    u32 *p = map_guest(0, len);
+    if (!p) ps_fatal(1, "out of memory");
+    u32 tail = (u32)g_thunk_n * 4;
+    for (u32 i = 0; i < g_thunk_n; i++) {
+        p[4 * i] = 0x52800010u | (i & 0xffff) << 5;            /* movz w16, #id */
+        p[4 * i + 1] = 0x72A00010u | (i >> 16) << 5;           /* movk w16, #id >> 16, lsl 16 */
+        p[4 * i + 2] = 0x14000000u | ((tail - (4 * i + 2)) & 0x3ffffff);
+        p[4 * i + 3] = 0xD4200000u;
+    }
+    p[tail] = 0x58000051u;                                     /* ldr x17, #8 */
+    p[tail + 1] = 0xD61F0220u;                                 /* br x17 */
+    u64 to = (u64)ps_native_trap;
+    memcpy(p + tail + 2, &to, 8);
+#ifdef __APPLE__
+    sys_icache_invalidate(p, len);
+#else
+    __builtin___clear_cache((char *)p, (char *)p + len);
+#endif
+    if (mprotect(p, len, PROT_READ | PROT_EXEC)) ps_fatal(1, "this system does not allow ARM64 programs to be loaded: %s", strerror(errno));
+    g_stubs = (u8 *)p;
+}
+static int by_pc(const void *a, const void *b) { u64 x = ((const Patch *)a)->pc, y = ((const Patch *)b)->pc; return x < y ? -1 : x > y; }
+/* The host keeps x18 for itself, so instructions that read the TEB through it are replaced by traps. */
+static bool native_prepare(Module *m, const u8 *sec, u32 nsec, char *err, size_t errn) {
+    u64 pg = (u64)sysconf(_SC_PAGESIZE);
+    for (u32 i = 0; i < nsec; i++) {
+        const u8 *s = sec + 40 * i;
+        u32 fl = rd32(s + 36), va = rd32(s + 12), n = rd32(s + 8);
+        if (!(fl & 0x20000000)) continue;
+        u32 *w = (u32 *)(void *)(m->base + va);
+        for (u32 k = 0; k < n / 4; k++) {
+            u32 in = w[k];
+            bool hit = (in & 0xFFFFFFE0) == 0xAA1203E0 || (in & 0xFFC003E0) == (0x91000000u | 18 << 5) || (in & 0xFFC003E0) == (0xF9400000u | 18 << 5)
+                || (in & 0xFFC003E0) == (0xB9400000u | 18 << 5) || (in & 0xFFC003E0) == (0xF9000000u | 18 << 5) || (in & 0xFFC003E0) == (0xB9000000u | 18 << 5);
+            if (!hit) continue;
+            Patch *np = realloc(g_patch, (g_patch_n + 1) * sizeof *np);
+            if (!np) { snprintf(err, errn, "out of memory"); return false; }
+            g_patch = np;
+            g_patch[g_patch_n++] = (Patch){(u64)(w + k), in};
+            w[k] = 0xD4200000u | 0x1800u << 5;                 /* brk */
+        }
+        u64 lo = ((u64)m->base + va) & ~(pg - 1), hi = ((u64)m->base + va + n + pg - 1) & ~(pg - 1);
+        for (u32 j = 0; j < nsec; j++) { /* one host page cannot hold both code and writable data */
+            const u8 *t = sec + 40 * j;
+            u64 a = (u64)m->base + rd32(t + 12), b = a + rd32(t + 8);
+            if ((rd32(t + 36) & 0x80000000) && a < hi && b > lo) { snprintf(err, errn, "%s keeps code and data too close together for this system's %llu KB pages", m->name, (unsigned long long)(pg >> 10)); return false; }
+        }
+#ifdef __APPLE__
+        sys_icache_invalidate((void *)lo, hi - lo);
+#else
+        __builtin___clear_cache((char *)lo, (char *)hi);
+#endif
+        if (mprotect((void *)lo, hi - lo, PROT_READ | PROT_EXEC)) { snprintf(err, errn, "this system does not allow ARM64 programs to be loaded: %s", strerror(errno)); return false; }
+    }
+    qsort(g_patch, g_patch_n, sizeof *g_patch, by_pc);
+    return true;
+}
+#endif

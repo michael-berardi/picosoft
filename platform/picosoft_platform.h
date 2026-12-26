@@ -1,0 +1,177 @@
+/* PicoSoft platform interface: guest CPU, PE loader, Win32 layer and host surface. */
+#ifndef PICOSOFT_PLATFORM_H
+#define PICOSOFT_PLATFORM_H
+#include <setjmp.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+typedef uint8_t u8;
+typedef uint16_t u16;
+typedef uint32_t u32;
+typedef uint64_t u64;
+typedef int8_t i8;
+typedef int16_t i16;
+typedef int32_t i32;
+typedef int64_t i64;
+
+#define PS_THUNK_BASE 0x7FFE00000000ULL
+#define PS_LIKELY(x) __builtin_expect(!!(x), 1)
+#define PS_UNLIKELY(x) __builtin_expect(!!(x), 0)
+
+/* ---- guest CPU ---- */
+typedef union Xmm {
+    u8 b[16]; u16 w[8]; u32 d[4]; u64 q[2];
+    i8 sb[16]; i16 sw[8]; i32 sd[4]; i64 sq[2];
+    float s[4]; double f[2];
+} __attribute__((aligned(16))) Xmm;
+
+/* An x87 register: a double, plus the exact 80-bit image while a value is only moved. */
+typedef struct X87 { double v; u64 m; u16 e; u8 raw; } X87;
+
+struct Op;
+struct Block;
+/* Where a walk up the stack goes on when it reaches the start of a callback: the registers of the calling code. */
+typedef struct Link { u64 r[16]; Xmm x[10]; const u8 *ctx; } Link;
+typedef struct Frame { jmp_buf jb; u64 top; struct Frame *prev; const Link *link; } Frame;
+
+enum { RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI, R8, R9, R10, R11, R12, R13, R14, R15, RZERO, RGS, RFS, REA };
+
+typedef struct Cpu {
+    u64 r[20];              /* 0-15 general, then zero, GS base, FS base, scratch address */
+    Xmm x[16];
+    u64 cca, ccb, ccr;      /* operands and result of the last flag-setting operation */
+    u32 cck, fl;            /* its kind and size; flags once worked out */
+    u32 mxcsr;
+    u16 fcw, fsw;
+    X87 st[8];
+    u8 top, ftag;
+    bool multi, native;     /* native: ARM64 guest code runs directly */
+    u64 rip;
+    const struct Op *volatile cur;
+    struct Block **tab;
+    struct Op *arena, *arena_at, *arena_end;
+    struct Block *blocks;
+    size_t block_n;
+    u32 gen, epoch;
+    Frame *frame;
+    const Link *link;       /* for the next frame */
+    const u8 *walk;         /* context being unwound while its handler runs */
+    volatile int live;      /* a memory fault now belongs to the guest */
+    u32 fcode; u64 faddr; int fwrite;
+    u8 *teb;
+    u64 stack_lo, stack_hi, stack_map, stack_len;
+    void *altstack;
+    void *thread;           /* the Win32 thread object */
+    void *user;             /* per-thread window state */
+    void *crt;              /* per-thread C library state */
+} Cpu;
+
+typedef u64 (*ApiFn)(Cpu *);
+typedef struct ApiDef { const char *name; ApiFn fn; } ApiDef;
+
+extern _Thread_local Cpu *ps_cpu;
+
+Cpu *ps_cpu_new(u64 stack_size);
+void ps_cpu_free(Cpu *c);
+u64 ps_call(Cpu *c, u64 fn, int n, const u64 *args);
+#define PS_CALL(c, fn, ...) ps_call((c), (fn), sizeof((u64[]){__VA_ARGS__}) / 8, (u64[]){__VA_ARGS__})
+void ps_code_changed(void);
+_Noreturn void ps_throw(Cpu *c, u32 code, u64 addr, int write);
+void ps_signals(void);
+u32 ps_flags(Cpu *c);
+/* Argument n of the running API call (Win64 convention). */
+static inline u64 ps_arg(const Cpu *c, int n) {
+    static const u8 regs[4] = {RCX, RDX, R8, R9};
+    return n < 4 ? c->r[regs[n]] : *(const u64 *)(c->r[RSP] + 8 + 8 * (u64)n);
+}
+
+/* Integer argument n that follows f floating-point arguments (ARM64 counts them apart). */
+static inline u64 ps_iarg(const Cpu *c, int n, int f) { return ps_arg(c, c->native ? n - f : n); }
+
+/* ---- modules ---- */
+typedef struct Module {
+    struct Module *next;
+    char *path;             /* host path; NULL for a built-in module */
+    char name[64];          /* lower-case file name */
+    u8 *base;
+    u64 size, entry, pref;
+    u32 tls_index, exp_rva, exp_size, pdata_rva, pdata_n, rsrc_rva, rsrc_size;
+    u64 tls_dir;
+    u16 machine, subsystem;
+    bool builtin, attached, is_exe;
+    int refs;
+    u64 stack_reserve;
+} Module;
+
+extern Module *ps_modules, *ps_exe;
+Module *ps_load(const char *path, bool exe, char *err, size_t errn);
+Module *ps_load_name(const char *name, char *err, size_t errn);  /* a DLL by Windows name */
+Module *ps_module_at(u64 addr);
+Module *ps_module_named(const char *name);
+void ps_unload(Module *m);
+u64 ps_proc(Module *m, const char *name, u32 ordinal);
+void ps_attach(Cpu *c, u32 reason);
+void ps_tls_thread(Cpu *c);
+void ps_tls_free(Cpu *c);
+bool ps_system_dll(const char *name);
+u64 ps_thunk(const char *name);
+u64 ps_thunk_fn(ApiFn fn);
+u64 ps_data_export(const char *name);   /* variables exported by the C library, or 0 */
+u64 ps_missing_name(const Cpu *c);       /* name of the unimplemented function being called */
+const char *ps_thunk_name(u64 addr);
+extern char ps_not_found[128];        /* the last function that GetProcAddress did not find */
+void ps_run_exe(Cpu *c);
+void ps_native_enter(Cpu *c);
+
+/* ---- exceptions ---- */
+u64 ps_lookup_entry(u64 pc, u64 *base);
+u64 ps_virtual_unwind(u32 type, u64 base, u64 pc, u64 fe, u8 *ctx, u64 *data, u64 *frame);
+void ps_capture(Cpu *c, u8 *ctx);
+_Noreturn void ps_restore(Cpu *c, const u8 *ctx);
+_Noreturn void ps_dispatch(Cpu *c, u8 *rec, u8 *ctx);
+_Noreturn void ps_unwind_ex(Cpu *c, u64 frame, u64 ip, u8 *rec, u64 val);
+extern u64 ps_unhandled_filter;
+extern u64 ps_veh[32];
+extern int ps_veh_n;
+
+/* ---- Win32 layer ---- */
+typedef struct Options {
+    char *exe, *bottle, *self;     /* host paths */
+    char *bottle_name;
+    char *screenshot;
+    char *cmdline;                 /* exact command line given by a parent program */
+    bool guest_env;                /* env is already a complete Windows environment */
+    char **argv; int argc;
+    char **env; int envc;
+    int timeout_ms;
+    bool gui, headless, lf, quiet;
+} Options;
+extern Options ps_opt;
+
+int ps_win32_init(void);
+_Noreturn void ps_exit(u32 code);
+_Noreturn void ps_fatal(u32 code, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+bool ps_is_code(u64 addr);
+void ps_api_table(const ApiDef **begin, const ApiDef **end);
+bool ps_dll_path(const char *name, char *out, size_t n);
+u32 ps_utf16_to_8(const u16 *s, i64 n, char *out, u32 cap);
+u32 ps_utf8_to_16(const char *s, i64 n, u16 *out, u32 cap);
+
+/* ---- host surface (macOS: Cocoa and Core Text; Linux: built-in font) ---- */
+typedef struct PsFont { int height; int weight; bool italic, underline, fixed; char face[64]; } PsFont;
+typedef struct PsBitmap { u32 *px; int w, h, stride; } PsBitmap; /* 0xAARRGGBB; px is the top row, stride in pixels may be negative */
+typedef struct PsClip { int l, t, r, b; } PsClip;
+void ps_text_size(const PsFont *f, const u16 *s, int n, int *w, int *h, int *ascent);
+void ps_text_draw(PsBitmap *bm, const PsFont *f, const u16 *s, int n, int x, int y, u32 color, PsClip clip);
+bool ps_gui_available(void);
+int ps_gui_loop(void);                 /* runs on the host's main thread */
+void ps_gui_open(u64 hwnd, int x, int y, int w, int h, const char *title);
+void ps_gui_close(u64 hwnd);
+void ps_gui_title(u64 hwnd, const char *title);
+void ps_gui_show(u64 hwnd, bool on);
+void ps_gui_blit(u64 hwnd, const u32 *px, int w, int h);
+int ps_gui_message_box(const char *text, const char *title, u32 type);
+/* Called by the surface with user input. */
+void ps_gui_event(u64 hwnd, u32 msg, u64 wp, u64 lp);
+#endif

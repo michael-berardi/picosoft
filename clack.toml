@@ -1,0 +1,15 @@
+[package]
+name = "picosoft"
+version = "0.1.0"
+description = "Runs 64-bit Windows programs on Apple silicon Macs without Wine, a virtual machine or a Windows installation."
+license = "Apache-2.0"
+repository = "https://github.com/michael-berardi/picosoft"
+
+[dependencies]
+
+[build]
+c_flags = ["-Iplatform", "-O2"]
+c_sources = ["platform/picosoft_cpu.c", "platform/picosoft_win32.c"]
+macos_frameworks = ["Cocoa", "CoreText", "CoreFoundation", "Security"]
+macos_c_sources = ["platform/macos/picosoft_gui.m"]
+linux_c_sources = ["platform/linux/picosoft_gui_linux.c"]

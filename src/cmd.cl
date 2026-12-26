@@ -159,6 +159,8 @@ struct State {
     depth: usize, // batch files and calls that this command is in
     args: Vec<String>, // %0 and so on, as written
     file: String, // the batch file, on the host
+    locals: Vec<Local>, // what each `setlocal` of this batch file kept
+    delayed: bool, // setlocal enabledelayedexpansion
 }
 
 fn is_batch(p: &str) -> bool { let l = p.to_lowercase(); l.ends_with(".bat") || l.ends_with(".cmd") }
@@ -220,6 +222,196 @@ fn attempt(ok: bool) -> i32 {
     if ok { return 0; }
     eprintln!("The system cannot find the file specified.");
     1
+}
+
+/// What `setlocal` keeps, for `endlocal` and the end of the batch file.
+struct Local {
+    vars: Vec<(String, String)>,
+    dir: String,
+    delayed: bool,
+}
+
+/// Sets a variable, whatever the case of its name was before. Without a value it is gone.
+fn assign(name: &str, value: &str) {
+    let low = name.to_lowercase();
+    let mut key = name.to_string();
+    for (k, _) in std::env::vars() { if k.to_lowercase() == low { std::env::remove_var(k.as_str()); key = k; } }
+    if !value.is_empty() { std::env::set_var(key.as_str(), value); }
+}
+
+fn restore(l: &Local) {
+    let now: Vec<(String, String)> = std::env::vars().into_iter().collect::<Vec<(String, String)>>();
+    for (k, _) in &now { if !l.vars.iter().any(|(n, _)| n == k) { std::env::remove_var(k.as_str()); } }
+    for (k, v) in &l.vars { if !now.iter().any(|(n, o)| n == k && o == v) { std::env::set_var(k.as_str(), v.as_str()); } }
+    if std::env::set_current_dir(l.dir.as_str()).is_err() { eprintln!("The system cannot find the path specified."); }
+}
+
+/// Whether a line ends with a ^ that joins the next line to it. A remark ends with its line, unless the ^ is in its first word.
+fn continues(line: &str) -> bool {
+    let (word, rest) = first_of(line.trim_start().trim_start_matches('@'));
+    if word.to_lowercase() == "rem" && arguments(rest.as_str()).len() > 1 { return false; }
+    let c: Vec<char> = line.chars().collect();
+    let mut quoted = false;
+    let mut i: usize = 0;
+    while i < c.len() {
+        if c[i] == '"' { quoted = !quoted; }
+        if !quoted && c[i] == '^' { i += 1; if i == c.len() { return true; } }
+        i += 1;
+    }
+    false
+}
+
+/// The numbers cmd gives for what is wrong with `set /a`.
+const NO_OPERAND: i32 = 1073750988;
+const NO_OPERATOR: i32 = 1073750989;
+const NO_PARENTHESIS: i32 = 1073750990;
+const NO_NUMBER: i32 = 1073750991;
+const TOO_LARGE: i32 = 1073750992;
+const BY_ZERO: i32 = 1073750993;
+
+fn wrong_sum(code: i32) -> &'static str {
+    match code {
+        NO_OPERAND => "Missing operand.",
+        NO_OPERATOR => "Missing operator.",
+        NO_PARENTHESIS => "Unbalanced parenthesis.",
+        NO_NUMBER => "Invalid number.  Numeric constants are either decimal (17),\r\nhexadecimal (0x11), or octal (021).",
+        TOO_LARGE => "Invalid number.  Numbers are limited to 32-bits of precision.",
+        _ => "Divide by zero error.",
+    }
+}
+
+/// A decimal, 0x or octal number. A variable may have more after its number, or no number at all, which is 0.
+fn number(text: &str, strict: bool) -> Result<i64, i32> {
+    let low = text.to_lowercase();
+    let (digits, base) = if low.starts_with("0x") { (low[2..].to_string(), 16) } else if low.starts_with("0") && low.len() > 1 { (low[1..].to_string(), 8) } else { (low.clone(), 10) };
+    let mut n: i64 = 0;
+    let mut some = false;
+    for c in digits.chars() {
+        let Some(d) = c.to_digit(base as u32) else { if strict { return Err(NO_NUMBER); } break; };
+        some = true;
+        n = n * base + d as i64;
+        if n > 2147483647 { return Err(TOO_LARGE); }
+    }
+    if strict && !some { return Err(NO_NUMBER); }
+    Ok(n)
+}
+
+fn wrap(n: i64) -> i64 {
+    let low = n & 4294967295;
+    if low > 2147483647 { low - 4294967296 } else { low }
+}
+
+fn compute(op: &str, a: i64, b: i64) -> Result<i64, i32> {
+    if (op == "/" || op == "%") && b == 0 { return Err(BY_ZERO); }
+    let far = b < 0 || b > 31;
+    Ok(wrap(match op {
+        "*" => a * b,
+        "/" => a / b,
+        "%" => a % b,
+        "+" => a + b,
+        "-" => a - b,
+        "<<" => if far { 0 } else { a << b },
+        ">>" => if far { if a < 0 { -1 } else { 0 } } else { a >> b },
+        "&" => a & b,
+        "^" => a ^ b,
+        _ => a | b,
+    }))
+}
+
+/// The arithmetic of `set /a`: 32-bit whole numbers.
+struct Arithmetic {
+    c: Vec<char>,
+    at: usize,
+    code: i32,
+    drive: String,
+}
+
+impl Arithmetic {
+    fn peek(&mut self) -> char {
+        while self.at < self.c.len() && self.c[self.at].is_whitespace() { self.at += 1; }
+        self.ahead(0)
+    }
+
+    fn ahead(&self, n: usize) -> char { if self.at + n < self.c.len() { self.c[self.at + n] } else { '\0' } }
+
+    /// The operator that is next, without passing it.
+    fn operator(&mut self) -> String {
+        let ch = self.peek();
+        if (ch == '<' || ch == '>') && self.ahead(1) == ch { return format!("{}{}", ch, ch); }
+        if "*/%+-&^|".contains(ch) { return ch.to_string(); }
+        String::new()
+    }
+
+    fn word(&mut self) -> String {
+        let mut out = String::new();
+        self.peek();
+        while self.at < self.c.len() && !self.c[self.at].is_whitespace() && !"()!~*/%+-<>&^|=,".contains(self.c[self.at]) { out.push(self.c[self.at]); self.at += 1; }
+        out
+    }
+
+    fn value(&self, name: &str) -> Result<i64, i32> {
+        let text = variable(name, self.code, self.drive.as_str()).unwrap_or(String::new()).trim().to_string();
+        match text.strip_prefix("-") { Some(t) => Ok(-number(t, false)?), None => number(text.trim_start_matches('+'), false) }
+    }
+
+    fn all(&mut self) -> Result<i64, i32> {
+        let mut n = self.expression()?;
+        while self.peek() == ',' { self.at += 1; n = self.expression()?; }
+        let ch = self.peek();
+        if ch == ')' { return Err(NO_PARENTHESIS); }
+        if self.at < self.c.len() { return Err(NO_OPERATOR); }
+        Ok(n)
+    }
+
+    /// An assignment, or a sum.
+    fn expression(&mut self) -> Result<i64, i32> {
+        self.peek();
+        let from = self.at;
+        let name = self.word();
+        if !name.is_empty() && !name.starts_with(|c: char| c.is_ascii_digit()) {
+            let op = self.operator();
+            if self.ahead(op.len()) == '=' {
+                self.at += op.len() + 1;
+                let right = self.expression()?;
+                let n = if op.is_empty() { right } else { compute(op.as_str(), self.value(name.as_str())?, right)? };
+                assign(name.as_str(), format!("{}", n).as_str());
+                return Ok(n);
+            }
+        }
+        self.at = from;
+        self.binary(0)
+    }
+
+    fn binary(&mut self, least: i32) -> Result<i64, i32> {
+        let mut a = self.unary()?;
+        loop {
+            let op = self.operator();
+            let rank = match op.as_str() { "" => -1, "|" => 0, "^" => 1, "&" => 2, "<<" | ">>" => 3, "+" | "-" => 4, _ => 5 };
+            if rank < least { return Ok(a); }
+            self.at += op.len();
+            let b = self.binary(rank + 1)?;
+            a = compute(op.as_str(), a, b)?;
+        }
+    }
+
+    fn unary(&mut self) -> Result<i64, i32> {
+        let ch = self.peek();
+        if ch == '-' || ch == '+' || ch == '~' || ch == '!' {
+            self.at += 1;
+            let n = self.unary()?;
+            return Ok(match ch { '-' => wrap(-n), '~' => -n - 1, '!' => if n == 0 { 1 } else { 0 }, _ => n });
+        }
+        if ch == '(' {
+            self.at += 1;
+            let n = self.expression()?;
+            if self.peek() != ')' { return Err(NO_PARENTHESIS); }
+            self.at += 1;
+            return Ok(n);
+        }
+        let w = self.word();
+        if w.is_empty() { return Err(NO_OPERAND); }
+        if w.starts_with(|c: char| c.is_ascii_digit()) { number(w.as_str(), true) } else { self.value(w.as_str()) }
+    }
 }
 
 impl Shell {
@@ -340,7 +532,7 @@ impl Shell {
         if st.depth >= 64 { eprintln!("picosoft: batch files call each other too deeply"); st.next = END_ALL; return 1; }
         let text = match std::fs::read_to_string(file) { Ok(t) => t, Err(e) => { eprintln!("picosoft: cannot read {}: {}", file, e); return 1; } };
         let lines: Vec<String> = text.trim_start_matches('\u{feff}').split('\n').map(|l| l.trim_end_matches('\r').to_string()).collect::<Vec<String>>();
-        let mut own = State { code: st.code, last: st.last, next: ON, label: label.to_string(), echo: st.echo, depth: st.depth + 1, args: args, file: file.to_string() };
+        let mut own = State { code: st.code, last: st.last, next: ON, label: label.to_string(), echo: st.echo, depth: st.depth + 1, args: args, file: file.to_string(), locals: Vec::new(), delayed: st.delayed };
         if !label.is_empty() { own.next = JUMP; }
         let mut at: usize = 0;
         loop {
@@ -356,11 +548,21 @@ impl Shell {
             let line = lines[at].trim_start().to_string();
             at += 1;
             if line.is_empty() || line.starts_with(":") { continue; }
-            let line = self.fill(line.as_str(), &own);
+            let mut line = self.fill(line.as_str(), &own);
+            while continues(line.as_str()) {
+                line = line[..line.len() - 1].to_string();
+                if at >= lines.len() { break; }
+                let more = self.fill(lines[at].as_str(), &own);
+                at += 1;
+                // The ^ also takes the meaning from the first character of the next line.
+                if more.starts_with(|c: char| "&|<>^".contains(c)) { line.push('^'); }
+                line.push_str(more.as_str());
+            }
             if own.echo && !line.starts_with("@") { print!("\r\n{}>{}\r\n", here(self.drive.as_str()), line); }
             self.line(line.trim_start_matches('@'), &mut own);
             if own.next == END_BATCH || own.next == END_ALL { break; }
         }
+        if !own.locals.is_empty() { restore(&own.locals[0]); }
         st.echo = own.echo;
         if own.next == END_ALL { st.next = END_ALL; }
         own.code
@@ -370,6 +572,8 @@ impl Shell {
     fn line(&self, text: &str, st: &mut State) {
         let (word, _) = first_of(text);
         if word.to_lowercase() == "if" { self.condition(text, st); return; }
+        // Nothing in a remark is a command.
+        if word.to_lowercase() == "rem" { st.last = 0; return; }
         let steps = match parse(text) { Ok(s) => s, Err(e) => { self.stop(e.as_str(), st); return; } };
         for s in &steps {
             if (s.join == "&&" && st.last != 0) || (s.join == "||" && st.last == 0) { continue; }
@@ -385,6 +589,7 @@ impl Shell {
     }
 
     fn condition(&self, text: &str, st: &mut State) {
+        if self.delays(text, st) { return; }
         let (_, mut rest) = first_of(text);
         let (mut not, mut fold) = (false, false);
         loop {
@@ -410,6 +615,61 @@ impl Shell {
         if is != not { self.line(body.trim_start_matches('@'), st); }
     }
 
+    /// `set`: gives, takes away or shows variables, or computes with /a. None: this shell cannot do it.
+    fn set(&self, s: &Step, st: &mut State) -> Option<i32> {
+        let mut text = first_of(s.raw.as_str()).1;
+        let kind = text.to_lowercase();
+        if kind.starts_with("/p") { self.stop("`set /p` is not supported by the built-in command shell", st); return None; }
+        if kind.starts_with("/a") {
+            let mut sum = Arithmetic { c: text[2..].replace("\"", "").chars().collect(), at: 0, code: st.code, drive: self.drive.clone() };
+            return match sum.all() {
+                // Only a command that is not in a batch file shows the result.
+                Ok(n) => Some(if st.depth == 0 { say(s, format!("{}", n), self.drive.as_str()) } else { 0 }),
+                Err(code) => { eprintln!("{}\r", wrong_sum(code)); Some(code) }
+            };
+        }
+        // Quotation marks around it all are not part of it, nor is what follows them.
+        if text.starts_with("\"") {
+            text = text[1..].to_string();
+            if let Some(end) = text.rfind('"') { text = text[..end].to_string(); }
+            text = text.trim_start().to_string();
+        }
+        if text.starts_with("=") || text.starts_with("/") { eprintln!("The syntax of the command is incorrect.\r"); return Some(1); }
+        if let Some((k, v)) = text.split_once('=') { assign(k, v); return Some(0); }
+        let start = text.trim_end().to_lowercase();
+        let mut lines: Vec<String> = Vec::new();
+        for (k, v) in std::env::vars() { if !k.starts_with("PICOSOFT_") && k.to_lowercase().starts_with(start.as_str()) { lines.push(format!("{}={}\r\n", k, v)); } }
+        if lines.is_empty() && !start.is_empty() { eprintln!("Environment variable {} not defined\r", text.trim_end()); return Some(1); }
+        lines.sort();
+        Some(say(s, lines.join(""), self.drive.as_str()))
+    }
+
+    /// `setlocal`: the variables and the folder go back at `endlocal` or at the end of the batch file. Nothing outside one.
+    fn local(&self, options: &Vec<String>, st: &mut State) -> Option<i32> {
+        if st.depth == 0 { return Some(0); }
+        let mut delayed = st.delayed;
+        for o in options {
+            match o.to_lowercase().as_str() {
+                "enabledelayedexpansion" => { delayed = true; }
+                "disabledelayedexpansion" => { delayed = false; }
+                "enableextensions" => {}
+                "disableextensions" => { self.stop("`setlocal disableextensions` is not supported by the built-in command shell", st); return None; }
+                _ => { eprintln!("The syntax of the command is incorrect.\r"); return Some(1); }
+            }
+        }
+        let dir = match std::env::current_dir() { Ok(d) => d.to_string_lossy().to_string(), Err(e) => { self.stop(format!("cannot read the current folder: {}", e).as_str(), st); return None; } };
+        st.locals.push(Local { vars: std::env::vars().into_iter().collect::<Vec<(String, String)>>(), dir: dir, delayed: st.delayed });
+        st.delayed = delayed;
+        Some(0)
+    }
+
+    /// !NAME! after `setlocal enabledelayedexpansion`: stops, as the text would be used unchanged.
+    fn delays(&self, text: &str, st: &mut State) -> bool {
+        if !st.delayed || !text.contains("!") { return false; }
+        self.stop("delayed expansion (!NAME!) is not supported by the built-in command shell", st);
+        true
+    }
+
     /// Runs one command. False: nothing after it on its line runs.
     fn one(&self, s: &Step, st: &mut State) -> bool {
         if s.words.is_empty() { return true; }
@@ -419,6 +679,7 @@ impl Shell {
             return false;
         }
         if name == "if" { self.condition(s.raw.trim_start(), st); return st.next == ON; }
+        if self.delays(format!("{}{}{}{}", s.raw, s.out, s.input, s.err).as_str(), st) { return false; }
         let rest: Vec<String> = s.words[1..].to_vec();
         let files: Vec<String> = rest.iter().filter(|w| !(w.starts_with("/") && w.len() <= 3)).cloned().collect::<Vec<String>>();
         let after = s.raw.trim_start().split_once(' ').map(|(_, r)| r.to_string()).unwrap_or(String::new());
@@ -452,24 +713,17 @@ impl Shell {
             "echo" => say(s, format!("{}\r\n", after), self.drive.as_str()),
             "echo." => say(s, "\r\n".to_string(), self.drive.as_str()),
             "ver" => say(s, "\r\nMicrosoft Windows [Version 10.0.19045]\r\n".to_string(), self.drive.as_str()),
-            "rem" | "cls" | "chcp" | "title" | "color" | "setlocal" | "endlocal" => 0,
-            "set" => {
-                if let Some((k, v)) = after.split_once('=') {
-                    std::env::set_var(k.trim(), v);
-                    0
-                } else {
-                    let mut out = String::new();
-                    for (k, v) in std::env::vars() { if !k.starts_with("PICOSOFT_") { out.push_str(format!("{}={}\r\n", k, v).as_str()); } }
-                    say(s, out, self.drive.as_str())
-                }
-            }
+            "rem" | "cls" | "chcp" | "title" | "color" => 0,
+            "setlocal" => match self.local(&rest, st) { Some(code) => code, None => { return false; } },
+            "endlocal" => { if let Some(l) = st.locals.pop() { restore(&l); st.delayed = l.delayed; } 0 }
+            "set" => match self.set(s, st) { Some(code) => code, None => { return false; } },
             "cd" | "chdir" => {
                 if has(1) { attempt(std::env::set_current_dir(self.host(files[0].as_str()).as_str()).is_ok()) }
                 else { say(s, format!("{}\r\n", here(self.drive.as_str())), self.drive.as_str()) }
             }
             "type" => {
                 if !has(1) { attempt(false) } else {
-                    match std::fs::read_to_string(self.host(files[0].as_str()).as_str()) { Ok(t) => say(s, t, self.drive.as_str()), Err(_) => attempt(false) }
+                    match std::fs::read_to_string(self.device(files[0].as_str()).as_str()) { Ok(t) => say(s, t, self.drive.as_str()), Err(_) => attempt(false) }
                 }
             }
             "mklink" if rest.len() == 3 && rest[0].to_lowercase() == "/j" => {
@@ -553,7 +807,7 @@ pub fn run(line: &str, bottle: &str, me: &str) -> i32 {
     };
     let text = unquote(text.as_str(), s, |p| shell.find(p).is_some());
     let text = expand(text.as_str(), false, |n| variable(n, 0, shell.drive.as_str()));
-    let mut st = State { code: 0, last: 0, next: ON, label: String::new(), echo: true, depth: 0, args: vec![String::new()], file: String::new() };
+    let mut st = State { code: 0, last: 0, next: ON, label: String::new(), echo: true, depth: 0, args: vec![String::new()], file: String::new(), locals: Vec::new(), delayed: false };
     shell.line(text.as_str(), &mut st);
     let _ = std::io::stdout().flush();
     if st.next == ON { st.last } else { st.code }
@@ -597,4 +851,66 @@ fn reads_the_line_of_cmd() {
     assert_eq!(arguments("one \"two & three\",x").join("|"), "one|\"two & three\"|x".to_string());
     let s = parse("echo a^&b 1>&2 & x.exe 2>nul").unwrap();
     assert!(s[0].to_err && s[0].raw.trim() == "echo a&b" && s[1].err == "nul");
+}
+
+#[test]
+fn computes_like_set_a() {
+    let sum = |t: &str| Arithmetic { c: t.chars().collect(), at: 0, code: 7, drive: "/".to_string() }.all();
+    for (t, n) in [("1+2", 3), ("2+3*4", 14), ("(2+3)*4", 20), ("10-3-2", 5), ("-7/2", -3), ("-7%3", -1), ("1<<4|3", 19), ("-8>>1", -4), ("6&3^1", 3), ("~0", -1), ("!5+!0", 1), ("0x1F + 010", 39), ("2147483647+1", -2147483648), ("errorlevel*2", 14), ("PS_SUM_NONE+1", 1), ("1,2", 2)].iter() {
+        assert_eq!(sum(*t), Ok(*n as i64));
+    }
+    assert_eq!(sum("PS_SUM_A=PS_SUM_B=5, PS_SUM_A+=2, PS_SUM_B<<=1, PS_SUM_A*PS_SUM_B"), Ok(70));
+    assert_eq!(std::env::var("PS_SUM_A").unwrap(), "7".to_string());
+    for (t, code) in [("1/0", BY_ZERO), ("1+", NO_OPERAND), ("", NO_OPERAND), ("1 2", NO_OPERATOR), ("(1", NO_PARENTHESIS), ("1)", NO_PARENTHESIS), ("08", NO_NUMBER), ("5x", NO_NUMBER), ("2147483648", TOO_LARGE), ("3=4", NO_OPERATOR)].iter() {
+        assert_eq!(sum(*t), Err(*code));
+    }
+}
+
+#[test]
+fn joins_lines_at_a_caret() {
+    assert!(continues("echo a ^") && continues("rem^") && continues("echo \"a\" ^^^"));
+    assert!(!continues("echo a ^^") && !continues("echo \"a ^") && !continues("rem a b ^") && !continues("echo a ^ "));
+}
+
+/// Runs a batch file in a folder of its own: its code, what it wrote to out.txt, and whether it ended everything.
+fn tried(name: &str, text: &str) -> (i32, String, bool) {
+    let dir = format!("{}/picosoft-cmd-{}-{}", std::env::temp_dir().to_string_lossy().trim_end_matches('/'), std::process::id(), name);
+    let _ = std::fs::remove_dir_all(dir.as_str());
+    std::fs::create_dir_all(dir.as_str()).unwrap();
+    let file = format!("{}/t.bat", dir);
+    std::fs::write(file.as_str(), text.replace("OUT", format!("\"{}/out.txt\"", dir).as_str()).replace("DIR", dir.as_str()).replace("\n", "\r\n").as_str()).unwrap();
+    let shell = Shell { drive: dir.clone(), bottle: dir.clone(), me: String::new() };
+    let mut st = State { code: 0, last: 0, next: ON, label: String::new(), echo: false, depth: 0, args: vec![String::new()], file: String::new(), locals: Vec::new(), delayed: false };
+    let code = shell.batch(file.as_str(), vec!["t.bat".to_string()], "", &mut st);
+    let out = std::fs::read_to_string(format!("{}/out.txt", dir).as_str()).unwrap_or("none".to_string());
+    let _ = std::fs::remove_dir_all(dir.as_str());
+    (code, out.replace("\r\n", "|"), st.next == END_ALL)
+}
+
+#[test]
+fn batch_files_set_variables() {
+    let (code, out, _) = tried("set", "set \"PS_T_A=b c\" ignored\nset PS_T_Q=\"q r\"\necho [%PS_T_A%] %PS_T_Q%>OUT\nset ps_t_a=d\necho %PS_T_A%>>OUT\nset PS_T_A>>OUT\nset PS_T_A=\nif not defined PS_T_A echo gone>>OUT\nset \"PS_T_Q=\"\necho [%PS_T_Q%]>>OUT\nset /a PS_T_N=1+2\nset /a \"PS_T_N<<=2\"\necho %PS_T_N%>>OUT\nset PS_T_A || echo no>>OUT\nset /a 1/0 || echo zero>>OUT\n");
+    assert_eq!(out, "[b c] \"q r\"|d|PS_T_A=d|gone|[]|12|no|zero|".to_string());
+    assert_eq!(code, BY_ZERO);
+}
+
+#[test]
+fn batch_files_keep_setlocal_to_themselves() {
+    let (code, out, _) = tried("local", "set PS_L=1\ncall :sub\necho %PS_L% %PS_L_NEW%.>>OUT\nsetlocal\nset PS_L=3\nendlocal\nendlocal\necho %PS_L%.>>OUT\nmkdir DIR/in\nsetlocal enableextensions\ncd DIR/in\nendlocal\nif not exist DIR/in/x cd>>OUT\nexit /b 4\n:sub\nsetlocal\nset PS_L=2\nset PS_L_NEW=x\necho %PS_L%.>>OUT\nexit /b 0\n");
+    assert_eq!(code, 4);
+    assert!(out.starts_with("2.|1 .|1.|") && !out.contains("\\in|"));
+    let (code, out, ended) = tried("delayed", "setlocal enabledelayedexpansion\necho a>OUT\necho !PS_L!>>OUT\necho never>>OUT\n");
+    assert!(code == 1 && ended && out == "a|");
+    let (code, out, ended) = tried("ask", "echo a>OUT\nset /p PS_L=name?\necho never>>OUT\n");
+    assert!(code == 1 && ended && out == "a|");
+}
+
+#[test]
+fn batch_files_join_lines_and_read_nul() {
+    let (code, out, _) = tried("join", "echo one ^\n  two ^\n& three>OUT\nrem a | b \" ^\necho four>>OUT\nif 1==1 ^\necho five>>OUT\n");
+    assert!(code == 0 && out == "one   two & three|four|five|");
+    let (code, out, _) = tried("nul", "echo x>OUT\ntype nul > OUT\n");
+    assert!(code == 0 && out.is_empty());
+    let (code, out, _) = tried("nul2", "type NUL >OUT && echo y>>OUT\n");
+    assert!(code == 0 && out == "y|");
 }

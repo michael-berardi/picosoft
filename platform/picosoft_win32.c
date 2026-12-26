@@ -5424,8 +5424,8 @@ typedef struct Http {
     struct Http *up;
     u64 h, cb, ctx;
     u32 mask;
-    bool async, worker, busy;                               /* worker, busy and the next operation under mu */
-    atomic_bool closed;
+    bool async, worker, busy;                               /* worker, busy, the next operation and what a send uses under mu */
+    atomic_bool closed;                                     /* set under mu: nothing begins after it */
     pthread_mutex_t mu;
     pthread_cond_t cv;
     int op; u64 op_buf; u32 op_n;
@@ -5615,7 +5615,9 @@ API(WinHttpAddRequestHeaders) {
     if (!s) return fail(c, E_PARAM);
     Http *t = http(c, A(0), 3);
     if (!t) return 0;
-    u32 e = http_hdr(t, s, U(3));
+    pthread_mutex_lock(&t->mu);
+    u32 e = atomic_load(&t->closed) ? E_HANDLE : t->busy ? 12019 : http_hdr(t, s, U(3)); /* a send reads them */
+    pthread_mutex_unlock(&t->mu);
     http_drop(t);
     return e ? fail(c, e) : 1;
 }
@@ -5858,10 +5860,10 @@ static u64 http_worker(Cpu *c) { /* the thread of an asynchronous request */
     http_bye(c, t);
     return 0;
 }
-static u64 http_run(Cpu *c, Http *t, int op, u64 buf, u32 n, u64 out) { /* lets go of `t` */
+static u64 http_begin(Cpu *c, Http *t, int op, u64 buf, u32 n, u64 out) { /* with mu held; lets go of it and of `t` */
     u32 e = 0, did = 0;
-    pthread_mutex_lock(&t->mu);
-    if (t->busy || (op == H_SEND ? false : op == H_WRITE || op == H_RECEIVE ? !t->sent : !t->got)) e = 12019;
+    if (atomic_load(&t->closed)) e = E_HANDLE;              /* since http() found it */
+    else if (t->busy || (op == H_SEND ? false : op == H_WRITE || op == H_RECEIVE ? !t->sent : !t->got)) e = 12019;
     else if (op == H_WRITE && n > t->total - t->pos) e = E_PARAM;
     else if (t->async && !t->worker) {
         u64 h = thread_start(c, 0, ps_thunk_fn(http_worker), (u64)t, 0, NULL);
@@ -5876,12 +5878,15 @@ static u64 http_run(Cpu *c, Http *t, int op, u64 buf, u32 n, u64 out) { /* lets 
         e = http_do(c, t, op, buf, n, &did);
         pthread_mutex_lock(&t->mu);
         t->busy = false;
+        bool closed = atomic_load(&t->closed);
         pthread_mutex_unlock(&t->mu);
+        if (closed) http_bye(c, t);                         /* closed meanwhile, by a callback or another thread */
         if (!e && out) memcpy((void *)out, &did, 4);
     }
     http_drop(t);
     return e ? fail(c, e) : 1;
 }
+static u64 http_run(Cpu *c, Http *t, int op, u64 buf, u32 n, u64 out) { pthread_mutex_lock(&t->mu); return http_begin(c, t, op, buf, n, out); }
 API(WinHttpSendRequest) {
     char *s = A(1) ? str_n(c, true, A(1), I(2) == -1 ? -1 : (i64)U(2)) : NULL;
     u64 data = A(3), ctx = A(6);
@@ -5889,7 +5894,8 @@ API(WinHttpSendRequest) {
     Http *t = http(c, A(0), 3);
     if (!t) return 0;
     pthread_mutex_lock(&t->mu);
-    if (t->busy) e = 12019;
+    if (atomic_load(&t->closed)) e = E_HANDLE;
+    else if (t->busy) e = 12019;
     else if (s) e = http_hdr(t, s, 0x20000000);
     if (!e && hdr_find(t->hdr, "Transfer-Encoding", 17)) e = E_UNSUP; /* chunks that the program frames itself */
     if (!e) {
@@ -5897,10 +5903,11 @@ API(WinHttpSendRequest) {
         out_text(&t->opt, (char *)data, n);
         t->total = total > n ? total : n;
         if (ctx) t->ctx = ctx;
+        return http_begin(c, t, H_SEND, 0, 0, 0);           /* still under mu, so that no other send or close comes between */
     }
     pthread_mutex_unlock(&t->mu);
-    if (e) { http_drop(t); return fail(c, e); }
-    return http_run(c, t, H_SEND, 0, 0, 0);
+    http_drop(t);
+    return fail(c, e);
 }
 API(WinHttpWriteData) { Http *t = http(c, A(0), 3); return t ? http_run(c, t, H_WRITE, A(1), U(2), A(3)) : 0; }
 API(WinHttpReceiveResponse) { Http *t = http(c, A(0), 3); return t ? http_run(c, t, H_RECEIVE, 0, 0, 0) : 0; }
@@ -6003,11 +6010,11 @@ API(WinHttpCloseHandle) {
     Http *t = http(c, A(0), 0);
     if (!t) return 0;
     pthread_mutex_lock(&t->mu);
-    bool first = !atomic_exchange(&t->closed, true), worker = t->worker;
+    bool first = !atomic_exchange(&t->closed, true), later = t->worker || t->busy;
     pthread_cond_signal(&t->cv);
     pthread_mutex_unlock(&t->mu);
     if (t->m) g_curl.mwake(t->m);
-    if (first && !worker) http_bye(c, t);                   /* else the worker does, after its last callback */
+    if (first && !later) http_bye(c, t);                    /* else the worker or the call under way does, after its last callback */
     http_drop(t);
     return first ? 1 : fail(c, E_HANDLE);
 }

@@ -270,6 +270,78 @@ static void chained(HINTERNET c) {
     for (int i = 0; i < 8; i++) CHECK(t[i].n == 2 && !memcmp(t[i].b, "ok", 2));
 }
 
+/* ---- closed by one thread or callback while another call begins or runs ---- */
+enum { ROUNDS = 400 };
+typedef struct { HANDLE closed; volatile LONG closing, after, ends; HINTERNET shut; } Race;
+static void CALLBACK racing(HINTERNET h, DWORD_PTR of, DWORD what, void *info, DWORD n) {
+    Race *t = (Race *)of;
+    (void)info; (void)n;
+    if (!t) return;
+    if (what == WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING) { InterlockedIncrement(&t->closing); SetEvent(t->closed); return; }
+    if (t->closing) InterlockedIncrement(&t->after);
+    if (what == WINHTTP_CALLBACK_STATUS_REQUEST_ERROR || what == WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE) InterlockedIncrement(&t->ends);
+    if (what == WINHTTP_CALLBACK_STATUS_SENDING_REQUEST && t->shut == h) { t->shut = NULL; CHECK(WinHttpCloseHandle(h)); }
+}
+static HINTERNET volatile target;
+static volatile LONG round_, shut_;
+static DWORD WINAPI closer(void *p) {
+    (void)p;
+    for (LONG i = 1; i <= ROUNDS; i++) {
+        while (round_ < i) YieldProcessor();
+        for (volatile int k = 0; k < i % 50 * 40; k++) {}
+        CHECK(WinHttpCloseHandle(target));
+        InterlockedExchange(&shut_, i);
+    }
+    return 0;
+}
+static HINTERNET ask_race(HINTERNET c, Race *t) {
+    HINTERNET r = ask(c, L"GET", L"/early");
+    t->closed = CreateEventW(NULL, TRUE, FALSE, NULL);
+    CHECK(WinHttpSetOption(r, WINHTTP_OPTION_CONTEXT_VALUE, &t, sizeof t));
+    return r;
+}
+static void raced(void) {
+    static Race t[ROUNDS], one;
+    static BOOL sent[ROUNDS];
+    HINTERNET s = WinHttpOpen(L"x", WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, 0);
+    CHECK(WinHttpSetStatusCallback(s, racing, WINHTTP_CALLBACK_FLAG_ALL_NOTIFICATIONS, 0) == NULL);
+    HINTERNET c = WinHttpConnect(s, L"127.0.0.1", port, 0), r = ask_race(c, &one);
+    one.shut = r; /* a call that waits, closed from its own callback */
+    WinHttpSendRequest(r, NULL, 0, NULL, 0, 0, 0);
+    CHECK(WaitForSingleObject(one.closed, 5000) == WAIT_OBJECT_0 && one.closing == 1 && !one.after);
+    FAILS(WinHttpCloseHandle(r), ERROR_INVALID_HANDLE);
+    WinHttpCloseHandle(c);
+    WinHttpCloseHandle(s);
+
+    s = WinHttpOpen(L"x", WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, WINHTTP_FLAG_ASYNC);
+    CHECK(WinHttpSetStatusCallback(s, racing, WINHTTP_CALLBACK_FLAG_ALL_NOTIFICATIONS, 0) == NULL);
+    c = WinHttpConnect(s, L"127.0.0.1", port, 0);
+    HANDLE other = CreateThread(NULL, 0, closer, NULL, 0, NULL);
+    int bad = 0, begun = 0;
+    for (LONG i = 0; i < ROUNDS; i++) {
+        target = ask_race(c, &t[i]);
+        HINTERNET mine = target;
+        InterlockedExchange(&round_, i + 1);
+        SetLastError(0);
+        sent[i] = WinHttpSendRequest(mine, L"X-One: 1\r\nX-Two: 2\r\nX-Three: 3", (DWORD)-1, NULL, 0, 0, 0);
+        if (!sent[i] && GetLastError() != ERROR_INVALID_HANDLE) bad++;
+        while (shut_ <= i) YieldProcessor();
+        if (WaitForSingleObject(t[i].closed, 5000) != WAIT_OBJECT_0) bad++;
+    }
+    CHECK(WaitForSingleObject(other, 5000) == WAIT_OBJECT_0);
+    CloseHandle(other);
+    Sleep(200);
+    for (int i = 0; i < ROUNDS; i++) { /* one end for each send that began, then the closing, then nothing */
+        begun += sent[i];
+        if (t[i].closing != 1 || t[i].after || t[i].ends != (sent[i] ? 1 : 0)) bad++;
+        CloseHandle(t[i].closed);
+    }
+    CHECK(!bad);
+    printf("raced: %d of %d sends began before the close, %d bad\n", begun, ROUNDS, bad);
+    WinHttpCloseHandle(c);
+    WinHttpCloseHandle(s);
+}
+
 int main(void) {
     WSADATA w;
     CHECK(!WSAStartup(MAKEWORD(2, 2), &w));
@@ -299,6 +371,7 @@ int main(void) {
     WinHttpCloseHandle(h);
     CHECK(gone == 6);
     CHECK(WinHttpSetStatusCallback(h, told, 0, 0) == WINHTTP_INVALID_STATUS_CALLBACK);
+    raced();
     SetEvent(over);
     puts(failed ? "http: FAILED" : "http: ok");
     return failed != 0;

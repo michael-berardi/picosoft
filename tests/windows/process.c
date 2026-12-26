@@ -61,6 +61,11 @@ int main(int argc, char **argv) {
     put("ps a.bat", "@echo off\r\necho first %1\r\necho second \"%~2\" 100%%\r\nif \"%3\"==\"go\" goto there\r\necho not here\r\n:there\r\n"
         "call :sub \"x y\" z\r\necho back %errorlevel% %~n0\r\nshift\r\necho %1\r\nif not exist no_such echo gone\r\ncall ps_b.cmd in\r\necho %errorlevel%\r\n"
         "if errorlevel 9 exit /b 300\r\necho never\r\n:sub\r\necho sub %*\r\nexit /b 4\r\n");
+    CHECK(GetFileAttributesA("C:\\windows\\system32\\cmd.exe") != INVALID_FILE_ATTRIBUTES);
+    CHECK(CreateDirectoryA("ps_target", NULL));
+    CHECK(start(NULL, "cmd.exe /c mklink /J ps_link ps_target", NULL, 0) == 0);
+    CHECK(GetFileAttributesA("ps_link") & FILE_ATTRIBUTE_REPARSE_POINT);
+    CHECK(RemoveDirectoryA("ps_link") && RemoveDirectoryA("ps_target"));
     put("ps_b.cmd", "@echo b %1& exit /b 9\r\n");
     static const char want[] = "first one\r\nsecond \"two & three\" 100%\r\nsub \"x y\" z\r\nback 4 ps a\r\n\"two & three\"\r\ngone\r\nb in\r\n9\r\n";
     CHECK(start("ps a.bat", "\"ps a.bat\" one \"two & three\" go", NULL, 0) == 300 && !strcmp(got, want));

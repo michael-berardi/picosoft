@@ -472,6 +472,14 @@ impl Shell {
                     match std::fs::read_to_string(self.host(files[0].as_str()).as_str()) { Ok(t) => say(s, t, self.drive.as_str()), Err(_) => attempt(false) }
                 }
             }
+            "mklink" if rest.len() == 3 && rest[0].to_lowercase() == "/j" => {
+                let link = self.host(rest[1].as_str());
+                let target = self.host(rest[2].as_str());
+                match crate::paths::absolute(target.as_str()) {
+                    Ok(path) => attempt(std::os::unix::fs::symlink(path.as_str(), link.as_str()).is_ok()),
+                    Err(_) => attempt(false),
+                }
+            }
             "mkdir" | "md" => attempt(has(1) && std::fs::create_dir_all(self.host(files[0].as_str()).as_str()).is_ok()),
             "rmdir" | "rd" => attempt(has(1) && std::fs::remove_dir(self.host(files[0].as_str()).as_str()).is_ok()),
             "del" | "erase" => attempt(has(1) && files.iter().all(|f| std::fs::remove_file(self.host(f.as_str()).as_str()).is_ok())),

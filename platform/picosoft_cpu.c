@@ -23,6 +23,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -335,6 +336,25 @@ static void f_xadd(Cpu *c, const Op *o) {
     if (!o->mem) setr(c, o->rm, o->sz, v + b);
     alu(c, 0, v, b, o->sz);
 }
+/* GCC hands the 16-byte builtin to libatomic, a library that a plain Linux toolchain does not link. */
+static bool cas16(u64 a, u128 *old, u128 nw) {
+#if defined(__APPLE__)
+    return __atomic_compare_exchange_n((u128 *)a, old, nw, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+#elif defined(__aarch64__)
+    u64 wl = (u64)*old, wh = (u64)(*old >> 64), nl = (u64)nw, nh = (u64)(nw >> 64), lo, hi, sl, sh;
+    u32 busy;
+    __asm__ volatile("1: ldaxp %0, %1, [%5]\n\tcmp %0, %6\n\tccmp %1, %7, #0, eq\n\tcsel %2, %8, %0, eq\n\tcsel %3, %9, %1, eq\n\tstlxp %w4, %2, %3, [%5]\n\tcbnz %w4, 1b"
+                     : "=&r"(lo), "=&r"(hi), "=&r"(sl), "=&r"(sh), "=&r"(busy) : "r"(a), "r"(wl), "r"(wh), "r"(nl), "r"(nh) : "cc", "memory");
+    *old = (u128)hi << 64 | lo;
+    return lo == wl && hi == wh;
+#else
+    u64 lo = (u64)*old, hi = (u64)(*old >> 64);
+    bool ok;
+    __asm__ volatile("lock cmpxchg16b %1" : "=@ccz"(ok), "+m"(*(u128 *)a), "+a"(lo), "+d"(hi) : "b"((u64)nw), "c"((u64)(nw >> 64)) : "memory");
+    *old = (u128)hi << 64 | lo;
+    return ok;
+#endif
+}
 static void f_cx16(Cpu *c, const Op *o) {
     u64 a = ea(c, o), *r = c->r;
     u32 f = ps_flags(c) & ~(u32)F_ZF;
@@ -342,10 +362,8 @@ static void f_cx16(Cpu *c, const Op *o) {
     if (o->sz == 8) {
         if (a & 15) fault(c, o, 0xC0000005);
         u128 want = (u128)r[RDX] << 64 | r[RAX], nw = (u128)r[RCX] << 64 | r[RBX];
-#if defined(__aarch64__) || defined(__SIZEOF_INT128__)
-        if (__atomic_compare_exchange_n((u128 *)a, &want, nw, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) f |= F_ZF;
+        if (cas16(a, &want, nw)) f |= F_ZF;
         else { r[RAX] = (u64)want; r[RDX] = (u64)(want >> 64); }
-#endif
     } else {
         u64 want = (u64)(u32)r[RDX] << 32 | (u32)r[RAX];
         if (cas(a, 8, &want, (u64)(u32)r[RCX] << 32 | (u32)r[RBX])) f |= F_ZF;
@@ -1608,6 +1626,27 @@ static void thunks_init(void) {
 }
 
 /* ---- threads and calls ---- */
+#if defined(__linux__) && defined(__aarch64__)
+/* Windows programs may keep marks in the top 17 bits of a pointer, because Windows gives out addresses below 1 << 47 only.
+ * Linux on ARM64 begins at 1 << 48 and goes down. So the free addresses above are taken at the start, without memory,
+ * and with them those that stand for Windows functions. */
+__attribute__((constructor)) static void low_addresses(void) {
+    const u64 top = PS_THUNK_BASE, pg = (u64)sysconf(_SC_PAGESIZE);
+    struct rlimit l;
+    if (getrlimit(RLIMIT_AS, &l) || l.rlim_cur != RLIM_INFINITY) return; /* they would count against the limit */
+    for (u64 n = 1ull << 46; n >= pg; n /= 2)
+        for (;;) {
+            void *p = mmap(NULL, n, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+            if (p == MAP_FAILED) break;
+            if ((u64)p < top) { munmap(p, n); break; }
+        }
+    for (size_t n = 65536; n >= 16; n /= 2) /* and what malloc already has there */
+        for (int i = 0; i < 4096; i++) {
+            void *volatile p = malloc(n);
+            if ((u64)p < top) { free(p); break; }
+        }
+}
+#endif
 #define PAGE 65536ull
 static void *map_guest(u64 hint, u64 size) { /* 64 KB aligned, as Windows allocates */
     void *p = mmap((void *)hint, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
@@ -1851,10 +1890,19 @@ static void on_signal(int sig, siginfo_t *si, void *ucv) {
     if (sig != SIGTRAP && !w && (u64)si->si_addr - SHARED < sizeof g_shared && shared_read(*(u32 *)pc, (u64)si->si_addr, uc->uc_mcontext->__ss.__x)) { uc->uc_mcontext->__ss.__pc += 4; return; }
 #elif defined(__linux__) && defined(__aarch64__)
     u64 pc = uc->uc_mcontext.pc;
+    for (const u8 *p = uc->uc_mcontext.__reserved, *end = p + sizeof uc->uc_mcontext.__reserved; p + sizeof(struct esr_context) <= end;) {
+        const struct esr_context *e = (const void *)p; /* the kernel's records; this one says what kind of access failed */
+        if (e->head.magic == ESR_MAGIC) { w = e->esr >> 6 & 1; break; }
+        if (!e->head.magic || !e->head.size) break;
+        p += e->head.size;
+    }
     if (sig == SIGTRAP && c->native && teb_step(pc, (u64 *)uc->uc_mcontext.regs, (u64)c->teb)) { uc->uc_mcontext.pc += 4; return; }
-    if (sig == SIGSEGV && (u64)si->si_addr - SHARED < sizeof g_shared && shared_read(*(u32 *)pc, (u64)si->si_addr, (u64 *)uc->uc_mcontext.regs)) { uc->uc_mcontext.pc += 4; return; }
+    if (sig == SIGSEGV && !w && (u64)si->si_addr - SHARED < sizeof g_shared && shared_read(*(u32 *)pc, (u64)si->si_addr, (u64 *)uc->uc_mcontext.regs)) { uc->uc_mcontext.pc += 4; return; }
 #else
     u64 pc = 0;
+#ifdef __linux__
+    w = uc->uc_mcontext.gregs[19] >> 1 & 1;                                            /* the error code of the page fault */
+#endif
     if (sig != SIGTRAP && (u64)si->si_addr - SHARED < sizeof g_shared && shared_map()) return;
 #endif
     c->fcode = sig == SIGFPE ? 0xC0000094 : sig == SIGILL ? 0xC000001D : sig == SIGTRAP ? 0x80000003 : 0xC0000005;

@@ -18,6 +18,12 @@ static int failed;
 struct Guard { int &n; ~Guard() { n++; } };
 static int thrower(int d, int &n) { Guard g{n}; if (!d) throw std::out_of_range("deep"); return thrower(d - 1, n) + 1; }
 __attribute__((noinline)) static double sum(const double *p, int n) { double s = 0; for (int i = 0; i < n; i++) s += p[i] * p[i]; return s; }
+struct alignas(16) Pair { uint64_t lo, hi; };
+static bool swap16(Pair *p, Pair &old, Pair want) {
+    bool ok;
+    __asm__ volatile("lock cmpxchg16b %1" : "=@ccz"(ok), "+m"(*p), "+a"(old.lo), "+d"(old.hi) : "b"(want.lo), "c"(want.hi) : "memory");
+    return ok;
+}
 int main() {
     int n = 0;
     try { thrower(10, n); } catch (const std::exception &e) { CHECK(!strcmp(e.what(), "deep") && n == 11); }
@@ -57,6 +63,14 @@ int main() {
     for (int i = 0; i < 4; i++) ts.emplace_back([&] { for (int k = 0; k < 1000; k++) { std::lock_guard<std::mutex> g(mu); c++; } });
     for (auto &k : ts) k.join();
     CHECK(c == 4000);
+    static Pair pair = {1, 2};
+    Pair old = {1, 3};
+    CHECK(!swap16(&pair, old, {9, 9}) && old.lo == 1 && old.hi == 2 && pair.lo == 1 && pair.hi == 2);
+    CHECK(swap16(&pair, old, {0, 0}) && !pair.lo && !pair.hi);
+    ts.clear();
+    for (int i = 0; i < 4; i++) ts.emplace_back([&] { for (int k = 0; k < 5000; k++) { Pair o = {0, 0}; while (!swap16(&pair, o, {o.lo + 1, o.hi + 3})) {} } });
+    for (auto &k : ts) k.join();
+    CHECK(pair.lo == 20000 && pair.hi == 60000);
     CHECK(std::stod("2.5e3") == 2500 && std::stoll("-99") == -99);
     printf(failed ? "%d checks failed\n" : "all checks passed\n", failed);
     return failed != 0;

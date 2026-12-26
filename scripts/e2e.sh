@@ -67,12 +67,16 @@ code=0
 [ "$code" = 124 ] || { echo "timeout.exe ended with $code, not 124" >&2; exit 1; }
 [ "$(cat "$T/timeout.err")" = "picosoft: stopped after 6000 ms (--timeout)" ] || { echo "unexpected errors:" >&2; cat "$T/timeout.err" >&2; exit 1; }
 for i in child shell orphan batch; do [ -s "$T/timeout/$i" ] || { echo "timeout.exe did not get to start: $i" >&2; exit 1; }; done
-for i in $(seq 30); do # one whose parent is gone ends by itself, at the same time
-  left="$(ps -axo pid=,args= | grep -F "$T/" | grep -vF 'grep -F' || true)"
-  [ -z "$left" ] && break
-  sleep 0.1
-done
-[ -z "$left" ] || { echo "still running after --timeout:" >&2; echo "$left" >&2; echo "$left" | awk '{print $1}' | xargs kill -9 2>/dev/null; exit 1; }
+# Check every heartbeat, including an orphan. Minimal Linux containers need not contain ps.
+beats() { wc -c "$T/timeout/child" "$T/timeout/shell" "$T/timeout/orphan" "$T/timeout/batch"; }
+sleep 0.3
+before=$(beats)
+sleep 0.5
+[ "$before" = "$(beats)" ] || { echo "child still running after timeout" >&2; exit 1; }
+if command -v ps >/dev/null 2>&1; then
+  ps -axo pid=,args= > "$T/processes"
+  if grep -F "$T/timeout.exe" "$T/processes"; then echo 'process left after timeout' >&2; exit 1; fi
+fi
 for i in root child shell orphan; do grep -q "$i " "$T/timeout.out" || { echo "the output of $i is lost" >&2; exit 1; }; done
 ! grep -q "went on" "$T/timeout.out" || { echo "timeout.exe went on after its time" >&2; exit 1; }
 echo "ok   timeout.exe (nothing runs on after --timeout)"

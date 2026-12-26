@@ -45,6 +45,11 @@ int main(int argc, char **argv) {
         sprintf(l, "cmd.exe /d /c \"\"%s\" code %lu\"", me, codes[i]);
         CHECK(start(NULL, l, NULL, 0) == codes[i]);
     }
+    CHECK(start(NULL, "cmd /c cmd /c exit 7", NULL, 0) == 7);
+    put("nested.cmd", "@echo off\r\necho inner\r\nexit /b 7\r\n");
+    CHECK(start(NULL, "cmd /c call nested.cmd > nested.out", NULL, 0) == 7);
+    CHECK(start(NULL, "cmd /c type nested.out", NULL, 0) == 0 && !strcmp(got, "inner\r\n"));
+    remove("nested.cmd"); remove("nested.out");
     CHECK(start(NULL, "cmd /c exit 70000", NULL, 0) == 70000);
     sprintf(l, "\"%s\" x", me);
     CHECK(start(me, l, "C:\\no\\such", 0) == -ERROR_DIRECTORY);

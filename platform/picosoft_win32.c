@@ -6278,7 +6278,7 @@ int64_t ps_shell_start(ClackString exe, ClackString line, ClackString bottle, Cl
     int n = 0, from, r = EINVAL, fds[3] = {(int)in, (int)out, (int)err};
     pid_t pid;
     while (n < 4 && clack_cstr_open(&t[n], s[n])) n++;
-    if (n == 4) { ps_opt.bottle = (char *)t[2].p; ps_opt.self = (char *)t[3].p; r = start_self(t[0].p, t[1].p, environ, ".", fds, &pid, &from); }
+    if (n == 4) { ps_opt.bottle = (char *)t[2].p; ps_opt.self = (char *)t[3].p; r = start_self(*(char *)t[0].p ? t[0].p : NULL, t[1].p, environ, ".", fds, &pid, &from); }
     i32 code = r ? 0 : (i32)proc_end(pid, from);
     while (n) clack_cstr_free(t[--n].heap);
     return r ? (int64_t)r + (1ll << 32) : code;

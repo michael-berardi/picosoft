@@ -15,6 +15,8 @@ mkdir "$T/w" "$T/gui"
 "$CC" -O2 -Wall -static "$W/http.c" -o "$T/w/http.exe" -lwinhttp -lws2_32
 "$CC" -O2 -Wall -static "$W/filesystem.c" -o "$T/w/filesystem.exe"
 "$CC" -O2 -Wall -static "$W/sockets.c" -o "$T/w/sockets.exe" -lws2_32
+walk=; [ "$(uname -s)" = Darwin ] && walk=-DHEAPWALK # glibc cannot list its blocks
+"$CC" -O2 -Wall -fno-builtin $walk "$W/crt.c" -o "$T/w/crt.exe"
 "$CC" -O2 -shared "$W/plugin.c" -o "$T/w/plugin.dll"
 "$CC" -O2 -Wall "$W/shell.c" -o "$T/w/shell.exe"
 "$CC" -O2 -Wall "$W/gui.c" -o "$T/w/gui.exe" -lole32 -lshell32 -lshlwapi -luuid

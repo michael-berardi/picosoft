@@ -52,6 +52,7 @@
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
 #include <mach-o/getsect.h>
+#include <mach/mach_init.h>
 #include <malloc/malloc.h>
 #include <sys/clonefile.h>
 #include <xlocale.h>
@@ -1666,6 +1667,7 @@ static void thread_done(Cpu *c, u32 code) {
     pthread_mutex_unlock(&g_lock);
     if (last) obj_free(o);
 }
+static void thread_free(Cpu *c) { ps_tls_free(c); ps_cpu = NULL; ps_cpu_free(c); }
 static void *thread_main(void *a) {
     Obj *o = a;
     Cpu *c = o->cpu;
@@ -1678,9 +1680,7 @@ static void *thread_main(void *a) {
     ps_attach(c, 2);
     u32 code = (u32)ps_call(c, o->fn, 1, &o->arg);
     thread_done(c, code);
-    ps_tls_free(c);
-    ps_cpu = NULL;
-    ps_cpu_free(c);
+    thread_free(c);
     return NULL;
 }
 static Obj *thread_new(Cpu *c, u32 id) { Obj *o = obj_new(T_THREAD); o->id = id; o->exit = 259; o->cpu = c; c->thread = o; u64 t = id; memcpy(c->teb + 0x48, &t, 8); return o; }
@@ -1709,7 +1709,9 @@ API(_beginthreadex) { u32 id; u64 h = thread_start(c, U(1), A(2), A(3), U(4), &i
 API(_beginthread) { return thread_start(c, U(1), A(0), A(2), 0, NULL); }
 API(ExitThread) {
     if (c->native || atomic_load(&g_threads) <= 1) ps_exit(U(0));
+    bool started = ((Obj *)c->thread)->fn; /* the first thread's stack and block stay: others may still read them */
     thread_done(c, U(0));
+    if (started) thread_free(c);
     pthread_exit(NULL);
 }
 ALIAS(_endthreadex, ExitThread)
@@ -2633,6 +2635,7 @@ API(getchar) { (void)c; GFile *f = &g_files[0]; pthread_mutex_lock(&f->m); int r
 API(ungetc) { LOCKF(1); if (I(0) >= 0 && f->unn < 4) { f->un[f->unn++] = I(0) & 255; f->eof = false; } UNLOCKF; return U(0); }
 API(fgets) { char *s = P(char, 0); int n = I(1), k = 0, ch = 0; LOCKF(2); while (k + 1 < n && (ch = f_getc(f)) >= 0) { s[k++] = (char)ch; if (ch == '\n') break; } UNLOCKF; if (!k || n <= 0) return 0; s[k] = 0; return A(0); }
 API(gets) { char *s = P(char, 0); int k = 0, ch; GFile *f = &g_files[0]; while ((ch = f_getc(f)) >= 0 && ch != '\n') s[k++] = (char)ch; s[k] = 0; return ch < 0 && !k ? 0 : A(0); }
+API(perror) { char t[1024]; const char *m = P(char, 0), *e = err_text(*c_errno(c)); GFile *f = &g_files[2]; pthread_mutex_lock(&f->m); if (m && *m) { f_write(f, (const u8 *)m, strlen(m)); f_write(f, (const u8 *)": ", 2); } int n = snprintf(t, sizeof t, "%s\n", e); f_write(f, (const u8 *)t, (size_t)n); UNLOCKF; return 0; }
 API(fputs) { const char *s = P(char, 0); size_t n = strlen(s); LOCKF(1); u64 k = f_write(f, (const u8 *)s, n); UNLOCKF; return k == n ? 0 : (u64)-1; }
 API(fputc) { u8 b = (u8)A(0); LOCKF(1); u64 k = f_write(f, &b, 1); UNLOCKF; return k ? b : (u32)-1; }
 ALIAS(putc, fputc) ALIAS(_fputc_nolock, fputc) ALIAS(_putc_nolock, fputc)
@@ -2977,6 +2980,65 @@ API(_aligned_malloc) { u64 al = A(1) < 16 ? 16 : A(1); if (al & (al - 1)) return
 API(_aligned_free) { if (A(0)) free((void *)P(u64, 0)[-1]); return 0; }
 API(_aligned_realloc) { u64 old = A(0), n = A(1), al = A(2); c->r[RCX] = n; c->r[RDX] = al; u64 p = api__aligned_malloc(c); if (p && old) { u64 k = ((u64 *)old)[-2]; memcpy((void *)p, (void *)old, k < n ? k : n); free((void *)((u64 *)old)[-1]); } return p; }
 CONST(_set_new_mode, 0) CONST(_get_heap_handle, 0x10000) CONST(_heapmin, 0) CONST(_callnewh, 0) CONST(_query_new_mode, 0) CONST(_set_new_handler, 0)
+#ifdef __APPLE__
+/* _heapwalk: as on Windows, the walk covers the heap of the whole process. The first call lists every live block; later calls go on from the entry they are given. */
+typedef struct { u64 at, size; } Block;
+static struct { pthread_mutex_t m; Block *v; size_t n, cap; bool failed; } g_walk = {.m = PTHREAD_MUTEX_INITIALIZER};
+static kern_return_t walk_read(task_t t, vm_address_t a, vm_size_t n, void **o) { (void)t; (void)n; *o = (void *)a; return KERN_SUCCESS; }
+static void walk_add(task_t t, void *x, unsigned type, vm_range_t *r, unsigned n) { /* the zone is locked: nothing here may use malloc */
+    (void)t; (void)x; (void)type;
+    if (g_walk.n + n > g_walk.cap && !g_walk.failed) {
+        size_t cap = g_walk.cap ? g_walk.cap * 2 : 1 << 16;
+        while (cap < g_walk.n + n) cap *= 2;
+        Block *v = mmap(NULL, cap * sizeof *v, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (v == MAP_FAILED) g_walk.failed = true;
+        else { if (g_walk.v) { memcpy(v, g_walk.v, g_walk.n * sizeof *v); munmap(g_walk.v, g_walk.cap * sizeof *v); } g_walk.v = v; g_walk.cap = cap; }
+    }
+    if (g_walk.failed) return;
+    for (unsigned i = 0; i < n; i++) g_walk.v[g_walk.n++] = (Block){r[i].address, r[i].size};
+}
+static int block_order(const void *a, const void *b) { u64 x = ((const Block *)a)->at, y = ((const Block *)b)->at; return (x > y) - (x < y); }
+static void walk_drop(void) { if (g_walk.v) munmap(g_walk.v, g_walk.cap * sizeof *g_walk.v); g_walk.v = NULL; g_walk.n = g_walk.cap = 0; g_walk.failed = false; }
+static bool walk_list(void) {
+    vm_address_t *z;
+    unsigned n;
+    walk_drop();
+    if (malloc_get_all_zones(mach_task_self(), walk_read, &z, &n) != KERN_SUCCESS) return false;
+    for (unsigned i = 0; i < n; i++) {
+        malloc_zone_t *q = (malloc_zone_t *)z[i];
+        if (!q || !q->introspect || !q->introspect->enumerator) continue;
+        q->introspect->force_lock(q);
+        kern_return_t r = q->introspect->enumerator(mach_task_self(), NULL, MALLOC_PTR_IN_USE_RANGE_TYPE, z[i], walk_read, walk_add);
+        q->introspect->force_unlock(q);
+        if (r != KERN_SUCCESS) g_walk.failed = true;
+    }
+    if (g_walk.failed) { walk_drop(); return false; }
+    if (g_walk.n) heapsort(g_walk.v, g_walk.n, sizeof *g_walk.v, block_order);
+    return true;
+}
+API(_heapwalk) {
+    struct { u64 at, size; i32 used; } *e = P(void, 0);
+    i32 r = -5; /* _HEAPEND */
+    if (!e) { *c_errno(c) = 22; return (u32)-6; }
+    pthread_mutex_lock(&g_walk.m);
+    if ((!e->at || !g_walk.v) && !walk_list()) r = -3;
+    else {
+        size_t lo = 0, hi = g_walk.n;
+        if (e->at) {
+            while (lo < hi) { size_t m = (lo + hi) / 2; if (g_walk.v[m].at < e->at) lo = m + 1; else hi = m; }
+            if (lo == g_walk.n || g_walk.v[lo].at != e->at) r = -4;
+            else lo++;
+        }
+        if (r != -4) {
+            while (lo < g_walk.n && !malloc_size((void *)g_walk.v[lo].at)) lo++; /* freed since it was listed */
+            if (lo < g_walk.n) { e->at = g_walk.v[lo].at; e->size = g_walk.v[lo].size; e->used = 1; r = -2; }
+            else walk_drop();
+        }
+    }
+    pthread_mutex_unlock(&g_walk.m);
+    return (u32)r;
+}
+#endif
 static void fence_if(Cpu *c) { if (c->multi) atomic_thread_fence(memory_order_seq_cst); }
 API(memcpy) { u64 d = A(0); fence_if(c); memmove((void *)d, P(void, 1), A(2)); fence_if(c); return d; }
 ALIAS(memmove, memcpy) ALIAS(RtlMoveMemory, memcpy) ALIAS(RtlCopyMemory, memcpy)
@@ -3059,6 +3121,7 @@ ALIAS(_isctype, iswctype)
 WT(iswalpha, 0x103) WT(iswdigit, 4) WT(iswalnum, 0x107) WT(iswspace, 8) WT(iswupper, 1) WT(iswlower, 2) WT(iswpunct, 16) WT(iswxdigit, 128) WT(iswcntrl, 32) WT(iswprint, 0x157)
 API(wctype) { static const struct { const char *n; u32 m; } t[] = {{"alnum", 0x107}, {"alpha", 0x103}, {"cntrl", 32}, {"digit", 4}, {"graph", 0x117}, {"lower", 2}, {"print", 0x157}, {"punct", 16}, {"space", 8}, {"upper", 1}, {"xdigit", 128}}; for (size_t i = 0; i < 11; i++) if (!strcmp(t[i].n, P(char, 0))) return t[i].m; return 0; }
 API(mbrtowc) { u32 ch; u16 *d = P(u16, 0); if (!A(1)) return 0; if (!A(2)) return (u64)-2; u32 n = utf8_next(P(u8, 1), (i64)A(2), &ch); if (ch == 0xFFFD && P(u8, 1)[0] != 0xEF) { *c_errno(c) = 42; return (u64)-1; } if (d) *d = ch > 0xffff ? 0xFFFD : (u16)ch; return ch ? n : 0; }
+API(mbrlen) { u32 ch; if (!A(0)) return 0; if (!A(1)) return (u64)-2; u32 n = utf8_next(P(u8, 0), (i64)A(1), &ch); if (ch == 0xFFFD && P(u8, 0)[0] != 0xEF) { *c_errno(c) = 42; return (u64)-1; } return ch ? n : 0; }
 API(mbtowc) { if (!A(1)) return 0; u32 ch; u32 n = utf8_next(P(u8, 1), (i64)A(2), &ch); PUT(u16, 0, ch); return ch ? n : 0; }
 API(wcrtomb) { if (!A(0)) return 1; u16 w = (u16)A(1); return ps_utf16_to_8(&w, 1, P(char, 0), 4); }
 API(mbstowcs) { u32 n = ps_utf8_to_16(P(char, 1), -1, P(u16, 0), U(2)); return n - 1; }
@@ -3255,10 +3318,27 @@ ALIAS(scalbnf, ldexpf)
 API(frexp) { int e; D0 = frexp(D0, &e); *(i32 *)ps_iarg(c, 1, 1) = e; return 0; }
 API(modf) { double i; double f = modf(D0, &i); *(double *)ps_iarg(c, 1, 1) = i; D0 = f; return 0; }
 API(modff) { float i; float f = modff(F0, &i); *(float *)ps_iarg(c, 1, 1) = i; F0 = f; return 0; }
-API(lround) { return (u32)(i32)lround(D0); }
-API(llround) { return (u64)llround(D0); }
-API(lrint) { return (u32)(i32)lrint(D0); }
-API(llrint) { return (u64)llrint(D0); }
+/* what does not fit gives the lowest number, as the processor's own conversion does */
+static u64 to_long(double v) { return v >= -2147483648.0 && v <= 2147483647.0 ? (u32)(i32)v : 0x80000000u; }
+static u64 to_llong(double v) { return v >= -0x1p63 && v < 0x1p63 ? (u64)(i64)v : 1ull << 63; }
+API(lround) { return to_long(round(D0)); }
+API(lroundf) { return to_long(round((double)F0)); }
+API(llround) { return to_llong(round(D0)); }
+API(llroundf) { return to_llong(round((double)F0)); }
+API(lrint) { return to_long(rint(D0)); }
+API(lrintf) { return to_long(rint((double)F0)); }
+API(llrint) { return to_llong(rint(D0)); }
+API(llrintf) { return to_llong(rint((double)F0)); }
+API(ilogbf) { return (u32)ilogbf(F0); }
+API(nan) { D0 = (double)NAN; return 0; }
+API(nanf) { F0 = NAN; return 0; }
+API(remquo) { int q; D0 = remquo(D0, c->x[1].f[0], &q); *(i32 *)ps_iarg(c, 2, 2) = q; return 0; }
+API(remquof) { int q; F0 = remquof(F0, c->x[1].s[0], &q); *(i32 *)ps_iarg(c, 2, 2) = q; return 0; }
+API(_chgsign) { D0 = -D0; return 0; }
+API(_chgsignf) { F0 = -F0; return 0; }
+ALIAS(_copysignf, copysignf) ALIAS(_nextafter, nextafter) ALIAS(_nextafterf, nextafterf) ALIAS(scalblnf, ldexpf)
+API(_isnanf) { return isnan(F0); }
+API(_finitef) { return isfinite(F0); }
 API(ilogb) { return (u32)ilogb(D0); }
 API(_isnan) { return isnan(D0); }
 API(_finite) { return isfinite(D0); }

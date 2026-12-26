@@ -252,6 +252,7 @@ typedef struct Obj {
     u64 due, period;            /* timers, in ns */
     struct Obj *job;
     DIR *d; char *mask;         /* directory search */
+    char *names; size_t names_n, names_at; /* what a listing by handle still has to tell */
     void *data;
     u64 size;
     char *name;
@@ -282,8 +283,29 @@ static Obj *h_get(Cpu *c, u64 h, int type) { /* sets the error when it is not on
     if (!o || (type && o->type != type)) { set_err(c, E_HANDLE); return NULL; }
     return o;
 }
+static const char *obj_path(Obj *o, char *buf) { /* where an open file is now; NULL when its name is gone or something else has it */
+    struct stat a, b;
+    if (!o->path || fstat(o->fd, &a)) return NULL;
+    if (!lstat(o->path, &b) && a.st_ino == b.st_ino && a.st_dev == b.st_dev) return o->path;
+#ifdef __APPLE__
+    if (fcntl(o->fd, F_GETPATH, buf) < 0) return NULL;
+#else
+    char l[40];
+    snprintf(l, sizeof l, "/proc/self/fd/%d", o->fd);
+    ssize_t n = readlink(l, buf, PATH_MAX - 1);
+    if (n < 0) return NULL;
+    buf[n] = 0;
+#endif
+    return !lstat(buf, &b) && a.st_ino == b.st_ino && a.st_dev == b.st_dev ? buf : NULL;
+}
 static void obj_free(Obj *o) {
-    if (o->type == T_FILE && o->fd > 2) { close(o->fd); if (o->del && o->path) unlink(o->path); }
+    if (o->type == T_FILE && o->fd > 2) {
+        char t[PATH_MAX];
+        const char *p = o->del ? obj_path(o, t) : NULL;
+        if (p) { if (o->dir) rmdir(p); else unlink(p); }
+        close(o->fd);
+    }
+    free(o->names);
     if (o->d) closedir(o->d);
     if (o->type == T_HASH) free(o->data);
     free(o->path); free(o->mask); free(o->name);
@@ -477,6 +499,13 @@ static void put_attr(u8 *p, const struct stat *st, const char *name) {
     if (S_ISDIR(st->st_mode)) hi = lo = 0;
     memcpy(p, &a, 4); memcpy(p + 4, &cr, 8); memcpy(p + 12, &ac, 8); memcpy(p + 20, &mo, 8); memcpy(p + 28, &hi, 4); memcpy(p + 32, &lo, 4);
 }
+static bool own_path(const char *p, char *out) { /* absolute path of a name itself, not of what a link there points to */
+    char dir[PATH_MAX], abs[PATH_MAX];
+    const char *b = strrchr(p, '/');
+    snprintf(dir, sizeof dir, "%.*s", b ? (int)(b == p ? 1 : b - p) : 1, b ? p : ".");
+    if (!realpath(dir, abs)) return false;
+    return snprintf(out, PATH_MAX, "%s/%s", strcmp(abs, "/") ? abs : "", b ? b + 1 : p) < PATH_MAX;
+}
 static u64 open_file(Cpu *c, char *w, u32 acc, u32 disp, u32 fl) {
     if (!w) { fail(c, E_PARAM); return ~0ull; }
     if (!strcasecmp(w, "CONIN$")) { int fd = open("/dev/tty", O_RDWR | O_CLOEXEC); if (fd < 0) fd = dup(0); return file_obj(fd, NULL); }
@@ -503,8 +532,11 @@ static u64 open_file(Cpu *c, char *w, u32 acc, u32 disp, u32 fl) {
     default: fail(c, E_PARAM); return ~0ull;
     }
     if ((acc & 0x40000006u) == 4) f |= O_APPEND;
+    bool link = (fl & 0x00200000) && !lstat(p, &st) && S_ISLNK(st.st_mode);
 #ifdef O_SYMLINK
-    if ((fl & 0x00200000) && !lstat(p, &st) && S_ISLNK(st.st_mode)) f |= O_SYMLINK;
+    if (link) f |= O_SYMLINK;
+#elif defined O_PATH
+    if (link && (disp == 3 || disp == 4)) f = O_PATH | O_NOFOLLOW;
 #endif
     int fd = open(p, f | O_CLOEXEC, (fl & FA_RO) && !there ? 0444 : 0666);
     if (fd < 0) {
@@ -514,7 +546,7 @@ static u64 open_file(Cpu *c, char *w, u32 acc, u32 disp, u32 fl) {
         return ~0ull;
     }
     char abs[PATH_MAX];
-    u64 h = file_obj(fd, realpath(p, abs) ? abs : p);
+    u64 h = file_obj(fd, (link ? own_path(p, abs) : realpath(p, abs) != NULL) ? abs : p);
     Obj *o = h_raw(h);
     o->append = f & O_APPEND;
     o->del = fl & 0x04000000;
@@ -540,7 +572,10 @@ static u32 nt_open(Cpu *c, u64 out, u32 acc, const u64 *oa, u64 *iosb, u32 disp,
     if (oa[1]) {
         Obj *d = h_get(c, oa[1], T_FILE);
         if (!d || !d->path) return 0xC0000008;
-        char *b = win_path(c, d->path);
+        char at[PATH_MAX];
+        const char *dp = obj_path(d, at);
+        if (!dp) return 0xC0000034;
+        char *b = win_path(c, dp);
         w = tmp(c, strlen(b) + strlen(n) + 2);
         sprintf(w, "%s%s%s", b, *n ? "\\" : "", n);
     } else if (!strncmp(n, "\\??\\", 4)) w = n + 4;
@@ -577,12 +612,62 @@ API(NtQueryInformationFile) {
     }
     return 0xC0000003;
 }
+static u32 dispose(Obj *o, u32 fl) { /* FILE_DISPOSITION flags; the name goes when the handle is closed */
+    char t[PATH_MAX], up_[PATH_MAX];
+    struct stat st;
+    if (!(fl & 1)) { o->del = false; return 0; }
+    const char *p = o->fd > 2 ? obj_path(o, t) : NULL;
+    if (!p) return E_ACCESS;
+    if (fstat(o->fd, &st)) return err_of(errno);
+    if (!S_ISLNK(st.st_mode) && !(st.st_mode & 0222) && !(fl & 0x10)) return E_ACCESS;
+    if (o->dir) {
+        int fd = openat(o->fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        DIR *d = fd < 0 ? NULL : fdopendir(fd);
+        if (!d) { u32 e = err_of(errno); if (fd >= 0) close(fd); return e; }
+        bool any = false;
+        for (struct dirent *e; !any && (e = readdir(d));) any = strcmp(e->d_name, ".") && strcmp(e->d_name, "..");
+        closedir(d);
+        if (any) return E_NOTEMPTY;
+    }
+    snprintf(up_, sizeof up_, "%s", p);
+    char *s = strrchr(up_, '/');
+    if (!s) return E_ACCESS;
+    s[s == up_] = 0;
+    if (access(up_, W_OK | X_OK)) return err_of(errno);
+    o->del = true;
+    return 0;
+}
+static u64 move(Cpu *c, const char *a, const char *b, u32 fl);
+static u32 rename_open(Cpu *c, Obj *o, const u64 *q, u32 size, bool ex) { /* FILE_RENAME_INFO */
+    char at[PATH_MAX], to[PATH_MAX];
+    if (size < 20) return 24;
+    u32 n = ((const u32 *)q)[4], fl = ex ? *(const u32 *)q : *(const u8 *)q;
+    if (!n || n & 1 || n > size - 20) return E_PARAM;
+    char *w = str_n(c, true, (u64)q + 20, n / 2);
+    if (!strncmp(w, "\\??\\", 4)) w += 4;
+    if (q[1]) {
+        Obj *d = h_get(c, q[1], T_FILE);
+        const char *dp = d ? obj_path(d, at) : NULL;
+        if (!dp) return E_HANDLE;
+        char *b = win_path(c, dp), *j = tmp(c, strlen(b) + strlen(w) + 2);
+        sprintf(j, "%s\\%s", b, w);
+        w = j;
+    }
+    const char *p = obj_path(o, at);
+    if (!p) return E_ACCESS;
+    char *h = host_path(c, w);
+    if (!move(c, p, h, fl & 1)) return get_err(c);
+    if (own_path(h, to)) { free(o->path); o->path = strdup(to); }
+    return 0;
+}
 API(NtSetInformationFile) {
     Obj *o = h_get(c, A(0), T_FILE);
     u64 *io = P(u64, 1), *q = P(u64, 2);
     if (!o) return 0xC0000008;
     switch (U(4)) {
-    case 13: case 64: if (!(*(u8 *)q & 1)) return nt_done(io, 0, 0); if (!o->path) return 0xC0000022; return nt_done(io, (o->dir ? rmdir(o->path) : unlink(o->path)) ? status_of(errno == EPERM && o->dir ? E_NOTEMPTY : err_of(errno)) : 0, 0);
+    case 10: case 65: return nt_done(io, status_of(rename_open(c, o, q, U(3), U(4) == 65)), 0);
+    case 13: return nt_done(io, status_of(dispose(o, *(u8 *)q & 1)), 0);
+    case 64: return nt_done(io, status_of(dispose(o, *(u32 *)q)), 0);
     case 14: return nt_done(io, lseek(o->fd, (off_t)q[0], SEEK_SET) < 0 ? 0xC000000D : 0, 0);
     case 20: return nt_done(io, ftruncate(o->fd, (off_t)q[0]) ? status_of(err_of(errno)) : 0, 0);
     case 19: return nt_done(io, 0, 0);
@@ -680,6 +765,62 @@ API(GetFileInformationByHandle) {
     q[10] = (u32)st.st_nlink; q[11] = (u32)((u64)st.st_ino >> 32); q[12] = (u32)st.st_ino;
     return 1;
 }
+static pthread_mutex_t g_list_lock = PTHREAD_MUTEX_INITIALIZER;
+/* Lists an open folder, as many names as fit. The names are read at the start, so removing them meanwhile skips none. */
+static u32 list_dir(Obj *o, int cls, u8 *out, u32 room) {
+    bool first = cls == 11 || cls == 15 || cls == 20;
+    int kind = cls - first;                                  /* 10 with short name and number, 14 plain, 19 with a long number */
+    u32 head = kind == 10 ? 104 : kind == 14 ? 68 : 88, used = 0, e = 0;
+    u8 *last = NULL;
+    if (!o->dir) return E_PARAM;
+    if (room < head + 2) return 24;
+    pthread_mutex_lock(&g_list_lock);
+    if (first || !o->names) {
+        int fd = openat(o->fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        DIR *d = fd < 0 ? NULL : fdopendir(fd);
+        if (!d) { e = err_of(errno); if (fd >= 0) close(fd); pthread_mutex_unlock(&g_list_lock); return e; }
+        size_t cap = 4096;
+        free(o->names);
+        o->names = need(malloc(cap));
+        o->names_n = o->names_at = 0;
+        errno = 0;
+        for (struct dirent *x; (x = readdir(d)); errno = 0) {
+            size_t k = strlen(x->d_name) + 1;
+            while (o->names_n + k > cap) o->names = need(realloc(o->names, cap *= 2));
+            memcpy(o->names + o->names_n, x->d_name, k);
+            o->names_n += k;
+        }
+        if (errno) e = err_of(errno);
+        closedir(d);
+        if (e) { free(o->names); o->names = NULL; }
+    }
+    while (!e && o->names_at < o->names_n) {
+        const char *s = o->names + o->names_at;
+        struct stat st, to;
+        u16 name[1024];
+        u32 at = (used + 7) & ~7u, n = (str_units(true, s) - 1) * 2;
+        if (fstatat(o->fd, s, &st, AT_SYMLINK_NOFOLLOW)) { o->names_at += strlen(s) + 1; continue; } /* gone meanwhile */
+        if (at > room || head + n > room - at) { if (!last) e = E_MORE; break; }
+        u8 *p = out + at;
+        bool link = S_ISLNK(st.st_mode);
+        u32 a = attrs_of(&st, s), tag = link ? 0xA000000C : 0;
+        u64 v[6] = {ft_of(BTIM(&st)), ft_of(ATIM(&st)), ft_of(MTIM(&st)), ft_of(CTIM(&st)), S_ISDIR(st.st_mode) ? 0 : (u64)st.st_size, S_ISDIR(st.st_mode) ? 0 : (u64)st.st_blocks * 512}, id = st.st_ino;
+        if (link && !fstatat(o->fd, s, &to, 0) && S_ISDIR(to.st_mode)) a |= FA_DIR;
+        memset(p, 0, head);
+        memcpy(p + 8, v, 48);
+        memcpy(p + 56, &a, 4); memcpy(p + 60, &n, 4); memcpy(p + 64, &tag, 4);
+        if (kind == 10) memcpy(p + 96, &id, 8);
+        if (kind == 19) { memcpy(p + 68, &tag, 4); memcpy(p + 72, &id, 8); }
+        str_out(true, (u64)name, 1024, s);
+        memcpy(p + head, name, n);
+        if (last) { u32 d = (u32)(p - last); memcpy(last, &d, 4); }
+        last = p;
+        used = at + head + n;
+        o->names_at += strlen(s) + 1;
+    }
+    pthread_mutex_unlock(&g_list_lock);
+    return e ? e : last ? 0 : E_NOMORE;
+}
 API(GetFileInformationByHandleEx) {
     Obj *o = h_get(c, A(0), T_FILE);
     struct stat st;
@@ -691,6 +832,7 @@ API(GetFileInformationByHandleEx) {
     case 1: q[0] = (u64)st.st_blocks * 512; q[1] = (u64)st.st_size; q[2] = (u32)st.st_nlink | (u64)(S_ISDIR(st.st_mode) ? 1 : 0) << 40; return 1;
     case 9: q[0] = (u64)attrs_of(&st, "") | (S_ISLNK(st.st_mode) ? 0xA000000Cull << 32 : 0); return 1;
     case 18: q[0] = (u64)st.st_dev; q[1] = st.st_ino; q[2] = 0; return 1;
+    case 10: case 11: case 14: case 15: case 19: case 20: { u32 e = list_dir(o, I(1), (u8 *)q, U(3)); return e ? fail(c, e) : 1; }
     }
     return fail(c, E_PARAM);
 }
@@ -708,7 +850,8 @@ API(SetFileInformationByHandle) {
         if (a && !fstat(o->fd, &st)) fchmod(o->fd, a & FA_RO ? st.st_mode & 07555u : st.st_mode | 0200);
         return futimens(o->fd, t) ? fail_errno(c) : 1;
     }
-    case 4: case 21: o->del = (u8)q[0] & 1; if (o->del && o->dir) { o->del = false; return rmdir(o->path) ? fail_errno(c) : 1; } return 1;
+    case 3: case 22: { u32 e = rename_open(c, o, q, U(3), I(1) == 22); return e ? fail(c, e) : 1; }
+    case 4: case 21: { u32 e = dispose(o, I(1) == 4 ? *(u8 *)q & 1 : *(u32 *)q); return e ? fail(c, e) : 1; }
     case 6: return ftruncate(o->fd, (off_t)q[0]) ? fail_errno(c) : 1;
     case 5: return 1;
     }
@@ -810,7 +953,7 @@ static u64 find_first(Cpu *c, bool w, u64 name, u64 out) {
     o->mask = mask;
     o->path = strdup(dir);
     o->d = opendir(dir);
-    if (!o->d) { u32 e = errno == ENOENT ? E_NOPATH : err_of(errno); obj_free(o); fail(c, e); return ~0ull; }
+    if (!o->d) { struct stat st; u32 e = errno == ENOENT ? E_NOPATH : errno == ENOTDIR && !stat(dir, &st) ? E_DIR : err_of(errno); obj_free(o); fail(c, e); return ~0ull; }
     if (!find_next(c, o, w, (u8 *)out)) { obj_free(o); fail(c, E_NOFILE); return ~0ull; }
     return h_add(o);
 }
@@ -835,7 +978,9 @@ ALIAS(GetShortPathNameW, GetLongPathNameW) ALIAS(GetShortPathNameA, GetLongPathN
 AW(GetFinalPathNameByHandle) {
     Obj *o = h_get(c, A(0), T_FILE);
     if (!o || !o->path) return fail(c, E_HANDLE);
-    char *w = win_path(c, o->path), *t = tmp(c, strlen(w) + 4);
+    char at[PATH_MAX];
+    const char *p = obj_path(o, at);
+    char *w = win_path(c, p ? p : o->path), *t = tmp(c, strlen(w) + 8);
     sprintf(t, "%s%s", U(3) & 2 ? "" : "\\\\?\\", U(3) & 4 ? w + 2 : w);
     return str_out(W, A(1), U(2), t);
 }

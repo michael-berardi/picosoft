@@ -13,6 +13,7 @@ mkdir "$T/w" "$T/gui"
 "$CC" -O2 -Wall -static "$W/system.c" -o "$T/w/system.exe" -lws2_32 -lbcrypt -ladvapi32
 "$CC" -O0 -static "$W/system.c" -o "$T/w/system_o0.exe" -lws2_32 -lbcrypt -ladvapi32
 "$CC" -O2 -Wall -static "$W/http.c" -o "$T/w/http.exe" -lwinhttp -lws2_32
+"$CC" -O2 -Wall -static "$W/filesystem.c" -o "$T/w/filesystem.exe"
 "$CC" -O2 -shared "$W/plugin.c" -o "$T/w/plugin.dll"
 "$CC" -O2 -Wall "$W/shell.c" -o "$T/w/shell.exe"
 "$CXX" -O2 -msse4.2 -static "$W/cpu.cpp" -o "$T/w/cpu.exe"

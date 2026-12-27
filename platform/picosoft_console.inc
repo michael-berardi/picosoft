@@ -809,9 +809,9 @@ static void crt_tz_init(void) { pthread_once(&g_tz_once, crt_tz_refresh); }
 API(__timezone) { (void)c; crt_tz_init(); return (u64)&g_crt_timezone; }
 API(__daylight) { (void)c; crt_tz_init(); return (u64)&g_crt_daylight; }
 API(__tzname) { (void)c; crt_tz_init(); return (u64)g_crt_tzname; }
-API(__p__pgmptr) { (void)c; return (u64)&g_argv[0]; }
-API(__p__wpgmptr) { (void)c; return (u64)&g_wargv[0]; }
-API(_get_wpgmptr) { if (!A(0)) return 22; *P(u64, 0) = (u64)g_wargv[0]; return 0; }
+API(__p__pgmptr) { (void)c; return (u64)&g_pgmptr; }
+API(__p__wpgmptr) { (void)c; return (u64)&g_wpgmptr; }
+API(_get_wpgmptr) { if (!A(0)) return 22; *P(u64, 0) = (u64)(g_wpgmptr ? g_wpgmptr : g_wargv[0]); return 0; }
 
 /* ---- Toolhelp32 Module32First / Module32Next ---- */
 static u64 mod32_step(Cpu *c, bool w, bool first) {
@@ -1770,3 +1770,817 @@ API(_wfreopen_s) {
 }
 API(_getch) { u8 ch = 0; ssize_t k = read(host_fd(0) >= 0 ? host_fd(0) : 0, &ch, 1); return k == 1 ? (u64)ch : (u64)(i64)-1; }
 API(_getche) { u8 ch = 0; ssize_t k = read(host_fd(0) >= 0 ? host_fd(0) : 0, &ch, 1); if (k == 1) { (void)!write(1, &ch, 1); return (u64)ch; } return (u64)(i64)-1; }
+
+/* ---- ADVAPI32 GetNamedSecurityInfo / IsWellKnownSid + KERNEL32 MapViewOfFileEx ---- */
+AW(GetNamedSecurityInfo) {
+    char *p = PATHARG(0);
+    u32 obj_type = U(1), what = U(2);
+    if (!p || !A(7)) return E_PARAM;
+    if (obj_type != 1) return E_UNSUP; /* SE_FILE_OBJECT */
+    struct stat st;
+    if (lstat(p, &st)) return err_of(errno);
+    u8 own[SID_MAX], grp[SID_MAX], dacl[256];
+    Sd d = {0};
+    if (what & 1) { sid_make(own, 22, 2, (u32[]){1, (u32)st.st_uid}); d.part[0] = own; }
+    if (what & 2) { sid_make(grp, 22, 2, (u32[]){2, (u32)st.st_gid}); d.part[1] = grp; }
+    if (what & 4) { build_posix_dacl(&st, dacl, sizeof dacl); d.part[3] = dacl; d.ctl |= SD_DACL; }
+    u8 *r = sd_pack(&d);
+    sd_open(r, &d);
+    if (what & 1) PUT(u64, 3, (u64)d.part[0]);
+    if (what & 2) PUT(u64, 4, (u64)d.part[1]);
+    if (what & 4) PUT(u64, 5, (u64)d.part[3]);
+    if (what & 8) PUT(u64, 6, 0);
+    *P(u64, 7) = (u64)r;
+    return 0;
+}
+API(IsWellKnownSid) {
+    const u8 *sid = P(u8, 0);
+    u32 type = U(1);
+    if (!sid || !sid_ok(sid)) return 0;
+    u8 ref[SID_MAX];
+    const char *tag = NULL;
+    switch (type) {
+    case 1: tag = "WD"; break;  /* WinWorldSid */
+    case 17: tag = "AU"; break; /* WinAuthenticatedUserSid */
+    case 22: tag = "SY"; break; /* WinLocalSystemSid */
+    case 26: tag = "BA"; break; /* WinBuiltinAdministratorsSid */
+    default: return 0;
+    }
+    if (!sid_known(tag, ref)) return 0;
+    u32 l = sid_len(ref);
+    return sid_len(sid) == l && !memcmp(sid, ref, l);
+}
+API(MapViewOfFileEx) {
+    HOBJ o = h_get(c, A(0), T_MAP);
+    u64 off = (u64)U(2) << 32 | U(3), n = A(4), want = A(5);
+    if (!o) return 0;
+    if (off >= o->size) return fail(c, E_PARAM);
+    if (!n) n = o->size - off;
+    if (n > o->size - off) return fail(c, E_PARAM);
+    u64 pre = off & (g_pg - 1);
+    if (want && (want & (g_pg - 1))) return fail(c, E_PARAM);
+    bool wr = U(1) & 2, cow = (U(1) & 1) && !(U(1) & 2);
+    void *p = mmap((void *)want, n + pre, PROT_READ | (wr || cow ? PROT_WRITE : 0), cow ? MAP_PRIVATE : MAP_SHARED, o->fd, (off_t)(off - pre));
+    if (p == MAP_FAILED) return fail_errno(c);
+    if (want && (u64)p != want) { munmap(p, n + pre); return fail(c, 487); /* ERROR_INVALID_ADDRESS */ }
+    u64 rlen = (n + pre + g_pg - 1) & ~(g_pg - 1);
+    region_add((u64)p, rlen, wr ? 4 : 2, 0x40000, true, o);
+    o = NULL;
+    return (u64)p + pre;
+}
+
+/* ---- GetLogicalProcessorInformationEx ---- */
+API(GetLogicalProcessorInformationEx) {
+    u32 rel = U(0);
+    u8 *buf = P(u8, 1);
+    u32 *plen = P(u32, 2);
+    if (!plen) return fail(c, E_PARAM);
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    if (n < 1) n = 1;
+    if (n > 64) n = 64;
+    u32 ncpu = (u32)n;
+    u64 mask = cpu_mask();
+    u32 need_sz = 0;
+    if (rel == 0) need_sz = ncpu * 48u;            /* RelationProcessorCore */
+    else if (rel == 3) need_sz = 48u;              /* RelationProcessorPackage */
+    else if (rel == 4) need_sz = 80u;              /* RelationGroup */
+    else if (rel == 0xFFFFu) need_sz = ncpu * 48u + 80u;
+    else { *plen = 0; return 1; }
+    if (!buf || *plen < need_sz) { *plen = need_sz; return fail(c, E_BUF); }
+    memset(buf, 0, need_sz);
+    u32 pos = 0;
+    if (rel == 0 || rel == 0xFFFFu) {
+        for (u32 i = 0; i < ncpu; i++) {
+            u8 *p = buf + pos;
+            u32 r = 0, sz = 48; u16 gc = 1; u64 m = 1ull << i;
+            memcpy(p, &r, 4); memcpy(p + 4, &sz, 4);
+            memcpy(p + 30, &gc, 2); memcpy(p + 32, &m, 8);
+            pos += 48;
+        }
+    } else if (rel == 3) {
+        u32 r = 3, sz = 48; u16 gc = 1;
+        memcpy(buf, &r, 4); memcpy(buf + 4, &sz, 4);
+        memcpy(buf + 30, &gc, 2); memcpy(buf + 32, &mask, 8);
+        pos += 48;
+    }
+    if (rel == 4 || rel == 0xFFFFu) {
+        u8 *p = buf + pos;
+        u32 r = 4, sz = 80; u16 one = 1;
+        memcpy(p, &r, 4); memcpy(p + 4, &sz, 4);
+        memcpy(p + 8, &one, 2); memcpy(p + 10, &one, 2);
+        p[32] = (u8)ncpu; p[33] = (u8)ncpu;
+        memcpy(p + 72, &mask, 8);
+        pos += 80;
+    }
+    *plen = pos;
+    return 1;
+}
+
+/* ---- NT native object/sync/process/system/memory/Rtl calls ---- */
+static char *nt_oa_name(Cpu *c, const u64 *oa) {
+    if (!oa || !oa[2]) return NULL;
+    const u16 *us = (const u16 *)oa[2];
+    if (!us[0]) return NULL;
+    u64 text;
+    memcpy(&text, us + 4, 8);
+    if (!text) return NULL;
+    return str_n(c, true, text, us[0] / 2);
+}
+
+API(NtClose) {
+    u64 h = A(0);
+    if (h >= ~1ull) return 0;
+    if (is_sock(h)) return api_closesocket(c) == 0 ? 0 : 0xC0000008u;
+    return h_close(h) ? 0 : 0xC0000008u;
+}
+ALIAS(ZwClose, NtClose)
+
+API(NtCreateEvent) {
+    u64 *out = P(u64, 0);
+    const u64 *oa = P(u64, 2);
+    u32 etype = U(3); /* 0 = NotificationEvent (manual), 1 = SynchronizationEvent (auto) */
+    bool init = !!U(4);
+    if (!out) return 0xC000000Du;
+    char *name = nt_oa_name(c, oa);
+    Obj *o = obj_new(T_EVENT);
+    o->manual = (etype == 0);
+    o->signaled = init;
+    if (oa && (oa[3] & 2)) o->inherit = true; /* OBJ_INHERIT */
+    if (name && *name) {
+        const char *bn = strrchr(name, '\\');
+        u32 e = shared_open(c, o, bn ? bn + 1 : name, true);
+        if (e && e != E_AEXISTS) { obj_free(o); return status_of(e); }
+        *out = h_add(o);
+        return e == E_AEXISTS ? 0x40000000u : 0; /* STATUS_OBJECT_NAME_EXISTS */
+    }
+    *out = h_add(o);
+    return 0;
+}
+API(NtOpenEvent) {
+    u64 *out = P(u64, 0);
+    const u64 *oa = P(u64, 2);
+    char *name = nt_oa_name(c, oa);
+    if (!out || !name || !*name) return 0xC0000034u;
+    const char *bn = strrchr(name, '\\');
+    Obj *o = obj_new(T_EVENT);
+    u32 e = shared_open(c, o, bn ? bn + 1 : name, false);
+    if (e) { obj_free(o); return status_of(e); }
+    *out = h_add(o);
+    return 0;
+}
+API(NtSetEvent) {
+    HOBJ o = h_get(c, A(0), T_EVENT);
+    if (!o) return 0xC0000008u;
+    PUT(i32, 1, o->signaled ? 1 : 0);
+    signal_obj(o, true);
+    return 0;
+}
+API(NtResetEvent) {
+    HOBJ o = h_get(c, A(0), T_EVENT);
+    if (!o) return 0xC0000008u;
+    PUT(i32, 1, o->signaled ? 1 : 0);
+    signal_obj(o, false);
+    return 0;
+}
+API(NtClearEvent) {
+    HOBJ o = h_get(c, A(0), T_EVENT);
+    if (!o) return 0xC0000008u;
+    signal_obj(o, false);
+    return 0;
+}
+API(NtQueryEvent) {
+    HOBJ o = h_get(c, A(0), T_EVENT);
+    u8 *out = P(u8, 2);
+    u32 len = U(3);
+    if (!o) return 0xC0000008u;
+    if (U(1) != 0) return 0xC0000003u;
+    PUT(u32, 4, 8);
+    if (!out || len < 8) return 0xC0000004u;
+    u32 et = o->manual ? 0 : 1, st = o->signaled ? 1 : 0;
+    memcpy(out, &et, 4); memcpy(out + 4, &st, 4);
+    return 0;
+}
+API(NtWaitForSingleObject) {
+    u64 h = A(0);
+    bool alert = !!U(1);
+    const i64 *to = P(i64, 2);
+    u32 ms = 0xFFFFFFFFu;
+    if (to) {
+        i64 v = *to;
+        if (v == 0) ms = 0;
+        else if (v < 0) ms = (u32)((-v) / 10000);
+        else { i64 d = v - (i64)now_ft(); ms = d > 0 ? (u32)(d / 10000) : 0; }
+    }
+    if (alert && apc_drain(c)) return 0x000000C0u; /* STATUS_USER_APC */
+    u64 sr0 = c->r[RCX], sr1 = c->r[RDX];
+    c->r[RCX] = h; c->r[RDX] = ms;
+    u64 r = api_WaitForSingleObject(c);
+    c->r[RCX] = sr0; c->r[RDX] = sr1;
+    if (alert && apc_drain(c)) return 0x000000C0u;
+    if (r == 0) return 0;
+    if (r == 0x80) return 0x80; /* STATUS_ABANDONED_WAIT_0 */
+    if (r == 258) return 258;   /* STATUS_TIMEOUT */
+    return 0xC0000008u;
+}
+
+API(NtCreateMutant) {
+    u64 *out = P(u64, 0);
+    const u64 *oa = P(u64, 2);
+    bool own = !!U(3);
+    if (!out) return 0xC000000Du;
+    char *name = nt_oa_name(c, oa);
+    Obj *o = obj_new(T_MUTEX);
+    if (own) { o->owner = g_self_thread(c) ? g_self_thread(c)->id : 1; o->depth = 1; }
+    if (oa && (oa[3] & 2)) o->inherit = true;
+    if (name && *name) {
+        const char *bn = strrchr(name, '\\');
+        u32 e = shared_open(c, o, bn ? bn + 1 : name, true);
+        if (e && e != E_AEXISTS) { obj_free(o); return status_of(e); }
+        *out = h_add(o);
+        return e == E_AEXISTS ? 0x40000000u : 0;
+    }
+    *out = h_add(o);
+    return 0;
+}
+API(NtOpenMutant) {
+    u64 *out = P(u64, 0);
+    char *name = nt_oa_name(c, P(u64, 2));
+    if (!out || !name || !*name) return 0xC0000034u;
+    const char *bn = strrchr(name, '\\');
+    Obj *o = obj_new(T_MUTEX);
+    u32 e = shared_open(c, o, bn ? bn + 1 : name, false);
+    if (e) { obj_free(o); return status_of(e); }
+    *out = h_add(o);
+    return 0;
+}
+API(NtCreateSemaphore) {
+    u64 *out = P(u64, 0);
+    const u64 *oa = P(u64, 2);
+    i32 init = I(3), mx = I(4);
+    if (!out || mx <= 0 || init < 0 || init > mx) return 0xC000000Du;
+    char *name = nt_oa_name(c, oa);
+    Obj *o = obj_new(T_SEM);
+    o->count = init; o->max = mx;
+    if (oa && (oa[3] & 2)) o->inherit = true;
+    if (name && *name) {
+        const char *bn = strrchr(name, '\\');
+        u32 e = shared_open(c, o, bn ? bn + 1 : name, true);
+        if (e && e != E_AEXISTS) { obj_free(o); return status_of(e); }
+        *out = h_add(o);
+        return e == E_AEXISTS ? 0x40000000u : 0;
+    }
+    *out = h_add(o);
+    return 0;
+}
+API(NtOpenSemaphore) {
+    u64 *out = P(u64, 0);
+    char *name = nt_oa_name(c, P(u64, 2));
+    if (!out || !name || !*name) return 0xC0000034u;
+    const char *bn = strrchr(name, '\\');
+    Obj *o = obj_new(T_SEM);
+    u32 e = shared_open(c, o, bn ? bn + 1 : name, false);
+    if (e) { obj_free(o); return status_of(e); }
+    *out = h_add(o);
+    return 0;
+}
+API(NtQuerySemaphore) {
+    HOBJ o = h_get(c, A(0), T_SEM);
+    u8 *out = P(u8, 2);
+    if (!o) return 0xC0000008u;
+    if (U(1) != 0) return 0xC0000003u;
+    PUT(u32, 4, 8);
+    if (!out || U(3) < 8) return 0xC0000004u;
+    i32 cur = o->count, mx = o->max;
+    memcpy(out, &cur, 4); memcpy(out + 4, &mx, 4);
+    return 0;
+}
+
+API(NtCreateSection) {
+    u64 *out = P(u64, 0);
+    const u64 *oa = P(u64, 2);
+    const u64 *pmax = P(u64, 3);
+    u32 prot = U(4), file_h = U(6);
+    if (!out) return 0xC000000Du;
+    HOBJ f = A(6) ? h_get(c, A(6), T_FILE) : NULL;
+    if (A(6) && !f) return 0xC0000008u;
+    u64 sz = pmax ? *pmax : 0;
+    struct stat st = {0};
+    if (f && fstat(f->fd, &st)) return status_of(err_of(errno));
+    if (!sz) sz = (u64)st.st_size;
+    char *name = nt_oa_name(c, oa);
+    if (name && *name) {
+        const char *bn = strrchr(name, '\\');
+        u64 h = mapping_named(c, bn ? bn + 1 : name, sz, prot, true, f);
+        if (!h) return status_of(get_err(c));
+        *out = h;
+        return get_err(c) == E_AEXISTS ? 0x40000000u : 0;
+    }
+    if (!sz) return 0xC000000Du;
+    Obj *o = obj_new(T_MAP);
+    o->size = sz; o->max = (i32)(prot & 0xff);
+    o->inherit = oa && (oa[3] & 2);
+    if (f) {
+        if ((u64)st.st_size < sz && ftruncate(f->fd, (off_t)sz)) { obj_free(o); return status_of(err_of(errno)); }
+        o->fd = fcntl(f->fd, F_DUPFD_CLOEXEC, 3);
+        if (o->fd < 0) { obj_free(o); return status_of(err_of(errno)); }
+    } else {
+        char t[] = "/tmp/picosoft-map-XXXXXX";
+        o->fd = mkstemp(t);
+        if (o->fd < 0) { obj_free(o); return status_of(err_of(errno)); }
+        unlink(t);
+        fcntl(o->fd, F_SETFD, FD_CLOEXEC);
+        if (ftruncate(o->fd, (off_t)sz)) { obj_free(o); return status_of(err_of(errno)); }
+    }
+    (void)file_h;
+    *out = h_add(o);
+    return 0;
+}
+API(NtOpenSection) {
+    u64 *out = P(u64, 0);
+    char *name = nt_oa_name(c, P(u64, 2));
+    if (!out || !name || !*name) return 0xC0000034u;
+    const char *bn = strrchr(name, '\\');
+    u64 h = mapping_named(c, bn ? bn + 1 : name, 0, U(1), false, NULL);
+    if (!h) return status_of(get_err(c));
+    *out = h;
+    return 0;
+}
+API(NtMapViewOfSection) {
+    HOBJ o = h_get(c, A(0), T_MAP);
+    u64 *pbase = P(u64, 2);
+    u64 *poff = P(u64, 5);
+    u64 *pview = P(u64, 6);
+    u32 prot = U(9);
+    if (!o) return 0xC0000008u;
+    if (!pbase || !pview) return 0xC000000Du;
+    u64 off = poff ? *poff : 0;
+    u64 want = *pbase;
+    u64 n = *pview ? *pview : (off < o->size ? o->size - off : 0);
+    if (off >= o->size || n > o->size - off) return 0xC000000Du;
+    u64 pre = off & (g_pg - 1);
+    bool wr = (prot & 0xCCu) != 0; /* PAGE_READWRITE / WRITECOPY / EXECUTE_READWRITE */
+    bool cow = (prot == 8 || prot == 0x80);
+    void *p = mmap((void *)want, n + pre, PROT_READ | (wr ? PROT_WRITE : 0), cow ? MAP_PRIVATE : MAP_SHARED, o->fd, (off_t)(off - pre));
+    if (p == MAP_FAILED) return status_of(err_of(errno));
+    if (want && (u64)p != want) { munmap(p, n + pre); return 0xC0000018u; /* STATUS_CONFLICTING_ADDRESSES */ }
+    u64 rlen = (n + pre + g_pg - 1) & ~(g_pg - 1);
+    region_add((u64)p, rlen, wr ? 4 : 2, 0x40000, true, o);
+    o = NULL;
+    *pbase = (u64)p + pre;
+    *pview = rlen;
+    return 0;
+}
+API(NtUnmapViewOfSection) {
+    return region_free(A(1), false) ? 0 : 0xC0000019u;
+}
+
+API(NtQuerySystemTime) { if (!A(0)) return 0xC000000Du; *P(u64, 0) = now_ft(); return 0; }
+API(NtQueryTimerResolution) { PUT(u32, 0, 156250); PUT(u32, 1, 5000); PUT(u32, 2, 10000); return 0; }
+API(NtAllocateLocallyUniqueId) {
+    static _Atomic u64 luid_seq = 0x1000;
+    if (!A(0)) return 0xC000000Du;
+    u64 v = atomic_fetch_add(&luid_seq, 1);
+    memcpy(P(void, 0), &v, 8);
+    return 0;
+}
+API(NtFlushBuffersFile) {
+    HOBJ o = h_get(c, A(0), T_FILE);
+    u64 *io = P(u64, 1);
+    if (!o) return 0xC0000008u;
+    int r = fsync(o->fd);
+    return nt_done(io, (r && errno != EINVAL && errno != EROFS) ? status_of(err_of(errno)) : 0, 0);
+}
+API(NtQueryAttributesFile) {
+    char *n = nt_oa_name(c, P(u64, 0));
+    u64 *q = P(u64, 1);
+    if (!n || !q) return 0xC000000Du;
+    if (!strncmp(n, "\\??\\", 4)) n += 4;
+    char *h = host_path(c, n);
+    struct stat st;
+    if (!h || lstat(h, &st)) return status_of(err_of(errno));
+    q[0] = ft_of(BTIM(&st)); q[1] = ft_of(ATIM(&st)); q[2] = ft_of(MTIM(&st)); q[3] = ft_of(CTIM(&st));
+    q[4] = attrs_of(&st, h);
+    return 0;
+}
+API(NtQueryVirtualMemory) {
+    u32 cls = U(2);
+    if (cls == 0) { /* MemoryBasicInformation */
+        if (A(4) < 48) return 0xC0000004u;
+        u64 sr0 = c->r[RCX], sr1 = c->r[RDX], sr2 = c->r[R8];
+        c->r[RCX] = A(1); c->r[RDX] = A(3); c->r[R8] = A(4);
+        u64 r = api_VirtualQuery(c);
+        c->r[RCX] = sr0; c->r[RDX] = sr1; c->r[R8] = sr2;
+        PUT(u64, 5, r);
+        return r ? 0 : 0xC000000Du;
+    }
+    return 0xC0000003u;
+}
+API(NtQuerySystemInformation) {
+    u32 cls = U(0), len = U(2);
+    u8 *out = P(u8, 1);
+    switch (cls) {
+    case 0: { /* SystemBasicInformation (64 bytes on x64) */
+        PUT(u32, 3, 64);
+        if (!out || len < 64) return 0xC0000004u;
+        memset(out, 0, 64);
+        u32 pg = 4096, gran = 65536, ncpu = (u32)sysconf(_SC_NPROCESSORS_ONLN);
+        u32 pages = 1024 * 1024;
+        u64 lo = 65536, hi = 0x7FFFFFFEFFFFull, mask = cpu_mask();
+        memcpy(out + 8, &pg, 4);
+        memcpy(out + 12, &pages, 4);
+        memcpy(out + 24, &gran, 4);
+        memcpy(out + 32, &lo, 8);
+        memcpy(out + 40, &hi, 8);
+        memcpy(out + 48, &mask, 8);
+        out[56] = (u8)(ncpu > 64 ? 64 : ncpu);
+        return 0;
+    }
+    case 3: { /* SystemTimeOfDayInformation (48 bytes) */
+        PUT(u32, 3, 48);
+        if (!out || len < 48) return 0xC0000004u;
+        memset(out, 0, 48);
+        u64 cur = now_ft(), boot = cur - now_ns() / 100;
+        memcpy(out, &boot, 8); memcpy(out + 8, &cur, 8);
+        return 0;
+    }
+    case 1: { /* SystemProcessorInformation (12 bytes) */
+        PUT(u32, 3, 12);
+        if (!out || len < 12) return 0xC0000004u;
+        memset(out, 0, 12);
+        u16 arch = ps_exe && ps_exe->machine == 0xAA64 ? 12 : 9;
+        memcpy(out, &arch, 2);
+        return 0;
+    }
+    }
+    return 0xC0000003u;
+}
+API(NtQueryInformationProcess) {
+    HOBJ o = h_get(c, A(0), T_PROC);
+    u32 cls = U(1), len = U(3);
+    u8 *out = P(u8, 2);
+    if (!o) return 0xC0000008u;
+    switch (cls) {
+    case 0: { /* ProcessBasicInformation (48 bytes on x64) */
+        PUT(u32, 4, 48);
+        if (!out || len < 48) return 0xC0000004u;
+        memset(out, 0, 48);
+        u64 peb = 0; memcpy(&peb, c->teb + 0x60, 8);
+        u64 aff = cpu_mask(), pid = (u64)(o == &g_self_proc ? getpid() : o->pid), ppid = (u64)getppid();
+        memcpy(out + 8, &peb, 8);
+        memcpy(out + 16, &aff, 8);
+        memcpy(out + 32, &pid, 8);
+        memcpy(out + 40, &ppid, 8);
+        return 0;
+    }
+    case 7: case 26: { /* ProcessDebugPort / ProcessWow64Information */
+        PUT(u32, 4, 8);
+        if (!out || len < 8) return 0xC0000004u;
+        memset(out, 0, 8);
+        return 0;
+    }
+    case 27: { /* ProcessImageFileName (UNICODE_STRING + UTF-16) */
+        const char *p = g_pgmptr ? g_pgmptr : "";
+        char buf[PATH_MAX + 64];
+        if (p[0] && p[1] == ':') snprintf(buf, sizeof buf, "\\Device\\HarddiskVolume%d%s", (p[0] == 'Z' || p[0] == 'z') ? 2 : 1, p + 2);
+        else snprintf(buf, sizeof buf, "%s", p);
+        u32 chars = str_units(true, buf) - 1, bytes = chars * 2, need_sz = 16 + bytes + 2;
+        PUT(u32, 4, need_sz);
+        if (!out || len < need_sz) return 0xC0000004u;
+        u16 l16 = (u16)bytes, ml16 = (u16)(bytes + 2);
+        u64 ptr = (u64)(out + 16);
+        memset(out, 0, 16);
+        memcpy(out, &l16, 2); memcpy(out + 2, &ml16, 2); memcpy(out + 8, &ptr, 8);
+        str_out(true, ptr, chars + 1, buf);
+        return 0;
+    }
+    }
+    return 0xC0000003u;
+}
+API(NtQueryInformationThread) {
+    HOBJ o = h_get(c, A(0), T_THREAD);
+    u32 cls = U(1), len = U(3);
+    u8 *out = P(u8, 2);
+    if (!o) return 0xC0000008u;
+    if (cls == 0) { /* ThreadBasicInformation (48 bytes) */
+        PUT(u32, 4, 48);
+        if (!out || len < 48) return 0xC0000004u;
+        memset(out, 0, 48);
+        u64 teb = (u64)c->teb, pid = (u64)getpid(), tid = o->id, aff = cpu_mask();
+        memcpy(out + 8, &teb, 8);
+        memcpy(out + 16, &pid, 8);
+        memcpy(out + 24, &tid, 8);
+        memcpy(out + 32, &aff, 8);
+        return 0;
+    }
+    return 0xC0000003u;
+}
+API(NtSetInformationThread) {
+    HOBJ o = h_get(c, A(0), T_THREAD);
+    if (!o) return 0xC0000008u;
+    if (U(1) == 4 || U(1) == 17) return 0; /* ThreadAffinityMask / ThreadHideFromDebugger */
+    return 0;
+}
+API(NtOpenProcessToken) {
+    u64 sr0 = c->r[RCX], sr1 = c->r[RDX], sr2 = c->r[R8];
+    c->r[RCX] = A(0); c->r[RDX] = A(1); c->r[R8] = A(2);
+    u64 ok = api_OpenProcessToken(c);
+    c->r[RCX] = sr0; c->r[RDX] = sr1; c->r[R8] = sr2;
+    return ok ? 0 : status_of(get_err(c));
+}
+API(NtOpenThreadToken) { return 0xC000007Cu; /* STATUS_NO_TOKEN */ }
+API(NtQueryInformationToken) {
+    u64 sr0 = c->r[RCX], sr1 = c->r[RDX], sr2 = c->r[R8], sr3 = c->r[R9];
+    u64 ok = api_GetTokenInformation(c);
+    c->r[RCX] = sr0; c->r[RDX] = sr1; c->r[R8] = sr2; c->r[R9] = sr3;
+    return ok ? 0 : status_of(get_err(c));
+}
+API(NtDuplicateToken) {
+    HOBJ o = h_get(c, A(0), T_TOKEN);
+    u64 *out = P(u64, 5);
+    if (!o) return 0xC0000008u;
+    if (!out) return 0xC000000Du;
+    *out = token_open(U(1) ? U(1) : (u32)o->max);
+    return 0;
+}
+API(NtAdjustPrivilegesToken) { return 0; }
+API(NtSetInformationToken) { return 0xC0000003u; }
+API(NtAccessCheck) {
+    u64 sr0 = c->r[RCX];
+    u64 ok = api_AccessCheck(c);
+    c->r[RCX] = sr0;
+    return ok ? 0 : status_of(get_err(c));
+}
+API(NtPrivilegeCheck) {
+    if (!token_ok(c, A(0), 8)) return 0xC0000008u;
+    PUT(u8, 2, 0);
+    return 0;
+}
+API(NtCreateDirectoryObject) {
+    u64 *out = P(u64, 0);
+    if (!out) return 0xC000000Du;
+    Obj *o = obj_new(T_SNAP);
+    char *n = nt_oa_name(c, P(u64, 2));
+    if (n) o->name = strdup(n);
+    *out = h_add(o);
+    return 0;
+}
+API(NtOpenDirectoryObject) {
+    u64 *out = P(u64, 0);
+    if (!out) return 0xC000000Du;
+    Obj *o = obj_new(T_SNAP);
+    char *n = nt_oa_name(c, P(u64, 2));
+    if (n) o->name = strdup(n);
+    *out = h_add(o);
+    return 0;
+}
+API(NtQueryDirectoryObject) { return 0x8000001Au; /* STATUS_NO_MORE_ENTRIES */ }
+API(NtOpenSymbolicLinkObject) { return 0xC0000034u; }
+API(NtQuerySymbolicLinkObject) { return 0xC0000008u; }
+API(NtCreateSymbolicLinkObject) { return 0xC0000022u; }
+API(NtCreateJobObject) { u64 *out = P(u64, 0); if (!out) return 0xC000000Du; *out = h_add(obj_new(T_JOB)); return 0; }
+API(NtAssignProcessToJobObject) {
+    u64 ok = api_AssignProcessToJobObject(c);
+    return ok ? 0 : status_of(get_err(c));
+}
+API(NtQueryInformationJobObject) {
+    u64 ok = api_QueryInformationJobObject(c);
+    return ok ? 0 : status_of(get_err(c));
+}
+API(NtSetInformationJobObject) {
+    u64 ok = api_SetInformationJobObject(c);
+    return ok ? 0 : status_of(get_err(c));
+}
+API(NtLockFile) {
+    HOBJ o = h_get(c, A(0), T_FILE);
+    u64 *io = P(u64, 4);
+    if (!o) return 0xC0000008u;
+    int r = flock(o->fd, (U(9) ? LOCK_EX : LOCK_SH) | (U(8) ? LOCK_NB : 0));
+    return nt_done(io, r ? 0xC0000054u : 0, 0);
+}
+API(NtUnlockFile) {
+    HOBJ o = h_get(c, A(0), T_FILE);
+    u64 *io = P(u64, 1);
+    if (!o) return 0xC0000008u;
+    flock(o->fd, LOCK_UN);
+    return nt_done(io, 0, 0);
+}
+API(NtQueryEaFile) { HOBJ o = h_get(c, A(0), T_FILE); if (!o) return 0xC0000008u; return nt_done(P(u64, 1), 0xC000004Fu, 0); }
+API(NtFsControlFile) {
+    HOBJ o = h_get(c, A(0), T_FILE);
+    u64 *io = P(u64, 4);
+    if (!o) return 0xC0000008u;
+    return nt_done(io, 0xC0000010u, 0); /* STATUS_INVALID_DEVICE_REQUEST */
+}
+
+/* ---- Rtl* string / heap / wait / SID / SD helpers ---- */
+ALIAS(RtlAllocateHeap, HeapAlloc)
+ALIAS(RtlFreeHeap, HeapFree)
+ALIAS(RtlWaitOnAddress, WaitOnAddress)
+ALIAS(RtlWakeAddressSingle, WakeByAddressAll)
+ALIAS(RtlLengthSid, GetLengthSid)
+ALIAS(RtlCopySid, CopySid)
+ALIAS(RtlEqualSid, EqualSid)
+ALIAS(RtlInitializeSid, InitializeSid)
+ALIAS(RtlSubAuthoritySid, GetSidSubAuthority)
+ALIAS(RtlSubAuthorityCountSid, GetSidSubAuthorityCount)
+ALIAS(RtlIdentifierAuthoritySid, GetSidIdentifierAuthority)
+API(RtlEqualPrefixSid) {
+    const u8 *a = P(u8, 0), *b = P(u8, 1);
+    if (!sid_ok(a) || !sid_ok(b) || a[1] != b[1] || a[1] < 1) return 0;
+    return memcmp(a, b, (size_t)(8 + 4 * (a[1] - 1))) == 0;
+}
+API(RtlInitUnicodeString) {
+    u8 *dst = P(u8, 0);
+    const u16 *src = P(u16, 1);
+    if (!dst) return 0;
+    u16 len = 0, maxl = 0;
+    if (src) { size_t n = len16(src); len = (u16)(n * 2); maxl = (u16)(len + 2); }
+    memcpy(dst, &len, 2); memcpy(dst + 2, &maxl, 2);
+    u64 ptr = (u64)src;
+    memcpy(dst + 8, &ptr, 8);
+    return 0;
+}
+API(RtlInitAnsiString) {
+    u8 *dst = P(u8, 0);
+    const char *src = P(char, 1);
+    if (!dst) return 0;
+    u16 len = 0, maxl = 0;
+    if (src) { size_t n = strlen(src); len = (u16)n; maxl = (u16)(n + 1); }
+    memcpy(dst, &len, 2); memcpy(dst + 2, &maxl, 2);
+    u64 ptr = (u64)src;
+    memcpy(dst + 8, &ptr, 8);
+    return 0;
+}
+API(RtlFreeUnicodeString) {
+    u8 *u = P(u8, 0);
+    if (!u) return 0;
+    u64 ptr = 0; memcpy(&ptr, u + 8, 8);
+    free((void *)ptr);
+    memset(u, 0, 16);
+    return 0;
+}
+API(RtlUpcaseUnicodeChar) { return up(U(0)); }
+static i32 rtl_cmp_ustr(const u8 *a, const u8 *b, bool ci) {
+    u16 la = 0, lb = 0; u64 pa = 0, pb = 0;
+    memcpy(&la, a, 2); memcpy(&pa, a + 8, 8);
+    memcpy(&lb, b, 2); memcpy(&pb, b + 8, 8);
+    u32 na = la / 2, nb = lb / 2, n = na < nb ? na : nb;
+    const u16 *sa = (const u16 *)pa, *sb = (const u16 *)pb;
+    for (u32 i = 0; i < n; i++) {
+        u32 ca = ci ? up(sa[i]) : sa[i], cb = ci ? up(sb[i]) : sb[i];
+        if (ca != cb) return ca < cb ? -1 : 1;
+    }
+    return na < nb ? -1 : na > nb ? 1 : 0;
+}
+API(RtlCompareUnicodeString) { return (u64)(i64)rtl_cmp_ustr(P(u8, 0), P(u8, 1), !!U(2)); }
+API(RtlEqualUnicodeString) { return rtl_cmp_ustr(P(u8, 0), P(u8, 1), !!U(2)) == 0; }
+API(RtlPrefixUnicodeString) {
+    const u8 *pre = P(u8, 0), *str = P(u8, 1);
+    bool ci = !!U(2);
+    u16 lp = 0, ls = 0; u64 pp = 0, ps = 0;
+    memcpy(&lp, pre, 2); memcpy(&pp, pre + 8, 8);
+    memcpy(&ls, str, 2); memcpy(&ps, str + 8, 8);
+    if (lp > ls) return 0;
+    const u16 *sp = (const u16 *)pp, *ss = (const u16 *)ps;
+    for (u32 i = 0; i < (u32)(lp / 2); i++) {
+        u32 ca = ci ? up(sp[i]) : sp[i], cb = ci ? up(ss[i]) : ss[i];
+        if (ca != cb) return 0;
+    }
+    return 1;
+}
+API(RtlCopyUnicodeString) {
+    u8 *dst = P(u8, 0); const u8 *src = P(u8, 1);
+    if (!dst) return 0;
+    if (!src) { u16 z = 0; memcpy(dst, &z, 2); return 0; }
+    u16 ls = 0, md = 0; u64 ps = 0, pd = 0;
+    memcpy(&ls, src, 2); memcpy(&ps, src + 8, 8);
+    memcpy(&md, dst + 2, 2); memcpy(&pd, dst + 8, 8);
+    u16 cp = ls < md ? ls : md;
+    if (cp && pd && ps) memcpy((void *)pd, (void *)ps, cp);
+    memcpy(dst, &cp, 2);
+    if (cp + 2 <= md && pd) { u16 z = 0; memcpy((u8 *)pd + cp, &z, 2); }
+    return 0;
+}
+API(RtlAppendUnicodeToString) {
+    u8 *dst = P(u8, 0); const u16 *src = P(u16, 1);
+    if (!src) return 0;
+    u16 ld = 0, md = 0; u64 pd = 0;
+    memcpy(&ld, dst, 2); memcpy(&md, dst + 2, 2); memcpy(&pd, dst + 8, 8);
+    u32 add = (u32)(len16(src) * 2);
+    if ((u32)ld + add > md) return 0xC0000023u;
+    memcpy((u8 *)pd + ld, src, add);
+    ld = (u16)(ld + add);
+    memcpy(dst, &ld, 2);
+    if (ld + 2 <= md) { u16 z = 0; memcpy((u8 *)pd + ld, &z, 2); }
+    return 0;
+}
+API(RtlAppendUnicodeStringToString) {
+    u8 *dst = P(u8, 0); const u8 *src = P(u8, 1);
+    if (!src) return 0;
+    u16 ld = 0, md = 0, ls = 0; u64 pd = 0, ps = 0;
+    memcpy(&ld, dst, 2); memcpy(&md, dst + 2, 2); memcpy(&pd, dst + 8, 8);
+    memcpy(&ls, src, 2); memcpy(&ps, src + 8, 8);
+    if ((u32)ld + ls > md) return 0xC0000023u;
+    if (ls) memcpy((u8 *)pd + ld, (void *)ps, ls);
+    ld = (u16)(ld + ls);
+    memcpy(dst, &ld, 2);
+    if (ld + 2 <= md) { u16 z = 0; memcpy((u8 *)pd + ld, &z, 2); }
+    return 0;
+}
+static u64 rtl_case_ustr(u8 *dst, const u8 *src, bool alloc, bool to_up) {
+    u16 ls = 0; u64 ps = 0;
+    memcpy(&ls, src, 2); memcpy(&ps, src + 8, 8);
+    u16 md = 0; u64 pd = 0;
+    if (alloc) {
+        md = (u16)(ls + 2);
+        pd = (u64)need(malloc(md));
+        memcpy(dst + 2, &md, 2); memcpy(dst + 8, &pd, 8);
+    } else {
+        memcpy(&md, dst + 2, 2); memcpy(&pd, dst + 8, 8);
+        if (ls > md) return 0xC0000023u;
+    }
+    const u16 *in = (const u16 *)ps;
+    u16 *out = (u16 *)pd;
+    for (u32 i = 0; i < (u32)(ls / 2); i++) out[i] = (u16)(to_up ? up(in[i]) : low(in[i]));
+    if (ls + 2 <= md) out[ls / 2] = 0;
+    memcpy(dst, &ls, 2);
+    return 0;
+}
+API(RtlUpcaseUnicodeString) { return rtl_case_ustr(P(u8, 0), P(u8, 1), !!U(2), true); }
+API(RtlDowncaseUnicodeString) { return rtl_case_ustr(P(u8, 0), P(u8, 1), !!U(2), false); }
+API(RtlUnicodeStringToAnsiString) {
+    u8 *dst = P(u8, 0); const u8 *src = P(u8, 1); bool alloc = !!U(2);
+    u16 ls = 0; u64 ps = 0;
+    memcpy(&ls, src, 2); memcpy(&ps, src + 8, 8);
+    u32 bytes = ps_utf16_to_8((const u16 *)ps, ls / 2, NULL, 0);
+    u16 md = 0; u64 pd = 0;
+    if (alloc) {
+        md = (u16)(bytes + 1);
+        pd = (u64)need(malloc(md));
+        memcpy(dst + 2, &md, 2); memcpy(dst + 8, &pd, 8);
+    } else {
+        memcpy(&md, dst + 2, 2); memcpy(&pd, dst + 8, 8);
+        if (bytes + 1 > md) return 0xC0000023u;
+    }
+    ps_utf16_to_8((const u16 *)ps, ls / 2, (char *)pd, bytes);
+    ((char *)pd)[bytes] = 0;
+    u16 l16 = (u16)bytes;
+    memcpy(dst, &l16, 2);
+    return 0;
+}
+API(RtlSetCurrentDirectory_U) {
+    const u8 *u = P(u8, 0);
+    u16 ls = 0; u64 ps = 0;
+    memcpy(&ls, u, 2); memcpy(&ps, u + 8, 8);
+    char *s = str_n(c, true, ps, ls / 2);
+    char *h = host_path(c, s);
+    return (h && !chdir(h)) ? 0 : status_of(err_of(errno));
+}
+API(RtlCreateSecurityDescriptor) { return api_InitializeSecurityDescriptor(c) ? 0 : 0xC0000058u; }
+API(RtlCreateAcl) {
+    u8 *acl = P(u8, 0); u32 sz = U(1), rev = U(2);
+    if (!acl || sz < 8 || (rev != 2 && rev != 4)) return 0xC000000Du;
+    memset(acl, 0, 8);
+    acl[0] = (u8)rev;
+    u16 sz16 = (u16)sz;
+    memcpy(acl + 2, &sz16, 2);
+    return 0;
+}
+API(RtlGetControlSecurityDescriptor) { return api_GetSecurityDescriptorControl(c) ? 0 : 0xC0000079u; }
+API(RtlGetOwnerSecurityDescriptor) { return api_GetSecurityDescriptorOwner(c) ? 0 : 0xC0000079u; }
+API(RtlGetGroupSecurityDescriptor) { return api_GetSecurityDescriptorGroup(c) ? 0 : 0xC0000079u; }
+API(RtlGetDaclSecurityDescriptor) { return api_GetSecurityDescriptorDacl(c) ? 0 : 0xC0000079u; }
+API(RtlSetOwnerSecurityDescriptor) { return api_SetSecurityDescriptorOwner(c) ? 0 : 0xC0000079u; }
+API(RtlSetGroupSecurityDescriptor) { return api_SetSecurityDescriptorGroup(c) ? 0 : 0xC0000079u; }
+API(RtlSetDaclSecurityDescriptor) { return api_SetSecurityDescriptorDacl(c) ? 0 : 0xC0000079u; }
+
+/* ---- Wide CRT _wspawn* / _wexec* ---- */
+static char **wstrv_to_utf8(Cpu *c, const u16 *const *wv) {
+    if (!wv) return NULL;
+    int n = 0;
+    while (wv[n]) n++;
+    char **v = need(calloc((size_t)n + 1, sizeof *v));
+    for (int i = 0; i < n; i++) v[i] = strdup(str_in(c, true, (u64)wv[i]));
+    return v;
+}
+static void free_strv(char **v) {
+    if (!v) return;
+    for (int i = 0; v[i]; i++) free(v[i]);
+    free(v);
+}
+static u64 crt_wspawn(Cpu *c, int mode, bool search_path, bool has_env) {
+    char *cmd = str_in(c, true, A(1));
+    char **av = wstrv_to_utf8(c, P(const u16 *, 2));
+    char **ev = has_env ? wstrv_to_utf8(c, P(const u16 *, 3)) : NULL;
+    i64 r = crt_spawn(c, mode, cmd, av, ev, search_path);
+    free_strv(av); free_strv(ev);
+    return (u64)r;
+}
+API(_wspawnv) { return crt_wspawn(c, I(0), false, false); }
+API(_wspawnve) { return crt_wspawn(c, I(0), false, true); }
+API(_wspawnvp) { return crt_wspawn(c, I(0), true, false); }
+API(_wspawnvpe) { return crt_wspawn(c, I(0), true, true); }
+API(_wexecv) { char *cmd = str_in(c, true, A(0)); char **av = wstrv_to_utf8(c, P(const u16 *, 1)); i64 r = crt_spawn(c, 2, cmd, av, NULL, false); free_strv(av); return (u64)r; }
+API(_wexecvp) { char *cmd = str_in(c, true, A(0)); char **av = wstrv_to_utf8(c, P(const u16 *, 1)); i64 r = crt_spawn(c, 2, cmd, av, NULL, true); free_strv(av); return (u64)r; }
+API(_wexecve) { char *cmd = str_in(c, true, A(0)); char **av = wstrv_to_utf8(c, P(const u16 *, 1)); char **ev = wstrv_to_utf8(c, P(const u16 *, 2)); i64 r = crt_spawn(c, 2, cmd, av, ev, false); free_strv(av); free_strv(ev); return (u64)r; }
+API(_wexecvpe) { char *cmd = str_in(c, true, A(0)); char **av = wstrv_to_utf8(c, P(const u16 *, 1)); char **ev = wstrv_to_utf8(c, P(const u16 *, 2)); i64 r = crt_spawn(c, 2, cmd, av, ev, true); free_strv(av); free_strv(ev); return (u64)r; }

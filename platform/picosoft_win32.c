@@ -1416,8 +1416,8 @@ AW(ExpandEnvironmentStrings) {
     free(o);
     return k;
 }
-static char *g_cmd;
-static u16 *g_cmdw;
+static char *g_cmd, *g_pgmptr;
+static u16 *g_cmdw, *g_wpgmptr;
 API(GetCommandLineW) { return (u64)g_cmdw; }
 API(GetCommandLineA) { return (u64)g_cmd; }
 static char **split_args(const char *s, int *n) { /* the C runtime's rules for quotes and backslashes */
@@ -2982,7 +2982,7 @@ ALIAS(GetProcessMemoryInfo, K32GetProcessMemoryInfo)
 
 /* ---- modules ---- */
 static Module *mod_of(u64 h) { if (!h) return ps_exe; for (Module *m = ps_modules; m; m = m->next) if ((u64)m->base == h) return m; return NULL; }
-static char *mod_path(Cpu *c, Module *m) { if (m->path) { char t[PATH_MAX]; return win_path(c, realpath(m->path, t) ? t : m->path); } char *t = tmp(c, 100); sprintf(t, "C:\\windows\\system32\\%s", m->name); return t; }
+static char *mod_path(Cpu *c, Module *m) { if (m->path) { char t[PATH_MAX]; return win_path(c, own_path(m->path, t) ? t : m->path); } char *t = tmp(c, 100); sprintf(t, "C:\\windows\\system32\\%s", m->name); return t; }
 AW(GetModuleHandle) { char *n = str_in(c, W, A(0)); Module *m = n ? ps_module_named(n) : ps_exe; if (!m && n && ps_system_dll(n)) { char e[300]; m = ps_load_name(n, e, sizeof e); } return m ? (u64)m->base : fail(c, E_MOD); }
 AW(GetModuleHandleEx) { u32 f = U(0); Module *m; if (f & 4) m = ps_module_at(A(1)); else { char *n = str_in(c, W, A(1)); m = n ? ps_module_named(n) : ps_exe; } PUT(u64, 2, m ? (u64)m->base : 0); return m ? 1 : fail(c, E_MOD); }
 AW(GetModuleFileName) {
@@ -3437,7 +3437,7 @@ static int errno_win(int e) { /* host errno as the Windows C library numbers it 
     if (e == ETIMEDOUT) return 138;
     return 22;
 }
-static void set_errno(Cpu *c, int e) { *c_errno(c) = errno_win(e); }
+static void set_errno(Cpu *c, int e) { *c_errno(c) = errno_win(e); if (e) set_err(c, err_of(e)); }
 API(_errno) { return (u64)c_errno(c); }
 API(__doserrno) { return (u64)(c->teb + 0x68); }
 API(_set_errno) { *c_errno(c) = I(0); return 0; }
@@ -4344,7 +4344,7 @@ API(_get_narrow_winmain_command_line) { (void)c; char *p = g_cmd; bool q = false
 API(_get_wide_winmain_command_line) { (void)c; u16 *p = g_cmdw; bool q = false; while (*p && (q || (*p != ' ' && *p != '\t'))) { if (*p == '"') q = !q; p++; } while (*p == ' ' || *p == '\t') p++; return (u64)p; }
 API(__getmainargs) { env_blocks(); PUT(i32, 0, g_argc); *P(u64, 1) = (u64)g_argv; *P(u64, 2) = (u64)g_cenv; return 0; }
 API(__wgetmainargs) { env_blocks(); PUT(i32, 0, g_argc); *P(u64, 1) = (u64)g_wargv; *P(u64, 2) = (u64)g_wenv; return 0; }
-API(_get_pgmptr) { *P(u64, 0) = (u64)g_argv[0]; return 0; }
+API(_get_pgmptr) { *P(u64, 0) = (u64)(g_pgmptr ? g_pgmptr : g_argv[0]); return 0; }
 CONST(_ismbblead, 0)
 #include "picosoft_wow.inc"
 static u64 api___timezone(Cpu *c); static u64 api___daylight(Cpu *c); static u64 api___tzname(Cpu *c);
@@ -4367,8 +4367,8 @@ u64 ps_data_export(const char *n) {
     if (!strcmp(n, "_timezone")) return api___timezone(NULL);
     if (!strcmp(n, "_daylight")) return api___daylight(NULL);
     if (!strcmp(n, "_tzname")) return api___tzname(NULL);
-    if (!strcmp(n, "_pgmptr")) return (u64)&g_argv[0];
-    if (!strcmp(n, "_wpgmptr")) return (u64)&g_wargv[0];
+    if (!strcmp(n, "_pgmptr")) return (u64)&g_pgmptr;
+    if (!strcmp(n, "_wpgmptr")) return (u64)&g_wpgmptr;
     if (!strcmp(n, "_pctype")) { for (u32 i = 0; i < 128; i++) ctab[i + 1] = (u16)ctype16(i); ctp = (u64)(ctab + 1); return (u64)&ctp; }
     (void)iob;
     return 0;
@@ -10676,7 +10676,9 @@ static _Noreturn void start(void) {
     thread_new(c, g_tid);
     atomic_fetch_add(&g_tid, 4);
     ((Obj *)c->thread)->refs = 1 << 20;
-    char *exe = win_path(c, ps_opt.exe);
+    char exe_abs[PATH_MAX];
+    char *exe = win_path(c, own_path(ps_opt.exe, exe_abs) ? exe_abs : ps_opt.exe);
+    g_pgmptr = strdup(exe); g_wpgmptr = wide_dup(exe);
     if (ps_opt.cmdline) g_cmd = ps_opt.cmdline;
     else { Out o = {0}; if (strchr(exe, ' ')) quote_arg(&o, exe); else out_text(&o, exe, strlen(exe)); for (int i = 0; i < ps_opt.argc; i++) { out_ch(&o, ' '); quote_arg(&o, ps_opt.argv[i]); } out_ch(&o, 0); g_cmd = (char *)o.p; }
     g_cmdw = wide_dup(g_cmd);

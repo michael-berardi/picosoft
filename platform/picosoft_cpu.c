@@ -2414,7 +2414,7 @@ static void on_fault(Cpu *c) {
     ps_capture(c, ctx);
     rec[0] = c->fcode;
     rec[2] = c->rip;
-    if (c->fcode == 0xC0000005) { rec[3] = 2; rec[4] = (u64)c->fwrite; rec[5] = c->faddr; }
+    if (c->fcode == 0xC0000005 || c->fcode == 0x80000001) { rec[3] = 2; rec[4] = (u64)c->fwrite; rec[5] = c->faddr; }
     if (c->fcode == 0xC0000409) { char b[128]; ps_fatal(c->fcode, "the program stopped itself (fast fail) at %s", where(c->rip, b, sizeof b)); }
     ps_dispatch(c, (u8 *)rec, ctx);
 }

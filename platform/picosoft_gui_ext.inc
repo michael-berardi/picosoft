@@ -818,6 +818,7 @@ API(InsertMenuA) {
 }
 
 /* Render top-level window's menu bar cleanly above client pixels in snapshot(). */
+static void dump_gui_tree(Wnd *w);
 static void snapshot_with_menubar(Wnd *w) {
     Menu *m = (!w->parent && w->menu) ? menu(w->menu) : NULL;
     int mh = (m && m->n > 0) ? 22 : 0;
@@ -852,6 +853,7 @@ static void snapshot_with_menubar(Wnd *w) {
     }
     memcpy(g_shot + (size_t)mh * (size_t)sw, w->bm.px, (size_t)sw * (size_t)w->bm.h * 4);
     g_shot_w = sw; g_shot_h = sh;
+    if (getenv("PICOSOFT_DUMP_GUI")) dump_gui_tree(w);
 }
 
 /* ---- 4. Window Properties, Subclassing, Scrollbars, Hooks, Drawing ---- */
@@ -1336,7 +1338,7 @@ static u64 dlg_wrapper_proc(Cpu *c) {
         destroy(c, w);
         return 0;
     }
-    return def_proc(c, h, m, wp, lp, true);
+    return def_proc(c, h, m, wp, lp, w ? w->unicode : true);
 }
 
 static const u8 *dlg_skip_sz_or_ord(const u8 *p, u16 *ord_out, char *txt_out, size_t cap) {
@@ -1812,6 +1814,24 @@ static bool ctl_ext_proc(Cpu *c, Wnd *w, u32 m, u64 wp, u64 lp, u64 *out_r) {
             }
             mark(w, true); *out_r = 1; return true;
         }
+        if (m == 0x0413) { /* TB_ADDBITMAP */
+            const u8 *ab = (const u8 *)lp;
+            if (ab) {
+                u64 hinst = 0, nid = 0; memcpy(&hinst, ab, 8); memcpy(&nid, ab + 8, 8);
+                u64 hbm = hinst ? load_bitmap_res(mod_of(hinst), nid, true) : nid;
+                Gdi *bm = gdi(hbm, G_BITMAP);
+                if (bm && bm->bm.px) {
+                    if (!s->il) {
+                        ImgList *il = need(calloc(1, sizeof *il));
+                        il->cx = 16; il->cy = 16; il->cap = 32; il->imgs = need(calloc(32, sizeof(u32 *)));
+                        s->il = il;
+                    }
+                    int first = il_append_px(s->il, bm->bm.px, bm->bm.w, bm->bm.h, bm->bm.stride, true, cr_of(bm->bm.px[0]));
+                    mark(w, true); *out_r = (u64)(i64)first; return true;
+                }
+            }
+            *out_r = 0; return true;
+        }
         if (m == 0x0430) { s->il = (ImgList *)lp; mark(w, true); *out_r = 0; return true; } /* TB_SETIMAGELIST */
         if (m == 0x0431) { *out_r = (u64)s->il; return true; } /* TB_GETIMAGELIST */
         if (m == 0x041F) { s->btn_w = (int)(lp & 0xffff); s->btn_h = (int)((lp >> 16) & 0xffff); if (s->btn_w < 16) s->btn_w = 24; if (s->btn_h < 16) s->btn_h = 22; *out_r = 1; return true; } /* TB_SETBUTTONSIZE */
@@ -2078,8 +2098,8 @@ static bool ctl_ext_proc(Cpu *c, Wnd *w, u32 m, u64 wp, u64 lp, u64 *out_r) {
             for (int i = s->nrows; i > idx; i--) s->rows[i] = s->rows[i - 1];
             memset(&s->rows[idx], 0, sizeof s->rows[idx]);
             u64 tp = 0; memcpy(&tp, li + 24, 8);
-            char *t = (tp && tp != ~0ull) ? str_in(c, m == 0x104D, tp) : "";
-            s->rows[idx].cols[0] = strdup(t ? t : "");
+            if (tp == ~0ull) s->rows[idx].cols[0] = NULL; /* LPSTR_TEXTCALLBACK */
+            else { char *t = tp ? str_in(c, m == 0x104D, tp) : ""; s->rows[idx].cols[0] = strdup(t ? t : ""); }
             memcpy(&s->rows[idx].lparam, li + 40, 8);
             s->nrows++; mark(w, true); *out_r = (u64)idx; return true;
         }
@@ -2097,6 +2117,63 @@ static bool ctl_ext_proc(Cpu *c, Wnd *w, u32 m, u64 wp, u64 lp, u64 *out_r) {
                 mark(w, true); *out_r = 1; return true;
             }
             *out_r = 0; return true;
+        }
+        if (m == 0x1019 || m == 0x105F) { /* LVM_GETCOLUMNA / W */
+            int idx = (int)wp; u8 *lc = (u8 *)lp;
+            if (!lc || idx < 0 || idx >= s->ncols) { *out_r = 0; return true; }
+            u32 mask = 0; memcpy(&mask, lc, 4);
+            if (mask & 2) memcpy(lc + 8, &s->cols[idx].width, 4); /* LVCF_WIDTH */
+            if (mask & 4) { /* LVCF_TEXT */
+                u64 tp = 0; i32 cch = 0; memcpy(&tp, lc + 16, 8); memcpy(&cch, lc + 24, 4);
+                if (tp && cch > 0) str_cut(m == 0x105F, tp, (u32)cch, s->cols[idx].text ? s->cols[idx].text : "");
+            }
+            if (mask & 8) memcpy(lc + 28, &idx, 4); /* LVCF_SUBITEM */
+            if (mask & 0x20) memcpy(lc + 36, &idx, 4); /* LVCF_ORDER */
+            *out_r = 1; return true;
+        }
+        if (m == 0x101A || m == 0x1060) { /* LVM_SETCOLUMNA / W */
+            int idx = (int)wp; const u8 *lc = (const u8 *)lp;
+            if (!lc || idx < 0 || idx >= s->ncols) { *out_r = 0; return true; }
+            u32 mask = 0; memcpy(&mask, lc, 4);
+            if (mask & 2) memcpy(&s->cols[idx].width, lc + 8, 4);
+            if (mask & 4) {
+                u64 tp = 0; memcpy(&tp, lc + 16, 8);
+                if (tp) { free(s->cols[idx].text); s->cols[idx].text = strdup(str_in(c, m == 0x1060, tp)); }
+            }
+            mark(w, true); *out_r = 1; return true;
+        }
+        if (m == 0x101C) { /* LVM_DELETECOLUMN */
+            int idx = (int)wp;
+            if (idx < 0 || idx >= s->ncols) { *out_r = 0; return true; }
+            free(s->cols[idx].text);
+            for (int i = idx; i + 1 < s->ncols; i++) s->cols[i] = s->cols[i + 1];
+            s->ncols--; mark(w, true); *out_r = 1; return true;
+        }
+        if (m == 0x101D) { int idx = (int)wp; *out_r = (idx >= 0 && idx < s->ncols) ? (u64)s->cols[idx].width : 0; return true; } /* LVM_GETCOLUMNWIDTH */
+        if (m == 0x101E) { int idx = (int)wp; if (idx >= 0 && idx < s->ncols) { s->cols[idx].width = (int)lp > 10 ? (int)lp : 100; mark(w, true); *out_r = 1; } else *out_r = 0; return true; } /* LVM_SETCOLUMNWIDTH */
+        if (m == 0x100C) { /* LVM_GETNEXTITEM */
+            int start = (int)wp; u32 fl = (u32)lp;
+            for (int i = start + 1; i < s->nrows; i++) {
+                if (!fl || ((fl & 2) && (s->rows[i].state & 2)) || ((fl & 1) && (s->rows[i].state & 1))) { *out_r = (u64)i; return true; }
+            }
+            *out_r = (u64)-1; return true;
+        }
+        if (m == 0x102B) { /* LVM_SETITEMSTATE */
+            int idx = (int)wp; const u8 *li = (const u8 *)lp;
+            if (li) {
+                u32 st = 0, msk = 0; memcpy(&st, li + 12, 4); memcpy(&msk, li + 16, 4);
+                if (idx == -1) { for (int i = 0; i < s->nrows; i++) s->rows[i].state = (s->rows[i].state & ~msk) | (st & msk); }
+                else if (idx >= 0 && idx < s->nrows) s->rows[idx].state = (s->rows[idx].state & ~msk) | (st & msk);
+                mark(w, true); *out_r = 1; return true;
+            }
+            *out_r = 0; return true;
+        }
+        if (m == 0x102C) { int idx = (int)wp; *out_r = (idx >= 0 && idx < s->nrows) ? (s->rows[idx].state & (u32)lp) : 0; return true; }
+        if (m == 0x1032) { int cnt = 0; for (int i = 0; i < s->nrows; i++) if (s->rows[i].state & 2) cnt++; *out_r = (u64)cnt; return true; }
+        if (m == 0x102F) { /* LVM_SETITEMCOUNT */
+            int cnt = (int)wp; if (cnt < 0) cnt = 0; if (cnt > 512) cnt = 512;
+            while (s->nrows < cnt) { memset(&s->rows[s->nrows], 0, sizeof s->rows[0]); s->nrows++; }
+            s->nrows = cnt; mark(w, true); *out_r = 1; return true;
         }
         if (m == 0x1004) { *out_r = (u64)s->nrows; return true; } /* LVM_GETITEMCOUNT */
         if (m == 0x1009) { s->nrows = 0; mark(w, true); *out_r = 1; return true; } /* LVM_DELETEALLITEMS */
@@ -2132,8 +2209,27 @@ static bool ctl_ext_proc(Cpu *c, Wnd *w, u32 m, u64 wp, u64 lp, u64 *out_r) {
                     int nc = s->ncols > 0 ? s->ncols : 1;
                     for (int c0 = 0; c0 < nc && x < cw; c0++) {
                         int colw = s->ncols > 0 ? s->cols[c0].width : cw - 8;
-                        if (s->rows[r0].cols[c0]) {
-                            u16 *ws = wide_dup(s->rows[r0].cols[c0]);
+                        const char *cell = s->rows[r0].cols[c0];
+                        char cbuf[256] = "";
+                        if (!cell && w->parent) {
+                            /* Request LVN_GETDISPINFOW (-177) from parent */
+                            u16 wtmp[128] = {0};
+                            u8 nmdi[128] = {0};
+                            u64 id_from = w->menu & 0xffff; i32 code = -177;
+                            memcpy(nmdi + 0, &w->h, 8); memcpy(nmdi + 8, &id_from, 8); memcpy(nmdi + 16, &code, 4);
+                            u32 mask = 1; i32 iitem = r0, isub = c0; u64 ptxt = (u64)wtmp; i32 cch = 128;
+                            memcpy(nmdi + 24, &mask, 4); memcpy(nmdi + 28, &iitem, 4); memcpy(nmdi + 32, &isub, 4);
+                            memcpy(nmdi + 48, &ptxt, 8); memcpy(nmdi + 56, &cch, 4);
+                            memcpy(nmdi + 64, &s->rows[r0].lparam, 8);
+                            send_msg(c, w->parent, 0x004E, id_from, (u64)nmdi);
+                            memcpy(&ptxt, nmdi + 48, 8);
+                            if (ptxt && ptxt != ~0ull) {
+                                u32 k8 = ps_utf16_to_8((const u16 *)ptxt, -1, cbuf, sizeof cbuf - 1);
+                                cbuf[k8] = 0; cell = cbuf;
+                            }
+                        }
+                        if (cell && *cell) {
+                            u16 *ws = wide_dup(cell);
                             i32 rc[4] = {x, y, x + colw - 4, y + 18};
                             draw_text(dc, &d, ws, (i64)len16(ws), rc, 32 | 4); free(ws);
                         }
@@ -2150,21 +2246,82 @@ static bool ctl_ext_proc(Cpu *c, Wnd *w, u32 m, u64 wp, u64 lp, u64 *out_r) {
     if (is_rb) {
         if (!e->ctl) { e->ctl = need(calloc(1, sizeof(RbState))); e->ctl_kind = CK_RB; }
         RbState *s = e->ctl;
+        bool layout = false;
         if (m == 0x0401 || m == 0x040A) { /* RB_INSERTBANDA / W */
             const u8 *rb = (const u8 *)lp;
             if (rb && s->n < 16) {
-                u64 ch_h = 0; u32 cy = 28;
-                memcpy(&ch_h, rb + 56, 8);
-                memcpy(&cy, rb + 68, 4);
-                s->child[s->n] = ch_h;
-                s->min_h[s->n] = cy > 18 ? (int)cy : 28;
+                u32 fmask = 0; u64 ch_h = 0; u32 cy = 28;
+                memcpy(&fmask, rb + 4, 4);
+                /* REBARBANDINFOW x64: 0:cbSize, 4:fMask, 8:fStyle, 12:clrFore, 16:clrBack, 24:lpText, 32:cch, 36:iImage, 40:hwndChild, 48:cxMinChild, 52:cyMinChild, 56:cx */
+                memcpy(&ch_h, rb + 40, 8);
+                memcpy(&cy, rb + 52, 4);
+                u32 fstyle = 0; memcpy(&fstyle, rb + 8, 4);
+                s->child[s->n] = (fmask & 0x10) ? ch_h : 0;
+                s->min_h[s->n] = ((fmask & 0x20) && cy >= 18 && cy < 200) ? (int)cy : 28;
+                s->hidden[s->n] = (fstyle & 0x08) != 0; /* RBBS_HIDDEN */
                 s->n++;
+                layout = true;
             }
-            *out_r = 1; return true;
+            *out_r = 1;
+        } else if (m == 0x040B || m == 0x0406) { /* RB_SETBANDINFOW / A */
+            int idx = (int)wp; const u8 *rb = (const u8 *)lp;
+            if (rb && idx >= 0 && idx < s->n) {
+                u32 fmask = 0, fstyle = 0, cy = 28; u64 ch_h = 0;
+                memcpy(&fmask, rb + 4, 4); memcpy(&fstyle, rb + 8, 4);
+                memcpy(&ch_h, rb + 40, 8); memcpy(&cy, rb + 52, 4);
+                if (fmask & 0x10) s->child[idx] = ch_h;
+                if ((fmask & 0x20) && cy >= 18 && cy < 200) s->min_h[idx] = (int)cy;
+                if (fmask & 0x01) s->hidden[idx] = (fstyle & 0x08) != 0;
+                layout = true;
+            }
+            *out_r = 1;
+        } else if (m == 0x0423) { /* RB_SHOWBAND */
+            int idx = (int)wp; if (idx >= 0 && idx < s->n) { s->hidden[idx] = !lp; layout = true; }
+            *out_r = 1;
+        } else if (m == 0x040C) { *out_r = (u64)s->n; return true; }
+        else if (m == 0x041B) { int h = 0; for (int i = 0; i < s->n; i++) if (!s->hidden[i]) h += s->min_h[i]; *out_r = (u64)h; return true; }
+        else if (m == 0x0409) { /* RB_GETRECT */
+            int idx = (int)wp; i32 *r = (i32 *)lp;
+            if (r && idx >= 0 && idx < s->n) {
+                int y = 0; for (int i = 0; i < idx; i++) if (!s->hidden[i]) y += s->min_h[i];
+                r[0] = 0; r[1] = y; r[2] = w->w; r[3] = y + (s->hidden[idx] ? 0 : s->min_h[idx]);
+                *out_r = 1; return true;
+            }
+            *out_r = 0; return true;
+        } else if (m == 0x041A) { int idx = (int)wp; *out_r = (idx >= 0 && idx < s->n) ? (u64)s->min_h[idx] : 28; return true; }
+        else if (m == 0x0404) { *out_r = 1; return true; }
+        else if (m == 0x0005) { layout = true; *out_r = 0; }
+        else if (m == 0x000F) {
+            Gdi *dc = dc_new(w); u64 k = gdi_add(dc); Dst d; w->dirty = w->erase = false;
+            int cw, ch; client(w, &cw, &ch);
+            if (dst_open(dc, &d)) { fill_cr(&d, 0, 0, cw, ch, 0xF3F3F3); dst_close(&d); }
+            dc_free(k); *out_r = 0; return true;
+        } else return false;
+        if (layout) {
+            int pw = w->w;
+            if (w->parent) { int a, b; client(w->parent, &a, &b); if (a > 0) pw = a; }
+            int y = 0;
+            for (int i = 0; i < s->n; i++) {
+                if (s->hidden[i]) { Wnd *cw = wnd(s->child[i]); if (cw) cw->shown = false; continue; }
+                int bh = s->min_h[i] > 0 ? s->min_h[i] : 28;
+                Wnd *cw = wnd(s->child[i]);
+                if (cw) {
+                    cw->x = 0; cw->y = y; cw->w = pw; cw->hgt = bh; cw->shown = true;
+                    mark(cw, true);
+                }
+                y += bh;
+            }
+            int old_h = w->hgt;
+            w->w = pw; w->hgt = y;
+            mark(w, true);
+            if (old_h != y && m != 0x0005 && w->parent) {
+                u8 nmh[24] = {0};
+                u64 id_from = w->menu & 0xffff; i32 code = -831; /* RBN_HEIGHTCHANGE */
+                memcpy(nmh, &w->h, 8); memcpy(nmh + 8, &id_from, 8); memcpy(nmh + 16, &code, 4);
+                send_msg(c, w->parent, 0x004E, id_from, (u64)nmh);
+            }
         }
-        if (m == 0x040C) { *out_r = (u64)s->n; return true; }
-        if (m == 0x041B) { int h = 0; for (int i = 0; i < s->n; i++) if (!s->hidden[i]) h += s->min_h[i]; *out_r = (u64)(h ? h : 28); return true; }
-        if (m == 0x0404 || m == 0x0423) { *out_r = 1; return true; }
+        return true;
     }
     return false;
 }
@@ -2411,4 +2568,46 @@ static void headless_script_step(Cpu *c, u64 now_ns_val) {
         next_at = now_ns_val + 200000000ULL;
     }
     (void)c;
+}
+
+static void dump_gui_tree(Wnd *w) {
+    Menu *m = (!w->parent && w->menu) ? menu(w->menu) : NULL;
+    fprintf(stderr, "[GUI] top hwnd=%llx cls=%s title=\"%s\" size=%dx%d menu=%llx\n",
+            (unsigned long long)w->h, w->cls, w->text, g_shot_w, g_shot_h, (unsigned long long)w->menu);
+    if (m) {
+        fprintf(stderr, "  menu (%d):", m->n);
+        for (int i = 0; i < m->n; i++) fprintf(stderr, " [%s]", m->it[i].t ? m->it[i].t : "-");
+        fprintf(stderr, "\n");
+    }
+    for (int i = 0; i < MAXW; i++) {
+        Wnd *ch = g_wnd[i];
+        if (!ch || ch->dead || !ch->parent) continue;
+        int ox = 0, oy = 0;
+        if (top_of(ch, &ox, &oy) != w) continue;
+        WndExt *ce = wext(ch);
+        fprintf(stderr, "  child hwnd=%llx cls=%s vis=%d rect=(%d,%d %dx%d) id=%llu text=\"%.50s\"",
+                (unsigned long long)ch->h, ch->cls, ch->shown, ox, oy, ch->w, ch->hgt,
+                (unsigned long long)(ch->menu & 0xffff), ch->text ? ch->text : "");
+        if (ce && ce->ctl && ce->ctl_kind == CK_SB) {
+            SbState *sb = ce->ctl;
+            fprintf(stderr, " SB(%d):", sb->nparts);
+            for (int k = 0; k < sb->nparts; k++) fprintf(stderr, " [%s]", sb->texts[k] ? sb->texts[k] : "");
+        } else if (ce && ce->ctl && ce->ctl_kind == CK_TB) {
+            TbState *tb = ce->ctl;
+            fprintf(stderr, " TB(%d btns, il=%d)", tb->n, tb->il ? tb->il->n : 0);
+        } else if (ce && ce->ctl && ce->ctl_kind == CK_TAB) {
+            TabState *tb = ce->ctl;
+            fprintf(stderr, " TAB(%d):", tb->n);
+            for (int k = 0; k < tb->n; k++) fprintf(stderr, " [%s]", tb->labels[k] ? tb->labels[k] : "");
+        } else if (ce && ce->ctl && ce->ctl_kind == CK_TV) {
+            TvState *tv = ce->ctl;
+            fprintf(stderr, " TV(%d):", tv->n);
+            for (int k = 0; k < tv->n && k < 10; k++) fprintf(stderr, " [%s]", tv->items[k].text ? tv->items[k].text : "");
+        } else if (ce && ce->ctl && ce->ctl_kind == CK_LV) {
+            LvState *lv = ce->ctl;
+            fprintf(stderr, " LV(%d cols, %d rows):", lv->ncols, lv->nrows);
+            for (int k = 0; k < lv->ncols; k++) fprintf(stderr, " <%s>", lv->cols[k].text ? lv->cols[k].text : "");
+        }
+        fprintf(stderr, "\n");
+    }
 }

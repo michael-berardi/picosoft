@@ -1542,3 +1542,36 @@ API(LsaClose) { return 0; }
 API(LookupAccountNameW) { return fail(c, 1332); } /* ERROR_NONE_MAPPED */
 API(GetFileSecurityW) { return fail(c, E_UNSUP); }
 API(SetFileSecurityW) { return fail(c, E_UNSUP); }
+
+/* ---- MSVCRT C++ runtime helpers (for 7-Zip File Manager & VC++ apps) ---- */
+API(__dllonexit) {
+    u64 fn = A(0); u64 *pbeg = P(u64, 1), *pend = P(u64, 2);
+    if (!fn || !pbeg || !pend) return 0;
+    size_t n = (*pbeg && *pend >= *pbeg) ? (size_t)((*pend - *pbeg) / 8) : 0;
+    u64 *arr = need(realloc((void *)*pbeg, (n + 1) * 8));
+    arr[n] = fn;
+    *pbeg = (u64)arr;
+    *pend = (u64)(arr + n + 1);
+    return fn;
+}
+static u64 api_cxx_terminate(Cpu *c) { return api_terminate(c); }
+SECT const ApiDef def_cxx_terminate = {"?terminate@@YAXXZ", api_cxx_terminate};
+static u64 api_type_info_dtor(Cpu *c) { (void)c; return 0; }
+SECT const ApiDef def_type_info_dtor = {"??1type_info@@UEAA@XZ", api_type_info_dtor};
+API(_CxxThrowException) {
+    u64 args[4] = {0x19930520u, A(0), A(1), 0};
+    Module *m = ps_module_at(A(1));
+    if (m) args[3] = (u64)m->base;
+    u8 ctx[1232] __attribute__((aligned(16)));
+    u64 rec[19] = {0};
+    ps_capture(c, ctx);
+    u64 ip = *(u64 *)c->r[RSP], sp = c->r[RSP] + 8;
+    memcpy(ctx + 0xF8, &ip, 8); memcpy(ctx + 0x98, &sp, 8);
+    rec[0] = 0xE06D7363u | (1ULL << 32);
+    rec[2] = ip;
+    rec[3] = 4;
+    memcpy(rec + 4, args, 32);
+    ps_dispatch(c, (u8 *)rec, ctx);
+}
+API(__CxxFrameHandler) { (void)c; return 1; } /* ExceptionContinueSearch */
+ALIAS(__CxxFrameHandler3, __CxxFrameHandler)

@@ -8728,7 +8728,7 @@ static u64 ctl_proc(Cpu *c) {
         i32 r[4] = {0, 0, cw, ch};
         Gdi pen = {.type = G_PEN, .color = 0x8A8A8A, .width = 1};
         dc->bkmode = 1;
-        if (btn && (ty == 7)) { fill_cr(&d, 0, 0, cw, ch, sys_color(15)); outline(&d, 0, 7, cw, ch, &pen); ps_text_size(&dc->fnt->font, t, (int)len16(t), &tw, &th, &ta); fill_cr(&d, 8, 0, 12 + tw, th, sys_color(15)); text_at(dc, &d, t, (int)len16(t), 10, 0, NULL, false); }
+        if (btn && (ty == 7)) { outline(&d, 0, 7, cw, ch, &pen); ps_text_size(&dc->fnt->font, t, (int)len16(t), &tw, &th, &ta); fill_cr(&d, 8, 0, 12 + tw, th, sys_color(15)); text_at(dc, &d, t, (int)len16(t), 10, 0, NULL, false); }
         else if (btn && ty >= 2) {
             bool radio = ty == 4 || ty == 9;
             int s = 13, y = (ch - s) / 2;

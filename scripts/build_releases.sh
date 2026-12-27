@@ -7,6 +7,7 @@ VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' clack.toml | head -n 1)"
 case "$(uname -s)" in Darwin) OS=macos ;; *) OS=linux ;; esac
 ARCH="$(uname -m)"
 [ "$ARCH" = x86_64 ] && ARCH=x64
+[ "$ARCH" = aarch64 ] && ARCH=arm64
 DIST="dist/release-$VERSION"
 rm -rf "$DIST"
 mkdir -p "$DIST/stage"

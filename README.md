@@ -1,8 +1,8 @@
 # PicoSoft
 
-PicoSoft runs selected Windows programs on Apple silicon Macs and ARM64 Linux without a Windows installation. It interprets x86 and x86-64, translates some hot integer loops and runs ARM64 code directly. The i686 backend is experimental.
+PicoSoft runs selected Windows programs on Apple silicon Macs and ARM64 Linux without a Windows installation. It runs ARM64 code directly, translates hot integer loops and interprets x86 and x86-64 (i686 experimental).
 
-The 0.2.0 candidate passed 34 unit tests on each of macOS and Debian 13 ARM64. The end-to-end suites passed with 34 directory programs on macOS and 33 on Linux, plus separate checks. On macOS, headless checks included 7-Zip, ripgrep, Python 3.13, Node 22 and the portable x64 Notepad++ editor. The NSIS-installed i686 Notepad++ editor also saved and reopened a file, and standard MinGit cloned a local repository. **MinGit BusyBox local clone and an MSYS2 shell pipeline still failed.** See [program checks](docs/COMPATIBILITY.md) for the exact scope.
+PicoSoft 0.2.0 passed 34 unit tests on each of macOS and Debian 13 ARM64. The end-to-end suites passed with 34 directory programs on macOS and 33 on Linux, plus separate checks. On macOS, headless checks included 7-Zip, ripgrep, Python 3.13, Node 22 and the portable x64 Notepad++ editor. The NSIS-installed i686 Notepad++ editor also saved and reopened a file, and standard MinGit cloned a local repository. **MinGit BusyBox local clone and an MSYS2 shell pipeline still failed.** See [program checks](docs/COMPATIBILITY.md) for the exact scope.
 
 [Measurements and limits](docs/BENCHMARKS.md) · [Architecture](docs/ARCHITECTURE.md) · [Updates](docs/updates.md)
 
@@ -14,7 +14,7 @@ On an Apple silicon Mac (macOS 14+) or an ARM64 Linux system with glibc (tested 
 curl -fsSL https://raw.githubusercontent.com/michael-berardi/picosoft/main/install.sh | sh
 ```
 
-Or build from source with Clack 0.10.3:
+Or build from source with Clack 0.10.4:
 
 ```sh
 git clone https://github.com/michael-berardi/picosoft.git

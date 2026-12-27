@@ -188,8 +188,6 @@ u32 ps_utf8_to_16(const char *s, i64 n, u16 *out, u32 cap) { /* units needed; n 
 static size_t len16(const u16 *s) { size_t n = 0; while (s[n]) n++; return n; }
 
 typedef struct Crt { /* per-thread state of the C library and of short-lived texts */
-    char *ring[32];
-    u32 at;
     int err;
     i32 tm[9];
     char text[128];
@@ -199,12 +197,22 @@ typedef struct Crt { /* per-thread state of the C library and of short-lived tex
     u64 fls[128];
 } Crt;
 static Crt *crt(Cpu *c) { if (!c->crt) c->crt = need(calloc(1, sizeof(Crt))); return c->crt; }
-/* A text that stays valid for the next 31 requests of the same thread. */
+/* Scratch text lives until the outer API that allocated it returns. Nested
+ * callbacks release only their own allocations, including on guest faults. */
+typedef struct Temp { struct Temp *prev; char text[]; } Temp;
+void ps_drop_temps(Cpu *c, void *floor) {
+    while (c->temps != floor) {
+        Temp *t = c->temps;
+        c->temps = t->prev;
+        free(t);
+    }
+}
 static char *tmp(Cpu *c, size_t n) {
-    Crt *t = crt(c);
-    u32 i = t->at++ % 32;
-    free(t->ring[i]);
-    return t->ring[i] = need(calloc(1, n + 1));
+    if (n >= SIZE_MAX - sizeof(Temp)) ps_fatal(E_MEM, "temporary text too large");
+    Temp *t = need(calloc(1,sizeof *t+n+1));
+    t->prev = c->temps;
+    c->temps = t;
+    return t->text;
 }
 static char *str_in(Cpu *c, bool w, u64 p) { /* guest text as UTF-8, or NULL */
     if (!p) return NULL;
@@ -2328,7 +2336,8 @@ static void thread_done(Cpu *c, u32 code) {
     Obj *o = c->thread;
     fls_run(c);
     ps_attach(c, 3);
-    if (c->crt) { Crt *t = c->crt; for (int i = 0; i < 32; i++) free(t->ring[i]); free(t); c->crt = NULL; }
+    ps_drop_temps(c,NULL);
+    free(c->crt); c->crt = NULL;
     atomic_fetch_sub(&g_threads, 1);
     pthread_mutex_lock(&g_lock);
     o->exit = code; o->signaled = true; o->cpu = NULL;

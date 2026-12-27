@@ -41,7 +41,7 @@ struct Op;
 struct Block;
 /* Where a walk up the stack goes on when it reaches the start of a callback: the registers of the calling code. */
 typedef struct Link { u64 r[16]; Xmm x[10]; const u8 *ctx; } Link;
-typedef struct Frame { jmp_buf jb; u32 lock_floor; u64 top; struct Frame *prev; const Link *link; void *pool; } Frame;
+typedef struct Frame { jmp_buf jb; u32 lock_floor; void *temp_floor; u64 top; struct Frame *prev; const Link *link; void *pool; } Frame;
 
 enum { RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI, R8, R9, R10, R11, R12, R13, R14, R15, RZERO, RGS, RFS, REA };
 
@@ -73,6 +73,7 @@ typedef struct Cpu {
     void *altstack;
     void *thread;           /* the Win32 thread object */
     void *user;             /* per-thread window state */
+    struct Temp *temps;
     void *crt;              /* per-thread C library state */
 } Cpu;
 
@@ -82,6 +83,7 @@ typedef struct ApiDef { const char *name; ApiFn fn; } ApiDef;
 extern _Thread_local Cpu *ps_cpu;
 u32 ps_lock_depth(void);
 void ps_drop_locks(u32 floor);
+void ps_drop_temps(Cpu *c, void *floor);
 
 Cpu *ps_cpu_new(u64 stack_size);
 void ps_cpu_free(Cpu *c);

@@ -1240,6 +1240,7 @@ lookup: {
             if (!name) ((ApiFn)o->fn)(c);
             u64 result = ps_api32(c, name, (ApiFn)o->fn, &cleanup);
             if (c->mxcsr & 0x6000) set_mxcsr(c,c->mxcsr);
+            ps_drop_temps(c,c->frame->temp_floor);
             r[RAX] = (u32)result;
             c->rip = pop(c, o);
             r[RSP] += cleanup;
@@ -1247,6 +1248,7 @@ lookup: {
         }
         u64 v = ((ApiFn)o->fn)(c);
         if (c->mxcsr & 0x6000) set_mxcsr(c,c->mxcsr);
+        ps_drop_temps(c,c->frame->temp_floor);
         r[RAX] = v;
         c->rip = *(u64 *)r[RSP];
         r[RSP] += 8;
@@ -2080,6 +2082,7 @@ static __attribute__((noinline)) void run(Cpu *c) {
     fenv_t env;
     fegetenv(&env);
     f.lock_floor = ps_lock_depth();
+    f.temp_floor = c->temps;
     f.top = c->r[RSP];
     f.prev = c->frame;
     f.link = c->link;
@@ -2088,7 +2091,7 @@ static __attribute__((noinline)) void run(Cpu *c) {
     int k = _setjmp(f.jb);
     c = ps_cpu;
     c->frame = &f;
-    if (k) ps_drop_locks(f.lock_floor);
+    if (k) { ps_drop_locks(f.lock_floor); ps_drop_temps(c, f.temp_floor); }
     if (k == 2) on_fault(c);
     c->live = 1;
     if (c->mxcsr & 0x6000) set_mxcsr(c,c->mxcsr);
@@ -3289,7 +3292,9 @@ __attribute__((used)) u64 ps_native_api(u64 *regs, u32 id, const u64 *stack, u64
         }
     }
     t_native_id = id;
+    void *floor = c->temps;
     u64 v = thunk_fn(id)(c);
+    ps_drop_temps(c,floor);
     regs[8] = c->x[0].q[0];
     c->r[RCX] = keep[0]; c->r[RDX] = keep[1]; c->r[R8] = keep[2]; c->r[R9] = keep[3]; c->r[RSP] = keep[4];
     return v;

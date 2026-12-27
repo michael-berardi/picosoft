@@ -105,6 +105,19 @@ static int heaps(void) {
     return v && HeapFree(b,0,v) && !HeapFree(b,0,v) && HeapDestroy(b) ? 0 : 20;
 }
 
+static volatile int locale_ok;
+static BOOL CALLBACK check_locale(LPWSTR s) {
+    for (int i=0; i<96; i++) {
+        WCHAR value[64];
+        GetEnvironmentVariableW(L"PS_TEST_LONG_ENVIRONMENT_KEY",value,64);
+    }
+    locale_ok = !wcscmp(s,L"00000409");
+    return TRUE;
+}
+static int texts(void) {
+    return EnumSystemLocalesW(check_locale,LCID_INSTALLED) && locale_ok ? 0 : 21;
+}
+
 int main(void) {
     int rc = api_fault();
     if (rc) return rc;
@@ -117,6 +130,8 @@ int main(void) {
     rc = floating();
     if (rc) return rc;
     rc = heaps();
+    if (rc) return rc;
+    rc = texts();
     if (rc) return rc;
     return 0;
 }

@@ -1,6 +1,6 @@
 // The part of cmd.exe that programs use through system(), "cmd /c" and batch files: built-in commands, redirection, && || &, %NAME%, if, goto and call.
 
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::os::fd::AsRawFd;
 
 /// One command, how it joins the one before it, and where its output and input go.
@@ -52,11 +52,32 @@ fn portion(value: &str, how: &str) -> String {
         let (from, len) = match range.split_once(',') { Some((f, l)) => (f.trim().to_string(), Some(l.trim().parse::<i64>().unwrap_or(0))), None => (range.trim().to_string(), None) };
         let from = from.parse::<i64>().unwrap_or(0);
         let from = (if from < 0 { n + from } else { from }).clamp(0, n);
-        let end = match len { None => n, Some(l) => if l < 0 { n + l } else { from + l } };
+        let end = match len { None => n, Some(l) => if l < 0 { n + l } else { from + l.min(n - from) } };
         let end = end.clamp(from, n);
         return c[from as usize..end as usize].iter().collect::<String>();
     }
-    match how.split_once('=') { Some((old, new)) if !old.is_empty() => value.replace(old, new), _ => value.to_string() }
+    let Some((old, new)) = how.split_once('=') else { return value.to_string(); };
+    let prefix = old.starts_with('*');
+    let needle = old.strip_prefix("*").unwrap_or(old).to_lowercase();
+    if needle.is_empty() { return value.to_string(); }
+    // Don't use byte offsets into a folded copy: Unicode case mapping can change length.
+    let chars: Vec<char> = value.chars().collect();
+    let folded: Vec<char> = needle.chars().collect();
+    let mut out = String::new();
+    let mut i: usize = 0;
+    while i < chars.len() {
+        let mut k: usize = 0;
+        while k < folded.len() && i+k < chars.len() && chars[i+k].to_ascii_lowercase() == folded[k] { k += 1; }
+        if k < folded.len() && i + folded.len() <= chars.len() && !chars[i+k].is_ascii() {
+            if chars[i..i+folded.len()].iter().collect::<String>().to_lowercase() == needle { k = folded.len(); }
+        }
+        if k == folded.len() {
+            i += k;
+            if prefix { return format!("{}{}", new, chars[i..].iter().collect::<String>()); }
+            out.push_str(new);
+        } else { out.push(chars[i]); i += 1; }
+    }
+    out
 }
 
 pub fn parse(line: &str) -> Result<Vec<Step>, String> {
@@ -431,7 +452,14 @@ fn block_end(text: &str) -> Option<usize> {
 }
 
 fn wildcard(pattern: &str, value: &str) -> bool {
-    if pattern == "*.*" { return true; }
+    // A trailing .* matches a missing extension as well as a present one.
+    if let Some(stem) = pattern.strip_suffix(".*") {
+        if wildcard_exact(stem, value) { return true; }
+    }
+    wildcard_exact(pattern, value)
+}
+
+fn wildcard_exact(pattern: &str, value: &str) -> bool {
     let p: Vec<char> = pattern.to_lowercase().chars().collect();
     let v: Vec<char> = value.to_lowercase().chars().collect();
     let (mut i,mut j,mut star,mut retry): (usize,usize,usize,usize) = (0,0,0,0);
@@ -443,6 +471,87 @@ fn wildcard(pattern: &str, value: &str) -> bool {
     }
     while i < p.len() && p[i] == '*' { i += 1; }
     i == p.len()
+}
+
+/// Split an equality test only at an unquoted ==, before the command body.
+fn equality(line: &str) -> Option<usize> {
+    let mut quoted = false;
+    let mut space = false;
+    for (i, c) in line.char_indices() {
+        if !quoted {
+            if c == '=' && line[i..].starts_with("==") { return Some(i); }
+            if c == ' ' || c == '\t' { space = true; continue; }
+            if space { break; }
+        }
+        if c == '"' { quoted = !quoted; }
+    }
+    None
+}
+
+/// IF's comparison operators use numbers when both operands are numbers.
+/// Quotation marks are significant, unlike the arguments of most commands.
+fn compare(a: &str, op: &str, b: &str, fold: bool) -> Option<bool> {
+    let left = if fold { a.to_lowercase() } else { a.to_string() };
+    let right = if fold { b.to_lowercase() } else { b.to_string() };
+    let (equal, less) = match (a.parse::<i32>(), b.parse::<i32>()) {
+        (Ok(x), Ok(y)) => (x == y, x < y),
+        _ => (left == right, left < right),
+    };
+    match op.to_lowercase().as_str() {
+        "equ" => Some(equal), "neq" => Some(!equal),
+        "lss" => Some(less), "leq" => Some(less || equal),
+        "gtr" => Some(!less && !equal), "geq" => Some(!less),
+        _ => None,
+    }
+}
+
+/// FOR /F token numbers are 1-based. A trailing * selects the unparsed
+/// remainder, preserving separators inside it. CMD allocates up to 32 fields.
+fn token_list(spec: &str) -> Option<Vec<usize>> {
+    let mut selected = vec![false; 33];
+    let tail = spec.ends_with('*');
+    let plain = spec.trim_end_matches('*').trim_end_matches(',');
+    if !plain.is_empty() {
+        for part in plain.split(',') {
+            let (lo, hi) = part.split_once('-').unwrap_or((part, part));
+            let first = lo.parse::<usize>().ok()?;
+            let last = hi.parse::<usize>().ok()?;
+            if first == 0 || first > last || last > 32 { return None; }
+            for i in first..last+1 { selected[i] = true; }
+        }
+    }
+    let mut fields = Vec::new();
+    for i in 1..33usize { if selected[i] { fields.push(i); } }
+    if tail { fields.push(0); }
+    if fields.is_empty() { None } else { Some(fields) }
+}
+
+fn token_values(row: &str, delim: &str, eol: &str, fields: &Vec<usize>) -> Vec<String> {
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut start = None;
+    for (i, ch) in row.char_indices() {
+        if delim.contains(ch) {
+            if let Some(at) = start { spans.push((at, i)); start = None; }
+        } else if start.is_none() {
+            if spans.is_empty() && eol.contains(ch) { return Vec::new(); }
+            start = Some(i);
+        }
+    }
+    if let Some(at) = start { spans.push((at, row.len())); }
+    let mut out = Vec::new();
+    let mut last: usize = 0;
+    for field in fields {
+        let n = if *field == 0 { last + 1 } else { *field };
+        if n > spans.len() {
+            if out.is_empty() { return out; }
+            out.push(String::new());
+        } else {
+            let (a, b) = spans[n-1];
+            out.push(if *field == 0 { row[a..].to_string() } else { row[a..b].to_string() });
+        }
+        last = n;
+    }
+    out
 }
 
 impl Shell {
@@ -718,14 +827,20 @@ impl Shell {
         let mut delim = " \t".to_string();
         let mut token = "1".to_string();
         let mut skip: usize = 0;
+        let mut eol = ";".to_string();
         if kind == "/f" {
             let mut usebackq = false;
             if n > 3 {
                 for opt in head[1].trim_matches('"').split_whitespace() {
-                    if let Some(d) = opt.strip_prefix("delims=") { delim = d.to_string(); }
-                    if let Some(t) = opt.strip_prefix("tokens=") { token = t.to_string(); }
-                    if let Some(k) = opt.strip_prefix("skip=") { skip = k.parse::<usize>().unwrap_or(0); }
-                    if opt == "usebackq" { usebackq = true; }
+                    let (key, value) = opt.split_once('=').unwrap_or((opt, ""));
+                    match key.to_lowercase().as_str() {
+                        "delims" => delim = value.to_string(),
+                        "tokens" => token = value.to_string(),
+                        "skip" => skip = value.parse::<usize>().unwrap_or(0),
+                        "eol" => eol = value.chars().take(1).collect::<String>(),
+                        "usebackq" => usebackq = true,
+                        _ => { self.stop("for /f: unknown option", st); return; }
+                    }
                 }
             }
             let source = if list.len() >= 2 && ((usebackq && list.starts_with("`")) || (!usebackq && list.starts_with("'"))) {
@@ -742,7 +857,7 @@ impl Shell {
                 }
                 s
             };
-            rows = source.split('\n').skip(skip).map(|v| v.trim_end_matches('\r').to_string()).filter(|v| !v.is_empty() && !v.starts_with(";")).collect::<Vec<String>>();
+            rows = source.split('\n').skip(skip).map(|v| v.trim_end_matches('\r').to_string()).filter(|v| !v.is_empty()).collect::<Vec<String>>();
         } else {
             for v in &values {
                 let raw = v.trim_matches('"').to_string();
@@ -757,17 +872,16 @@ impl Shell {
                 }
             }
         }
+        let Some(fields) = token_list(token.as_str()) else { self.stop("for /f: invalid tokens", st); return; };
         for row in &rows {
             let mut command = body.clone();
             if kind == "/f" {
-                let fields: Vec<String> = row.split(|ch: char| delim.contains(ch)).filter(|v| !v.is_empty()).map(|v| v.to_string()).collect();
-                if fields.is_empty() { continue; }
-                let mut index = var.as_bytes()[var.len()-1];
-                let mut last: usize = 0;
-                for t in token.split(',') {
-                    let at = t.parse::<usize>().unwrap_or(0);
-                    let value = if t == "*" { if last == 0 { row.trim_start().to_string() } else { fields[last..].join(" ") } } else if at > 0 && at <= fields.len() { last = at; fields[at-1].clone() } else { String::new() };
-                    command = command.replace(format!("%{}", index as char).as_str(),value.as_str());
+                let values = token_values(row.as_str(), delim.as_str(), eol.as_str(), &fields);
+                if values.is_empty() { continue; }
+                let mut index = var.as_bytes()[var.len()-1] as usize;
+                for value in &values {
+                    if index > 127 { self.stop("for /f: too many variables", st); return; }
+                    command = command.replace(format!("%{}", index as u8 as char).as_str(),value.as_str());
                     index += 1;
                 }
             } else {
@@ -802,12 +916,21 @@ impl Shell {
             "defined" => { let (n, b) = first_of(r.as_str()); (variable(n.as_str(), st.code, self.drive.as_str()).is_some(), b) }
             "errorlevel" => { let (n, b) = first_of(r.as_str()); (st.code >= n.parse::<i32>().unwrap_or(0), b) }
             _ => {
-                let Some((a, r)) = rest.split_once("==") else { self.stop("this form of `if` is not supported by the built-in command shell", st); return; };
-                let a = a.trim().to_string();
-                let r = r.trim_start().to_string();
-                let b = first_word(r.as_str());
-                let body = r[b.len()..].trim_start().to_string();
-                (if fold { a.to_lowercase() == b.to_lowercase() } else { a == b }, body)
+                if let Some(at) = equality(rest.as_str()) {
+                    let a = rest[..at].trim().to_string();
+                    let right = rest[at+2..].trim_start().to_string();
+                    let b = first_word(right.as_str());
+                    let body = right[b.len()..].trim_start().to_string();
+                    (if fold { a.to_lowercase() == b.to_lowercase() } else { a == b }, body)
+                } else {
+                    let left = first_word(rest.as_str());
+                    let (op, tail) = first_of(r.as_str());
+                    let right = first_word(tail.as_str());
+                    let Some(pass) = compare(left.as_str(), op.as_str(), right.as_str(), fold) else {
+                        self.stop("if: unknown comparison", st); return;
+                    };
+                    (pass, tail[right.len()..].trim_start().to_string())
+                }
             }
         };
         if body.starts_with("(") {
@@ -825,7 +948,22 @@ impl Shell {
     fn set(&self, s: &Step, st: &mut State) -> Option<i32> {
         let mut text = first_of(s.raw.as_str()).1;
         let kind = text.to_lowercase();
-        if kind.starts_with("/p") { self.stop("`set /p` is not supported by the built-in command shell", st); return None; }
+        if kind.starts_with("/p") {
+            let spec = text[2..].trim_start().trim_matches('"').to_string();
+            let Some((key, prompt)) = spec.split_once('=') else { return Some(1); };
+            if key.is_empty() || say(s, prompt.to_string(), self.drive.as_str()) != 0 { return Some(1); }
+            let _ = std::io::stdout().flush();
+            let mut line = String::new();
+            let n = if s.input.is_empty() { std::io::stdin().read_line(&mut line) } else {
+                let Ok(f) = std::fs::File::open(self.device(s.input.as_str()).as_str()) else { return Some(1); };
+                let mut reader = BufReader::new(f);
+                reader.read_line(&mut line)
+            };
+            let value = line.trim_end_matches('\n').trim_end_matches('\r');
+            if n.unwrap_or(0) == 0 || value.is_empty() { return Some(1); }
+            assign(key, value);
+            return Some(0);
+        }
         if kind.starts_with("/a") {
             let mut sum = Arithmetic { c: text[2..].replace("\"", "").chars().collect(), at: 0, code: st.code, drive: self.drive.clone() };
             return match sum.all() {
@@ -1129,8 +1267,8 @@ fn batch_files_keep_setlocal_to_themselves() {
     assert!(out.starts_with("2.|1 .|1.|") && !out.contains("\\in|"));
     let (code, out, ended) = tried("delayed", "setlocal enabledelayedexpansion\necho a>OUT\necho !PS_L!>>OUT\necho next>>OUT\n");
     assert!(code == 0 && !ended && out == "a|1|next|");
-    let (code, out, ended) = tried("ask", "echo a>OUT\nset /p PS_L=name?\necho never>>OUT\n");
-    assert!(code == 1 && ended && out == "a|");
+    let (_, out, ended) = tried("ask", "echo a b>DIR/in\nset /p PS_L=<DIR/in\nset /p PS_L=<nul || echo [%PS_L%]>OUT\n");
+    assert!(!ended && out == "[a b]|");
 }
 
 #[test]
@@ -1151,4 +1289,22 @@ fn rmdir_recursive_and_redir_edge() {
     let (code, out, _) = tried("rmdirsq", "mkdir DIR/tree/sub\necho x>DIR/tree/sub/f.txt\nrmdir /s /q DIR/tree\nif not exist DIR/tree echo gone>OUT\n");
     assert_eq!(code, 0);
     assert_eq!(out, "gone|".to_string());
+}
+
+#[test]
+fn cmd_substitutions_and_comparisons() {
+    assert_eq!(portion("Ab-AB-Ab", "aB=x"), "x-x-x".to_string());
+    assert_eq!(portion("prefix:ab:AB", "*aB=Z"), "Z:AB".to_string());
+    assert_eq!(portion("foo", "*no=Z"), "foo".to_string());
+    let (_, out, _) = tried("cmp", "if\t10 gtr 2 echo ten>OUT\nif /i \"a b\" EQU \"A B\" echo fold>>OUT\nif \"x==y\"==\"x==y\" echo quoted>>OUT\nif not 1 geq 2 echo less>>OUT\n");
+    assert_eq!(out, "ten|fold|quoted|less|".to_string());
+    assert!(wildcard("tool*.*", "Tool") && !wildcard("file*.txt", "file"));
+}
+
+#[test]
+fn batch_token_ranges_and_remainder() {
+    let (_, out, _) = tried("range", "for /f \"tokens=2-3,* delims=: eol=#\" %%a in (\"x:one:two::three:four\") do echo %%a+%%b+%%c>OUT\n");
+    assert_eq!(out, "one+two+three:four|".to_string());
+    assert!(token_values("  #no", " ", "#", &token_list("*").unwrap()).is_empty());
+    assert!(token_list("1-33").is_none() && token_list("3-1").is_none());
 }

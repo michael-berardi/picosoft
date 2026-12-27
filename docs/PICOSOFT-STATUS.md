@@ -1,6 +1,6 @@
 # PicoSoft compatibility audit disposition
 
-Unreleased. **18 fixed, 31 left.** Each numbered row tracks one finding or related group from the full audit, including earlier fixes. **Left** includes partial work and unverified claims; it does not mean no progress. Counts are groups, not APIs. Roadmap and performance recommendations refer back to the same rows rather than counting a finding twice.
+Unreleased. **19 fixed, 30 left.** Each numbered row tracks one finding or related group from the full audit, including earlier fixes. **Left** includes partial work and unverified claims; it does not mean no progress. Counts are groups, not APIs. Roadmap and performance recommendations refer back to the same rows rather than counting a finding twice.
 
 ## CPU, faults and loader
 
@@ -12,7 +12,7 @@ Unreleased. **18 fixed, 31 left.** Each numbered row tracks one finding or relat
 06. Fixed — guest mapping trims use actual host pages; linked jumps and compiled loops check generation.
 07. Fixed — Decoded instruction fetch is bounded by loaded executable section extents and committed code spans. A crossing into a non-code span raises execute AV at the missing byte; regression covers PE data, decommit and recommit. Dynamic protection limitations tracked in 27.
 08. Fixed — LOCK CMP, operand-size MOVSXD, address-size LOOP/JECXZ, signed divide overflow and REX.W string lengths.
-09. Left — address-size string operations and nested ENTER still unsupported.
+09. Fixed — Address-size overrides on MOVS/STOS/LODS/CMPS/SCAS use width-specific counters and indices. ENTER builds the nested display with a five-bit depth; ENTER/LEAVE honor operand size.
 10. Left — MXCSR host rounding isolation and FTZ/DAZ are incomplete; x87 arithmetic uses doubles, not extended precision. FIST16 fixed, save/restore and packed BCD incomplete.
 11. Fixed — stack guard rearm on context restore, shared-page serialization, synchronized VEH snapshots, partial CPU allocations and extended TLS cleanup.
 12. Left — Intel macOS write-fault bit unverified; supported Mac target is ARM64. VEH still has a finite 256-entry limit.

@@ -64,12 +64,26 @@ static int fetch(void) {
     return 0;
 }
 
+static int strings(void) {
+    /* A zero ECX must suppress the access even when RCX is nonzero. */
+    ULONG_PTR count = 1ull<<32, src = 1, dst = 2;
+    __asm__ volatile("addr32 rep movsb" : "+c"(count), "+S"(src), "+D"(dst) :: "memory");
+    if ((DWORD)count || (DWORD)src != 1 || (DWORD)dst != 2) return 11;
+    DWORD64 outer, inner, copied;
+    __asm__ volatile("enter $16,$0; movq $37,-8(%%rbp); enter $8,$34; "
+                     "movq -8(%%rbp),%0; movq -16(%%rbp),%1; mov %%rbp,%2; leave; leave"
+                     : "=r"(copied), "=r"(outer), "=r"(inner) :: "memory");
+    return copied == 37 && outer == inner ? 0 : 12;
+}
+
 int main(void) {
     int rc = api_fault();
     if (rc) return rc;
     rc = epilogue();
     if (rc) return rc;
     rc = fetch();
+    if (rc) return rc;
+    rc = strings();
     if (rc) return rc;
     return 0;
 }

@@ -472,8 +472,23 @@ static void f_popm(Cpu *c, const Op *o) {
     c->r[RSP] += o->sz;
     wrm(c, o, o->sz, v);
 }
-static void f_leave(Cpu *c, const Op *o) { u64 v = rdmem(c, o, c->r[RBP], WORD); c->r[RSP] = c->r[RBP] + WORD; c->r[RBP] = v; }
-static void f_enter(Cpu *c, const Op *o) { push(c, o, c->r[RBP]); c->r[RBP] = c->r[RSP]; c->r[RSP] -= o->imm; }
+static void f_leave(Cpu *c, const Op *o) {
+    u64 bp = guest(c->r[RBP]), v = rdmem(c, o, bp, o->sz);
+    c->r[RSP] = guest(bp + o->sz);
+    setr(c, RBP, o->sz, v);
+}
+static void f_enter(Cpu *c, const Op *o) {
+    u32 size = o->sz;
+    u64 bp = c->r[RBP], sp = guest(c->r[RSP] - size), frame = sp;
+    wrmem(c, o, sp, size, bp);
+    for (u32 i = 1; i < o->cc; i++) {
+        bp -= size;
+        wrmem(c, o, sp -= size, size, rdmem(c, o, bp, size));
+    }
+    if (o->cc) wrmem(c, o, sp -= size, size, frame);
+    setr(c, RBP, size, frame);
+    c->r[RSP] = guest(sp - o->imm);
+}
 static void f_movx(Cpu *c, const Op *o) { u64 v = rrm(c, o, o->cc & 15); setr(c, o->reg, o->sz, o->cc & 16 ? (u64)sext(v, o->cc & 15) : v); }
 static void f_cmov16(Cpu *c, const Op *o) { u64 v = rrm(c, o, 2); if (cond(c, o->cc)) setr(c, o->reg, 2, v); }
 static void f_imul3(Cpu *c, const Op *o) { /* rep: has an immediate */
@@ -489,6 +504,31 @@ static void f_string(Cpu *c, const Op *o) { /* cc: opcode & 0xFE; rep: 0, 2 (F2)
     u32 sz = o->sz;
     i64 d = c->fl & F_DF ? -(i64)sz : (i64)sz;
     u64 a = getr(c, RAX, sz);
+    if (o->a32) {
+        /* 67h selects ECX/ESI/EDI (CX/SI/DI in PE32), independent of
+         * element width. Commit the indices after each successful access. */
+        u32 w = ps_bias ? 2 : 4;
+        n = o->rep ? getr(c, RCX, w) : 1;
+        bool src = o->cc == 0xa4 || o->cc == 0xa6 || o->cc == 0xac;
+        bool cmp = o->cc == 0xa6 || o->cc == 0xae;
+        while (n) {
+            u64 si = getr(c, RSI, w), di = getr(c, RDI, w);
+            u64 x = src ? rdmem(c, o, si + r[o->seg], sz) : a;
+            u64 y = 0;
+            if (cmp) y = rdmem(c, o, di, sz);
+            else if (o->cc == 0xac) setr(c, RAX, sz, x);
+            else wrmem(c, o, di, sz, x);
+            if (src) setr(c, RSI, w, si+d);
+            if (o->cc != 0xac) setr(c, RDI, w, di+d);
+            n--;
+            if (o->rep) setr(c, RCX, w, n);
+            if (cmp) {
+                alu(c, 7, x, y, sz);
+                if ((o->rep == 3) != (x == y)) break;
+            }
+        }
+        return;
+    }
     if (!n) return;
     c->cur = o;
     switch (o->cc) {
@@ -1492,7 +1532,7 @@ static bool decode_one(Dec *d, Op *o) {
         o->mem = 1; o->base = RZERO; o->seg = d->seg; o->reg = RAX; o->disp = ps_bias || d->a32 ? (i64)(u32)imms(d, 4) : imms(d, 8); d->a32 = 0;
         o->id = (u16)((op & 2 ? OP_MOV_MR1 : OP_MOV_RM1) + lg2(bsz)); return false;
     case 0xA4: case 0xA5: case 0xA6: case 0xA7: case 0xAA: case 0xAB: case 0xAC: case 0xAD: case 0xAE: case 0xAF:
-        if (d->a32) break;
+        o->a32 = d->a32; d->a32 = 0;
         o->cc = op & 0xFE; o->sz = bsz; o->rep = d->f3 ? 3 : d->f2 ? 2 : 0; o->seg = d->seg; fn(o, f_string); return false;
     case 0xA8: case 0xA9: o->reg = RAX; o->imm = (u64)imms(d, bsz == 1 ? 1 : izs); o->id = (u16)(OP_TEST_RI1 + lg2(bsz)); return false;
     case 0xB0 ... 0xB7: o->reg = breg(d, lowr); o->imm = (u64)imms(d, 1); o->id = OP_MOV_RI1; return false;
@@ -1516,8 +1556,8 @@ static bool decode_one(Dec *d, Op *o) {
     case 0xC3: o->id = OP_RET; return true;
     case 0xC6: case 0xC7: modrm(d, o); if (o->reg & 7) break; if (bsz == 1 && !o->mem) o->rm = breg(d, o->rm); o->imm = (u64)imms(d, bsz == 1 ? 1 : izs); if (!o->mem) o->reg = o->rm;
         o->id = (u16)((o->mem ? OP_MOV_MI1 : OP_MOV_RI1) + lg2(bsz)); return false;
-    case 0xC8: o->imm = (u16)imms(d, 2); if (*d->p++) break; fn(o, f_enter); return false;
-    case 0xC9: fn(o, f_leave); return false;
+    case 0xC8: o->imm = (u16)imms(d, 2); o->cc = *d->p++ & 31; o->sz = d->osz ? 2 : WORD; fn(o, f_enter); return false;
+    case 0xC9: o->sz = d->osz ? 2 : WORD; fn(o, f_leave); return false;
     case 0xCC: trap(o, 0x80000003); return true;
     case 0xCD: trap(o, (u8)imms(d, 1) == 0x29 ? 0xC0000409 : 0xC0000005); return true;
     case 0xD7: o->seg = d->seg; fn(o, f_xlat); return false;

@@ -34,7 +34,7 @@ typedef union Xmm {
     float s[4]; double f[2];
 } __attribute__((aligned(16))) Xmm;
 
-/* An x87 register: a double, plus the exact 80-bit image while a value is only moved. */
+/* An x87 register: binary64 approximation plus extended significand and sign/exponent when raw. */
 typedef struct X87 { double v; u64 m; u16 e; u8 raw; } X87;
 
 struct Op;

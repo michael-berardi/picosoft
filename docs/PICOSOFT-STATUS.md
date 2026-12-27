@@ -13,7 +13,7 @@ Unreleased. **19 fixed, 30 left.** Each numbered row tracks one finding or relat
 07. Fixed — Decoded instruction fetch is bounded by loaded executable section extents and committed code spans. A crossing into a non-code span raises execute AV at the missing byte; regression covers PE data, decommit and recommit. Dynamic protection limitations tracked in 27.
 08. Fixed — LOCK CMP, operand-size MOVSXD, address-size LOOP/JECXZ, signed divide overflow and REX.W string lengths.
 09. Fixed — Address-size overrides on MOVS/STOS/LODS/CMPS/SCAS use width-specific counters and indices. ENTER builds the nested display with a five-bit depth; ENTER/LEAVE honor operand size.
-10. Left — MXCSR host rounding isolation and FTZ/DAZ are incomplete; x87 arithmetic uses doubles, not extended precision. FIST16 fixed, save/restore and packed BCD incomplete.
+10. Left — Software extended significands for finite x87 add/sub/mul/div, packed BCD, FNSAVE/FRSTOR, SSE arithmetic FTZ/DAZ and API rounding isolation. Transcendentals, conversions, exception flags, exceptional operands, vector coverage and complete saved state remain.
 11. Fixed — stack guard rearm on context restore, shared-page serialization, synchronized VEH snapshots, partial CPU allocations and extended TLS cleanup.
 12. Left — Intel macOS write-fault bit unverified; supported Mac target is ARM64. VEH still has a finite 256-entry limit.
 13. Left — ARM64 x18 patching now follows reachable code from entry, symbols, exports and .pdata and skips branched-over literals; published patch tables are immutable. Indirect-only code, stripped binaries, dual-use data, missing addressing modes and trap cost still need a non-rewriting solution.

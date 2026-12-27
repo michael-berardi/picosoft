@@ -631,11 +631,13 @@ static inline double x_sqrtd(double a, double b) { (void)a; double r = sqrt(b); 
 static inline float x_sqrtf(float a, float b) { (void)a; float r = sqrtf(b); return r != r ? fix32(b, b) : r; }
 #define S(NAME) static void NAME(Xmm *d, const Xmm *s, u32 imm, Cpu *c)
 #define NOUSE (void)imm; (void)c
+static inline double fp_d(double v, u32 flush) { return flush && fpclassify(v)==FP_SUBNORMAL ? copysign(0.,v) : v; }
+static inline float fp_f(float v, u32 flush) { return flush && fpclassify(v)==FP_SUBNORMAL ? copysignf(0.f,v) : v; }
 #define FP4(N) \
-    S(s_##N##pd) { NOUSE; for (int i = 0; i < 2; i++) d->f[i] = x_##N##d(d->f[i], s->f[i]); } \
-    S(s_##N##ps) { NOUSE; for (int i = 0; i < 4; i++) d->s[i] = x_##N##f(d->s[i], s->s[i]); } \
-    S(s_##N##sd) { NOUSE; d->f[0] = x_##N##d(d->f[0], s->f[0]); } \
-    S(s_##N##ss) { NOUSE; d->s[0] = x_##N##f(d->s[0], s->s[0]); }
+    S(s_##N##pd) { NOUSE; for (int i = 0; i < 2; i++) d->f[i] = fp_d(x_##N##d(fp_d(d->f[i],c->mxcsr&64), fp_d(s->f[i],c->mxcsr&64)),c->mxcsr&0x8000); } \
+    S(s_##N##ps) { NOUSE; for (int i = 0; i < 4; i++) d->s[i] = fp_f(x_##N##f(fp_f(d->s[i],c->mxcsr&64), fp_f(s->s[i],c->mxcsr&64)),c->mxcsr&0x8000); } \
+    S(s_##N##sd) { NOUSE; d->f[0] = fp_d(x_##N##d(fp_d(d->f[0],c->mxcsr&64), fp_d(s->f[0],c->mxcsr&64)),c->mxcsr&0x8000); } \
+    S(s_##N##ss) { NOUSE; d->s[0] = fp_f(x_##N##f(fp_f(d->s[0],c->mxcsr&64), fp_f(s->s[0],c->mxcsr&64)),c->mxcsr&0x8000); }
 FP4(add) FP4(sub) FP4(mul) FP4(div) FP4(min) FP4(max) FP4(sqrt)
 S(s_rcpps) { NOUSE; for (int i = 0; i < 4; i++) d->s[i] = 1.0f / s->s[i]; }
 S(s_rcpss) { NOUSE; d->s[0] = 1.0f / s->s[0]; }
@@ -835,14 +837,14 @@ static void f_pextr(Cpu *c, const Op *o) {
 static void f_pextrw(Cpu *c, const Op *o) { c->r[o->reg] = c->x[o->rm].w[o->imm & 7]; }
 static void set_mxcsr(Cpu *c, u32 v) {
     static const int modes[4] = {FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO};
-    if ((v ^ c->mxcsr) >> 13 & 3) fesetround(modes[v >> 13 & 3]);
+    if (((v ^ c->mxcsr) >> 13 & 3) || (v & 0x6000)) fesetround(modes[v >> 13 & 3]);
     c->mxcsr = v;
 }
-/* ---- x87, in double precision; plain moves keep all 80 bits ---- */
+/* ---- x87 ---- */
 static X87 *st(Cpu *c, u32 i) { return &c->st[(c->top + i) & 7]; }
 static double f80_get(u64 m, u16 e) {
     int x = e & 0x7fff;
-    double v = x == 0x7fff ? (m << 1 ? NAN : INFINITY) : m ? ldexp((double)m, x - 16383 - 63) : 0.0;
+    double v = x == 0x7fff ? (m << 1 ? NAN : INFINITY) : m ? ldexp((double)m, (x ? x : 1) - 16383 - 63) : 0.0;
     return e & 0x8000 ? -v : v;
 }
 static void f80_put(double v, u64 *m, u16 *e) {
@@ -868,6 +870,7 @@ static void fcom(Cpu *c, double a, double b) {
 static void fcomi(Cpu *c, double a, double b) { set_fl(c, a != a || b != b ? F_ZF | F_PF | F_CF : a == b ? F_ZF : a < b ? F_CF : 0); }
 static double fround87(Cpu *c, double v) { return rnd(v, c->fcw >> 10); }
 static u16 fstatus(Cpu *c) { return (u16)((c->fsw & ~0x3800) | c->top << 11); }
+#include "picosoft_x87.inc"
 static void f_x87(Cpu *c, const Op *o) { /* cc: opcode & 7; reg: modrm.reg; rm: i; imm: whole modrm */
     u32 op = o->cc, k = o->reg;
     if (o->mem) {
@@ -879,15 +882,15 @@ static void f_x87(Cpu *c, const Op *o) { /* cc: opcode & 7; reg: modrm.reg; rm: 
             else if (op == 4) memcpy(&b, (void *)a, 8);
             else b = op == 2 ? (double)(i32)rdmem(c, o, a, 4) : (double)(i16)rdmem(c, o, a, 2);
             if (k == 2 || k == 3) { fcom(c, st(c, 0)->v, b); if (k == 3) fpop(c); }
-            else fset(c, 0, farith(k, st(c, 0)->v, b));
+            else *st(c,0) = ext_arith(c,k,*st(c,0),(X87){.v=b});
             return;
         }
         switch (op << 4 | k) {
         case 0x10: { float t; memcpy(&t, (void *)a, 4); fpush(c, t); return; }
         case 0x12: case 0x13: { float t = (float)st(c, 0)->v; memcpy((void *)a, &t, 4); if (k == 3) fpop(c); return; }
-        case 0x14: memcpy(&c->fcw, (void *)a, 2); { u16 w[14]; memcpy(w, (void *)a, 28); c->fsw = w[2]; c->top = w[2] >> 11 & 7; } return;
+        case 0x14: case 0x16: case 0x54: case 0x56:
+            ext_env(c, (u8 *)a, k == 6, op == 5, o->sz); return;
         case 0x15: c->fcw = (u16)rdmem(c, o, a, 2); return;
-        case 0x16: { u16 w[14] = {0}; w[0] = c->fcw; w[1] = 0xffff; w[2] = fstatus(c); w[3] = 0xffff; w[4] = c->ftag ? 0 : 0xffff; memcpy((void *)a, w, 28); return; }
         case 0x17: wrmem(c, o, a, 2, c->fcw); return;
         case 0x30: fpush(c, (double)(i32)rdmem(c, o, a, 4)); return;
         case 0x31: wrmem(c, o, a, 4, (u32)to32(st(c, 0)->v)); fpop(c); return;
@@ -904,11 +907,27 @@ static void f_x87(Cpu *c, const Op *o) { /* cc: opcode & 7; reg: modrm.reg; rm: 
         case 0x70: fpush(c, (double)(i16)rdmem(c, o, a, 2)); return;
         case 0x71: wrmem(c, o, a, 2, (u16)to16(st(c, 0)->v)); fpop(c); return;
         case 0x72: case 0x73: wrmem(c, o, a, 2, (u16)to16(fround87(c, st(c, 0)->v))); if (k == 3) fpop(c); return;
+        case 0x74: {
+            u8 digits[10]; memcpy(digits,(void *)a,10);
+            u64 n = 0;
+            for (int i = 8; i >= 0; i--) n = n*100 + (digits[i]>>4)*10 + (digits[i]&15);
+            fpush(c,0); *st(c,0) = ext_int(n,digits[9]&128); return;
+        }
         case 0x75: {
             i64 v = (i64)rdmem(c, o, a, 8);
-            fpush(c, (double)v);
-            if (v) { u64 m = v < 0 ? 0 - (u64)v : (u64)v; int z = __builtin_clzll(m); X87 *s = st(c, 0); s->m = m << z; s->e = (u16)((v < 0 ? 0x8000 : 0) | (16383 + 63 - z)); s->raw = 1; }
-            return;
+            fpush(c,0); *st(c,0) = ext_int(v < 0 ? 0-(u64)v : (u64)v, v < 0); return;
+        }
+        case 0x76: {
+            X87 v = ext_image(*st(c,0));
+            u64 n = ext_magnitude(c,v);
+            u8 digits[10] = {0};
+            if (n >= 1000000000000000000ull) {
+                c->fsw |= 1; digits[9] = digits[8] = 0xff; digits[7] = 0xc0;
+            } else {
+                for (int i = 0; i < 9; i++, n /= 100) digits[i] = ((n/10%10)<<4) | (n%10);
+                digits[9] = (v.e>>8)&128;
+            }
+            memcpy((void *)a,digits,10); fpop(c); return;
         }
         case 0x77: {
             X87 *s = st(c, 0);
@@ -923,11 +942,9 @@ static void f_x87(Cpu *c, const Op *o) { /* cc: opcode & 7; reg: modrm.reg; rm: 
     }
     u32 i = o->rm & 7, all = op << 8 | (u32)o->imm;
     double a = st(c, 0)->v, b = st(c, i)->v;
-    if (op == 0) { if (k == 2 || k == 3) { fcom(c, a, b); if (k == 3) fpop(c); } else fset(c, 0, farith(k, a, b)); return; }
+    if (op == 0) { if (k == 2 || k == 3) { fcom(c, a, b); if (k == 3) fpop(c); } else *st(c,0) = ext_arith(c,k,*st(c,0),*st(c,i)); return; }
     if ((op == 4 || op == 6) && k != 2 && k != 3) {
-        /* DC/DE swap the meaning of the reversed forms */
-        static const u8 swap[8] = {0, 1, 2, 3, 5, 4, 7, 6};
-        fset(c, i, farith(swap[k], a, b)); if (op == 6) fpop(c); return;
+        *st(c,i) = ext_arith(c,k,*st(c,0),*st(c,i)); if (op == 6) fpop(c); return;
     }
     switch (all) {
     case 0x1E0: { X87 *s = st(c, 0); s->v = -s->v; s->e ^= 0x8000; return; }
@@ -1121,10 +1138,10 @@ static __attribute__((noinline)) void interp(Cpu *c) {
     L(SHR##S): { u32 n = (u32)o->imm; T a = GR##S(o->reg), v = a >> n; set_rco(c, v, a >> (n - 1) & 1, a >> (S * 8 - 1), lg); PR##S(o->reg, v); NEXT; } \
     L(SAR##S): { u32 n = (u32)o->imm; ST a = (ST)GR##S(o->reg), v = a >> n; set_rco(c, (T)v, a >> (n - 1) & 1, false, lg); PR##S(o->reg, v); NEXT; }
 #define FPOP(N, F) \
-    L(N##SD_RR): x[o->reg].f[0] = F##d(x[o->reg].f[0], x[o->rm].f[0]); NEXT; \
-    L(N##SD_RM): { u64 t = rdmem(c, o, ea(c, o), 8); double d; memcpy(&d, &t, 8); x[o->reg].f[0] = F##d(x[o->reg].f[0], d); NEXT; } \
-    L(N##SS_RR): x[o->reg].s[0] = F##f(x[o->reg].s[0], x[o->rm].s[0]); NEXT; \
-    L(N##SS_RM): { u32 t = (u32)rdmem(c, o, ea(c, o), 4); float d; memcpy(&d, &t, 4); x[o->reg].s[0] = F##f(x[o->reg].s[0], d); NEXT; }
+    L(N##SD_RR): x[o->reg].f[0] = fp_d(F##d(fp_d(x[o->reg].f[0],c->mxcsr&64), fp_d(x[o->rm].f[0],c->mxcsr&64)),c->mxcsr&0x8000); NEXT; \
+    L(N##SD_RM): { u64 t = rdmem(c, o, ea(c, o), 8); double d; memcpy(&d, &t, 8); x[o->reg].f[0] = fp_d(F##d(fp_d(x[o->reg].f[0],c->mxcsr&64), fp_d(d,c->mxcsr&64)),c->mxcsr&0x8000); NEXT; } \
+    L(N##SS_RR): x[o->reg].s[0] = fp_f(F##f(fp_f(x[o->reg].s[0],c->mxcsr&64), fp_f(x[o->rm].s[0],c->mxcsr&64)),c->mxcsr&0x8000); NEXT; \
+    L(N##SS_RM): { u32 t = (u32)rdmem(c, o, ea(c, o), 4); float d; memcpy(&d, &t, 4); x[o->reg].s[0] = fp_f(F##f(fp_f(x[o->reg].s[0],c->mxcsr&64), fp_f(d,c->mxcsr&64)),c->mxcsr&0x8000); NEXT; }
 #define SSEM(S) L(SSE_RM##S): { Xmm t; const Xmm *s = sse_src(c, o, &t, S); ((SseFn)o->fn)(&x[o->reg], s, (u32)o->imm, c); NEXT; }
 
 lookup: {
@@ -1216,17 +1233,20 @@ lookup: {
     L(NOP): NEXT;
     L(THUNK): {
         c->cur = o;
+        if (c->mxcsr & 0x6000) fesetround(FE_TONEAREST);
         if (ps_bias) {
             u32 cleanup = 0;
             const char *name = ps_thunk_name(o->imm);
             if (!name) ((ApiFn)o->fn)(c);
             u64 result = ps_api32(c, name, (ApiFn)o->fn, &cleanup);
+            if (c->mxcsr & 0x6000) set_mxcsr(c,c->mxcsr);
             r[RAX] = (u32)result;
             c->rip = pop(c, o);
             r[RSP] += cleanup;
             goto lookup;
         }
         u64 v = ((ApiFn)o->fn)(c);
+        if (c->mxcsr & 0x6000) set_mxcsr(c,c->mxcsr);
         r[RAX] = v;
         c->rip = *(u64 *)r[RSP];
         r[RSP] += 8;
@@ -1561,7 +1581,7 @@ static bool decode_one(Dec *d, Op *o) {
     case 0xCC: trap(o, 0x80000003); return true;
     case 0xCD: trap(o, (u8)imms(d, 1) == 0x29 ? 0xC0000409 : 0xC0000005); return true;
     case 0xD7: o->seg = d->seg; fn(o, f_xlat); return false;
-    case 0xD8 ... 0xDF: modrm(d, o); o->cc = op & 7; o->reg &= 7; if (!o->mem) o->rm &= 7; o->imm = d->m; fn(o, f_x87); return false;
+    case 0xD8 ... 0xDF: modrm(d, o); o->cc = op & 7; o->reg &= 7; if (!o->mem) o->rm &= 7; o->imm = d->m; o->sz = d->osz; fn(o, f_x87); return false;
     case 0xE0: case 0xE1: case 0xE2: case 0xE3: { i64 rel = imms(d, 1); o->tgt = ((u64)d->p + d->bias) + (u64)rel; o->nxt = ((u64)d->p + d->bias); o->cc = op & 3; o->a32 = ps_bias || d->a32; d->a32 = 0; o->id = OP_JLOOP; return true; }
     case 0xE8: { i64 rel = imms(d, 4); o->tgt = ((u64)d->p + d->bias) + (u64)rel; o->nxt = ((u64)d->p + d->bias); o->id = OP_CALL; return true; }
     case 0xE9: case 0xEB: { i64 rel = imms(d, op == 0xEB ? 1 : 4); o->tgt = ((u64)d->p + d->bias) + (u64)rel; o->id = OP_JMP; return true; }
@@ -2057,6 +2077,8 @@ void ps_cpu_free(Cpu *c) {
 static void on_fault(Cpu *c);
 static __attribute__((noinline)) void run(Cpu *c) {
     Frame f;
+    fenv_t env;
+    fegetenv(&env);
     f.lock_floor = ps_lock_depth();
     f.top = c->r[RSP];
     f.prev = c->frame;
@@ -2069,7 +2091,9 @@ static __attribute__((noinline)) void run(Cpu *c) {
     if (k) ps_drop_locks(f.lock_floor);
     if (k == 2) on_fault(c);
     c->live = 1;
+    if (c->mxcsr & 0x6000) set_mxcsr(c,c->mxcsr);
     interp(c);
+    fesetenv(&env);
     c->frame = f.prev;
     pool_release(f.pool);
 }

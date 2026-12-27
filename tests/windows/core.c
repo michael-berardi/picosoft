@@ -76,6 +76,22 @@ static int strings(void) {
     return copied == 37 && outer == inner ? 0 : 12;
 }
 
+static int floating(void) {
+    unsigned old, mx = 0x9fc0, a = 1, b = 0x00800000, half = 0x3f000000;
+    __asm__ volatile("stmxcsr %0; ldmxcsr %3; movd %1,%%xmm1; addss %%xmm1,%%xmm1; movd %%xmm1,%1; "
+                     "movd %2,%%xmm2; mulss %4,%%xmm2; movd %%xmm2,%2; ldmxcsr %0"
+                     : "=&m"(old), "+r"(a), "+r"(b) : "m"(mx), "m"(half) : "xmm1","xmm2");
+    if (a || b) return 13;
+    unsigned short cw = 0x37f, saved;
+    long long x = 1LL<<60, one = 1, result;
+    __asm__ volatile("fnstcw %0; fldcw %2; fildq %3; fildq %4; faddp; fildq %3; fsubrp; fistpq %1; fldcw %0"
+                     : "=&m"(saved), "=m"(result) : "m"(cw),"m"(x),"m"(one) : "st");
+    if (result != 1) return 14;
+    BYTE bcd[10]={0x23,0x01,0,0,0,0,0,0,0x99,0x80}, out[10], image[108];
+    __asm__ volatile("fbld %2; fnsave %1; frstor %1; fbstp %0" : "=m"(out),"=m"(image) : "m"(bcd) : "st");
+    return memcmp(out,bcd,sizeof bcd) ? 15 : 0;
+}
+
 int main(void) {
     int rc = api_fault();
     if (rc) return rc;
@@ -84,6 +100,8 @@ int main(void) {
     rc = fetch();
     if (rc) return rc;
     rc = strings();
+    if (rc) return rc;
+    rc = floating();
     if (rc) return rc;
     return 0;
 }

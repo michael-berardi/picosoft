@@ -48,6 +48,7 @@ walk=-mcrtdll=ucrt; [ "$(uname -s)" = Darwin ] && walk=-DHEAPWALK # glibc cannot
 "$CC" -O2 -Wall -Wextra "$W/identity.c" -o "$T/w/identity.exe" -ladvapi32 -lshell32
 "$CC" -O2 -Wall "$W/shell.c" -o "$T/w/shell.exe"
 "$CC" -O2 -Wall "$W/gui.c" -o "$T/w/gui.exe" -lole32 -lshell32 -lshlwapi -luuid
+"$CC" -O2 -Wall -Wextra "$W/gui_ext.c" -o "$T/w/gui_ext.exe" -lgdi32 -lcomctl32 -lole32 -lshell32 -lshlwapi -lwininet -luuid
 "$CC" -O2 -Wall -static "$W/process.c" -o "$T/w/process.exe"
 "$CC" -O2 -Wall "$W/loop.c" -o "$T/w/loop.exe"
 "$CC" -O2 -Wall "$W/overlapped.c" -o "$T/w/overlapped.exe"

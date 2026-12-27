@@ -8208,7 +8208,7 @@ ALIAS(TransparentBlt, GdiTransparentBlt)
 DCSET(SetBkMode, bkmode) DCSET(SetTextColor, text) DCSET(SetBkColor, back) DCSET(SetTextAlign, align)
 #define DCGET(N, F) API(N) { Gdi *g = gdi(A(0), G_DC); return g ? (u64)(u32)g->F : 0; }
 DCGET(GetBkMode, bkmode) DCGET(GetTextColor, text) DCGET(GetBkColor, back) DCGET(GetTextAlign, align)
-CONST(SetMapMode, 1) CONST(SetStretchBltMode, 1) CONST(SetROP2, 13) CONST(SetGraphicsMode, 1) CONST(SetBrushOrgEx, 1) CONST(GdiFlush, 1) CONST(SetPolyFillMode, 1) CONST(SetArcDirection, 1) CONST(SelectPalette, 0) CONST(RealizePalette, 0) CONST(GetLayout, 0) CONST(SetLayout, 0)
+CONST(SetMapMode, 1) CONST(SetStretchBltMode, 1) CONST(SetGraphicsMode, 1) CONST(SetBrushOrgEx, 1) CONST(GdiFlush, 1) CONST(SetPolyFillMode, 1) CONST(SetArcDirection, 1) CONST(GetLayout, 0) CONST(SetLayout, 0)
 API(SaveDC) {
     Gdi *g = gdi(A(0), G_DC);
     if (!g) return 0;
@@ -8259,7 +8259,7 @@ static void text_at(Gdi *dc, Dst *d, const u16 *s, int n, int x, int y, const i3
 }
 static const u16 *text_in(Cpu *c, bool w, u64 p, i64 *n) { if (w) { if (*n < 0) *n = p ? (i64)len16((u16 *)p) : 0; return (u16 *)p; } char *s = str_n(c, false, p, *n); u32 k = str_units(true, s); u16 *o = (u16 *)(void *)tmp(c, k * 2); ps_utf8_to_16(s, -1, o, k); *n = k - 1; return o; }
 AW(TextOut) { DC(0); i64 n = I(4); const u16 *s = text_in(c, W, A(3), &n); text_at(dc, &d, s, (int)n, I(1), I(2), NULL, false); dst_close(&d); return 1; }
-AW(ExtTextOut) { DC(0); i64 n = U(6); const u16 *s = n ? text_in(c, W, A(5), &n) : (const u16 *)L""; if (U(3) & 2 && !n && A(4)) { i32 *b = P(i32, 4); fill_cr(&d, b[0], b[1], b[2], b[3], dc->back); } else text_at(dc, &d, s, (int)n, I(1), I(2), P(i32, 4), U(3) & 2); dst_close(&d); return 1; }
+AW(ExtTextOut) { DC(0); i64 n = U(6); const u16 *s = n ? text_in(c, W, A(5), &n) : (const u16 *)u""; i32 *box = P(i32, 4); if ((U(3) & 4) && box) { int cl = box[0] + d.ox, ct = box[1] + d.oy, cr = box[2] + d.ox, cb = box[3] + d.oy; if (cl > d.clip.l) d.clip.l = cl; if (ct > d.clip.t) d.clip.t = ct; if (cr < d.clip.r) d.clip.r = cr; if (cb < d.clip.b) d.clip.b = cb; } if (U(3) & 2 && !n && box) fill_cr(&d, box[0], box[1], box[2], box[3], dc->back); else text_at(dc, &d, s, (int)n, I(1), I(2), box, U(3) & 2); dst_close(&d); return 1; }
 static int draw_text(Gdi *dc, Dst *d, const u16 *s, i64 n, i32 *r, u32 f) {
     PsFont *fn = &dc->fnt->font;
     int lh, a, w, wide = 0, y = r[1], rows = 0;
@@ -8358,8 +8358,27 @@ static u64 send_msg(Cpu *c, Wnd *w, u32 m, u64 wp, u64 lp) {
 }
 static void run_sent(Cpu *c) { for (;;) { pthread_mutex_lock(&g_ul); Queue *q = queue(c); Sent *s = q->sent; if (s) q->sent = s->next; pthread_mutex_unlock(&g_ul); if (!s) return; Wnd *w = wnd(s->m.h); u64 r = w ? call_proc(c, w->proc, w->h, s->m.m, s->m.w, s->m.l) : 0; pthread_mutex_lock(&g_ul); s->r = r; s->done = true; pthread_cond_broadcast(&g_uc); pthread_mutex_unlock(&g_ul); } }
 static void write_png(const char *path, const u32 *px, int w, int h, int stride);
+static void snapshot_with_menubar(Wnd *w);
+static void headless_script_step(Cpu *c, u64 now_ns_val);
+static void wext_clear(Wnd *w);
+static bool ctl_ext_proc(Cpu *c, Wnd *w, u32 m, u64 wp, u64 lp, u64 *out_r);
+static u64 load_menu_res(Module *m, u64 name, bool wide);
+static u64 load_accel_impl(Cpu *c, bool W);
+static u64 is_dialog_msg_impl(Cpu *c);
+static u64 set_scroll_info_impl(Cpu *c);
+static u64 get_scroll_info_impl(Cpu *c);
+static u64 scroll_window_ex_impl(Cpu *c);
+static u64 draw_edge_impl(Cpu *c);
+static u64 draw_focus_rect_impl(Cpu *c);
+static u64 draw_frame_control_impl(Cpu *c);
+static u64 load_image_impl(Cpu *c, bool W);
+static u64 load_bitmap_impl(Cpu *c, bool W);
+static u64 draw_icon_impl(Cpu *c, Gdi *dc, int x, int y, Gdi *ico, int w, int h);
+static u64 set_menu_item_info_impl(Cpu *c, bool W);
+static u64 ux_open_theme(Cpu *c);
+static u64 ux_close_theme(Cpu *c);
 static void snapshot(void) { /* the frontmost visible window */
-    for (int i = MAXW - 1; i >= 0; i--) { Wnd *w = g_wnd[i]; if (!w || w->dead || w->parent || !w->shown || w->state == 1 || !w->bm.px) continue; free(g_shot); g_shot = need(malloc((size_t)w->bm.w * (size_t)w->bm.h * 4)); memcpy(g_shot, w->bm.px, (size_t)w->bm.w * (size_t)w->bm.h * 4); g_shot_w = w->bm.w; g_shot_h = w->bm.h; return; }
+    for (int i = MAXW - 1; i >= 0; i--) { Wnd *w = g_wnd[i]; if (!w || w->dead || w->parent || !w->shown || w->state == 1 || !w->bm.px) continue; snapshot_with_menubar(w); return; }
 }
 static void shot_write(void) { if (ps_opt.screenshot && !g_shot_done) { g_shot_done = true; if (!g_shot) snapshot(); if (g_shot) write_png(ps_opt.screenshot, g_shot, g_shot_w, g_shot_h, g_shot_w); else fprintf(stderr, "picosoft: the program showed no window, so there is no screenshot\n"); } }
 static bool msg_only(const Wnd *w) { return w->parent_h == (u64)-3; }
@@ -8385,7 +8404,8 @@ static int next_msg(Cpu *c, Msg *o, Wnd *only, u32 lo, u32 hi, bool take, bool w
         for (int i = 0; i < MAXW; i++) { Wnd *w = g_wnd[i]; if (w && !w->dead && w->dirty && w->owner == c && visible(w) && (!only || only == w) && !(lo && (lo > 15 || hi < 15))) { *o = (Msg){.h = w->h, .m = 0x0F, .time = (u32)(t / 1000000)}; return 1; } }
         for (int i = 0; i < 64; i++) { Timer *k = &g_timers[i]; if (!k->used || k->owner != c) continue; if (t >= k->due) { if (take) k->due = t + (u64)(k->ms ? k->ms : 1) * 1000000; *o = (Msg){.h = k->h, .m = 0x113, .w = k->id, .l = k->proc, .time = (u32)(t / 1000000)}; return 1; } if (k->due < due) due = k->due; }
         if (!wait) return -1;
-        if (ps_opt.headless && ps_opt.screenshot) { /* nobody will click: take the picture once things are quiet, then close */
+        if (ps_opt.headless && getenv("PICOSOFT_HEADLESS_SCRIPT")) { headless_script_step(c, t); if (due == ~0ull || t + 50000000ULL < due) due = t + 50000000ULL; }
+        if (ps_opt.headless && ps_opt.screenshot && !getenv("PICOSOFT_HEADLESS_SCRIPT")) { /* nobody will click: take the picture once things are quiet, then close */
             if (!idle) idle = t;
             if (due == ~0ull || t - idle > 500000000) {
                 if (!g_closing) { g_closing = true; snapshot(); shot_write(); for (int i = 0; i < MAXW; i++) if (g_wnd[i] && !g_wnd[i]->dead && !g_wnd[i]->parent) post(g_wnd[i]->owner, (Msg){.h = g_wnd[i]->h, .m = 0x10}); continue; }
@@ -8443,7 +8463,10 @@ API(TranslateMessage) { return P(Msg, 0)->m == 0x100; }
 static u64 dispatch(Cpu *c, const Msg *m) { if (m->m == 0x113 && m->l) { PS_CALL(c, m->l, m->h, 0x113, m->w, m->time); return 0; } Wnd *w = wnd(m->h); return w ? call_proc(c, w->proc, w->h, m->m, m->w, m->l) : 0; }
 API(DispatchMessageW) { return dispatch(c, P(Msg, 0)); }
 ALIAS(DispatchMessageA, DispatchMessageW)
-CONST(LoadAcceleratorsW, 0) CONST(IsDialogMessageW, 0) CONST(IsDialogMessageA, 0) CONST(GetQueueStatus, 0) CONST(GetMessageTime, 0) CONST(GetMessagePos, 0) CONST(GetMessageExtraInfo, 0)
+AW(LoadAccelerators) { return load_accel_impl(c, W); }
+API(IsDialogMessageW) { return is_dialog_msg_impl(c); }
+ALIAS(IsDialogMessageA, IsDialogMessageW)
+CONST(GetQueueStatus, 0) CONST(GetMessageTime, 0) CONST(GetMessagePos, 0) CONST(GetMessageExtraInfo, 0)
 API(PostQuitMessage) { Queue *q = queue(c); pthread_mutex_lock(&g_ul); q->quit = true; q->code = I(0); pthread_cond_broadcast(&g_uc); pthread_mutex_unlock(&g_ul); return 0; }
 API(PostMessageW) { u64 h = A(0); if (!h) return post(c, (Msg){.m = U(1), .w = A(2), .l = A(3)}); if ((u32)h == 0xffff) { for (int i = 0; i < MAXW; i++) if (g_wnd[i] && !g_wnd[i]->dead && !g_wnd[i]->parent && !msg_only(g_wnd[i])) post(g_wnd[i]->owner, (Msg){.h = g_wnd[i]->h, .m = U(1), .w = A(2), .l = A(3)}); return 1; } Wnd *w = wnd(h); return w ? post(w->owner, (Msg){.h = h, .m = U(1), .w = A(2), .l = A(3)}) : fail(c, 1400); }
 ALIAS(PostMessageA, PostMessageW)
@@ -8467,7 +8490,7 @@ ALIAS(CallWindowProcA, CallWindowProcW)
 static Class *cls_find(const char *n, u64 atom) { for (Class *k = g_classes; k; k = k->next) if (n ? !strcasecmp(k->name, n) : k->atom == atom) return k; return NULL; }
 static u64 ctl_proc(Cpu *c);
 static void cls_builtin(void) {
-    static const char *const n[] = {"BUTTON", "STATIC", "EDIT", "LISTBOX", "COMBOBOX", "SCROLLBAR", "#32770", "msctls_statusbar32", "msctls_progress32", "SysListView32", "SysTreeView32", "SysTabControl32", "ToolbarWindow32", "tooltips_class32", "msctls_trackbar32", "RichEdit20W", "SysLink"};
+    static const char *const n[] = {"BUTTON", "STATIC", "EDIT", "LISTBOX", "COMBOBOX", "SCROLLBAR", "#32770", "msctls_statusbar32", "msctls_progress32", "SysListView32", "SysTreeView32", "SysTabControl32", "ToolbarWindow32", "tooltips_class32", "msctls_trackbar32", "RichEdit20W", "RichEdit50W", "RICHEDIT", "SysLink", "ReBarWindow32", "ComboBoxEx32", "SysHeader32", "msctls_updown32", "msctls_hotkey32"};
     static bool done;
     if (done) return;
     done = true;
@@ -8564,7 +8587,7 @@ static u64 create(Cpu *c, bool wide, u32 ex, u64 cn, u64 name, u32 style, int x,
     w->style = style & ~0x31000000u; w->ex = ex; w->proc = k->proc; w->cls = strdup(k->name); w->cls_brush = k->brush; w->icon = k->icon;
     w->owner = c; w->owner_tid = tid(c); w->unicode = wide;
     w->parent = style & 0x40000000 && parent != (u64)-3 ? wnd(parent) : NULL;
-    w->parent_h = parent; w->menu = menu ? menu : (w->parent ? 0 : k->menu > 65535 ? 0 : 0);
+    w->parent_h = parent; w->menu = menu ? menu : (!w->parent && k->menu ? load_menu_res(k->inst ? mod_of(k->inst) : ps_exe, k->menu, wide) : 0);
     w->extran = k->extra; w->extra = need(calloc(1, k->extra + 8));
     char *t = str_in(c, wide, name);
     w->text = strdup(t ? t : "");
@@ -8602,6 +8625,7 @@ static void unpost(Wnd *w) { /* its slot is used again, and the next window must
 }
 static void destroy(Cpu *c, Wnd *w) {
     if (w->dead) return;
+    wext_clear(w);
     for (int i = 0; i < MAXW && !w->parent; i++) { Wnd *o = g_wnd[i]; if (!o || o->dead || o == w || owner_of(o) != w) continue; if (o->owner == c) destroy(c, o); } /* what it owns goes first */
     if (w->dead) return;
     if (!w->parent && w->shown && ps_opt.screenshot && !g_shot_done) { u64 v = w->h; (void)v; bool other = false; for (int i = 0; i < MAXW; i++) if (g_wnd[i] && g_wnd[i] != w && !g_wnd[i]->dead && !g_wnd[i]->parent && g_wnd[i]->shown) other = true; if (!other) snapshot(); }
@@ -8686,6 +8710,8 @@ static u64 ctl_proc(Cpu *c) {
     u32 m = U(1), ty;
     Wnd *w = wnd(h);
     if (!w) return 0;
+    u64 ext_r = 0;
+    if (ctl_ext_proc(c, w, m, wp, lp, &ext_r)) return ext_r;
     bool btn = !strcasecmp(w->cls, "BUTTON"), edit = !strcasecmp(w->cls, "EDIT") || !strncasecmp(w->cls, "RichEdit", 8), list = !strcasecmp(w->cls, "LISTBOX") || !strcasecmp(w->cls, "COMBOBOX"), label = !strcasecmp(w->cls, "STATIC");
     ty = w->style & 15;
     switch (m) {
@@ -8793,7 +8819,7 @@ API(IsWindowVisible) { Wnd *w = wnd(A(0)); return w && visible(w); }
 API(IsWindowEnabled) { Wnd *w = wnd(A(0)); return w && !(w->style & 0x08000000); }
 static bool enable(Cpu *c, Wnd *w, bool on) { bool was = w->style & 0x08000000; w->style = on ? w->style & ~0x08000000u : w->style | 0x08000000; if (!on && g_capture == w->h) g_capture = 0; mark(w, false); if (was == on) send_msg(c, w, 0x0A, on, 0); return was; }
 API(EnableWindow) { Wnd *w = wnd(A(0)); return w && enable(c, w, I(1)); }
-CONST(SetForegroundWindow, 1) CONST(BringWindowToTop, 1) CONST(FlashWindowEx, 1) CONST(SetLayeredWindowAttributes, 1) CONST(DragAcceptFiles, 0) CONST(ScrollWindowEx, 1) CONST(SetScrollInfo, 0) CONST(GetScrollInfo, 0) CONST(SetWindowRgn, 1) CONST(DrawEdge, 1) CONST(DrawFocusRect, 1) CONST(DrawFrameControl, 1)
+CONST(SetForegroundWindow, 1) CONST(BringWindowToTop, 1) CONST(FlashWindowEx, 1) CONST(SetLayeredWindowAttributes, 1) CONST(DragAcceptFiles, 0) API(ScrollWindowEx) { return scroll_window_ex_impl(c); } API(SetScrollInfo) { return set_scroll_info_impl(c); } API(GetScrollInfo) { return get_scroll_info_impl(c); } CONST(SetWindowRgn, 1) API(DrawEdge) { return draw_edge_impl(c); } API(DrawFocusRect) { return draw_focus_rect_impl(c); } API(DrawFrameControl) { return draw_frame_control_impl(c); }
 API(GetParent) { Wnd *w = wnd(A(0)); return w ? w->parent ? w->parent->h : wnd(w->parent_h) ? w->parent_h : 0 : 0; }
 API(IsIconic) { Wnd *w = wnd(A(0)); return w && w->state == 1; }
 API(IsZoomed) { Wnd *w = wnd(A(0)); return w && w->state == 2; }
@@ -8991,8 +9017,11 @@ AW(EnumDisplaySettings) { u8 *p = P(u8, 2); u32 v[5] = {32, 1920, 1080, 0, 60}; 
 static u64 icon_new(void) { Gdi *g = gnew(G_ICON); g->stock = true; return gdi_add(g); }
 AW(LoadIcon) { static u64 h; return h ? h : (h = icon_new()); }
 AW(LoadCursor) { static u64 h; return h ? h : (h = icon_new()); }
-AW(LoadImage) { if (U(2) != 0) return aw_LoadIcon(c, W); return fail(c, 1814); }
-CONST(LoadBitmapW, 0) CONST(LoadBitmapA, 0) CONST(SetCursor, 0) CONST(GetCursor, 0) CONST(DestroyIcon, 1) CONST(DestroyCursor, 1) CONST(DrawIcon, 1) CONST(DrawIconEx, 1)
+AW(LoadImage) { return load_image_impl(c, W); }
+AW(LoadBitmap) { return load_bitmap_impl(c, W); }
+CONST(SetCursor, 0) CONST(GetCursor, 0) CONST(DestroyIcon, 1) CONST(DestroyCursor, 1)
+API(DrawIcon) { return draw_icon_impl(c, gdi(A(0), G_DC), I(1), I(2), gdi(A(3), G_ICON), 0, 0); }
+API(DrawIconEx) { return draw_icon_impl(c, gdi(A(0), G_DC), I(1), I(2), gdi(A(3), G_ICON), I(4), I(5)); }
 API(CreateIconIndirect) { (void)c; return icon_new(); }
 /* The image is checked but not kept: icons are not drawn. */
 API(CreateIconFromResourceEx) { u8 *p = P(u8, 0); u32 n = U(1), z = 0; if (p && n >= 4) memcpy(&z, p, 4); if (!(n >= 40 && z == 40) && !(n >= 33 && !memcmp(p, "\x89PNG\r\n\x1a\n\0\0\0\rIHDR", 16))) return fail(c, E_PARAM); return icon_new(); }
@@ -9009,7 +9038,12 @@ API(GetMenuItemCount) { Menu *m = menu(A(0)); return m ? (u32)m->n : (u32)-1; }
 API(GetSubMenu) { Menu *m = menu(A(0)); return m && U(1) < (u32)m->n ? m->it[U(1)].sub : 0; }
 API(SetMenu) { Wnd *w = wnd(A(0)); if (!w) return 0; w->menu = A(1); size_msgs(c, w, false, true); return 1; }
 API(GetMenu) { Wnd *w = wnd(A(0)); return w && !w->parent ? w->menu : 0; }
-CONST(GetSystemMenu, 0) CONST(TrackPopupMenu, 0) CONST(TrackPopupMenuEx, 0) CONST(EnableMenuItem, 0) CONST(CheckMenuItem, 0) CONST(CheckMenuRadioItem, 1) CONST(DrawMenuBar, 1) CONST(LoadMenuW, 0) CONST(LoadMenuA, 0) CONST(SetMenuItemInfoW, 1) CONST(ModifyMenuW, 1) CONST(DeleteMenu, 1) CONST(InsertMenuW, 1)
+API(GetSystemMenu) { static u64 sm; if (!sm) sm = api_CreateMenu(c); return sm; }
+CONST(TrackPopupMenu, 0) CONST(TrackPopupMenuEx, 0) CONST(EnableMenuItem, 0) CONST(CheckMenuItem, 0) CONST(CheckMenuRadioItem, 1)
+API(DrawMenuBar) { Wnd *w = wnd(A(0)); if (w) mark(w, false); return w != NULL; }
+AW(LoadMenu) { return load_menu_res(A(0) ? mod_of(A(0)) : ps_exe, A(1), W); }
+AW(SetMenuItemInfo) { return set_menu_item_info_impl(c, W); }
+CONST(ModifyMenuW, 1) CONST(DeleteMenu, 1) CONST(InsertMenuW, 1)
 /* A headless message box is still a window to the calling program. Give
  * other threads a chance to read and dismiss it; in unattended runs retain
  * the previous default response rather than hanging on a modal dialog. */
@@ -9081,7 +9115,7 @@ API(InflateRect) { i32 *r = P(i32, 0); r[0] -= I(1); r[2] += I(1); r[1] -= I(2);
 API(PtInRect) { i32 *r = P(i32, 0), x = (i32)A(1), y = (i32)(A(1) >> 32); return x >= r[0] && x < r[2] && y >= r[1] && y < r[3]; }
 API(IsRectEmpty) { i32 *r = P(i32, 0); return r[0] >= r[2] || r[1] >= r[3]; }
 API(EqualRect) { return !memcmp(P(void, 0), P(void, 1), 16); }
-CONST(InitCommonControls, 0) CONST(InitCommonControlsEx, 1) CONST(DwmSetWindowAttribute, 0) CONST(DwmExtendFrameIntoClientArea, 0) CONST(SetWindowTheme, 0) CONST(Shell_NotifyIconW, 1) CONST(Shell_NotifyIconA, 1) CONST(SetCurrentProcessExplicitAppUserModelID, 0) CONST(SHAppBarMessage, 0) CONST(OpenThemeData, 0) CONST(CloseThemeData, 0) CONST(IsThemeActive, 0)
+CONST(InitCommonControls, 0) CONST(InitCommonControlsEx, 1) CONST(DwmSetWindowAttribute, 0) CONST(DwmExtendFrameIntoClientArea, 0) CONST(SetWindowTheme, 0) CONST(Shell_NotifyIconW, 1) CONST(Shell_NotifyIconA, 1) CONST(SetCurrentProcessExplicitAppUserModelID, 0) CONST(SHAppBarMessage, 0) API(OpenThemeData) { return ux_open_theme(c); } API(CloseThemeData) { return ux_close_theme(c); } CONST(IsThemeActive, 1)
 API(DwmIsCompositionEnabled) { PUT(u32, 0, 1); return 0; }
 void ps_gui_event(u64 h, u32 m, u64 wp, u64 lp) { /* from the host's window: find the control it is meant for */
     Wnd *w = wnd(h);
@@ -9762,6 +9796,7 @@ API(CoCreateInstance) {
     PS_CALL(c,vt[2],factory); return hr;
 }
 
+#include "picosoft_gui_ext.inc"
 #include "picosoft_win32_ext.inc"
 
 /* ==== HTTP through the host's libcurl, loaded when first used ====

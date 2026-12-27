@@ -2823,7 +2823,8 @@ static const struct { u16 n; const char *s; } ole_ord[] = {{2, "SysAllocString"}
 static const char *ordinal_name(const char *dll, u32 n) {
     if (!strcmp(dll, "ws2_32.dll") || !strcmp(dll, "wsock32.dll")) { for (size_t i = 0; i < sizeof ws_ord / sizeof *ws_ord; i++) if (ws_ord[i].n == n) return ws_ord[i].s; }
     if (!strcmp(dll, "oleaut32.dll")) { for (size_t i = 0; i < sizeof ole_ord / sizeof *ole_ord; i++) if (ole_ord[i].n == n) return ole_ord[i].s; }
-    if (!strcmp(dll, "comctl32.dll") && n == 17) return "InitCommonControls";
+    static const struct { u16 n; const char *s; } cc_ord[] = {{8, "CreateMappedBitmap"}, {17, "InitCommonControls"}, {345, "TaskDialogIndirect"}, {380, "LoadIconMetric"}, {381, "LoadIconWithScaleDown"}, {410, "SetWindowSubclass"}, {411, "GetWindowSubclass"}, {412, "RemoveWindowSubclass"}, {413, "DefSubclassProc"}};
+    if (!strcmp(dll, "comctl32.dll")) { for (size_t i = 0; i < sizeof cc_ord / sizeof *cc_ord; i++) if (cc_ord[i].n == n) return cc_ord[i].s; }
     return NULL;
 }
 static u64 ps_proc_depth(Module *m, const char *name, u32 ordinal, int depth) {

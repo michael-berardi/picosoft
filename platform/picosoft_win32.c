@@ -3311,7 +3311,12 @@ static i64 raw_read(int fd, u8 *p, u64 n) {
         if (o) return o;
     }
 }
-typedef struct GFile { /* what FILE* points to; programs treat it as opaque */
+typedef struct GFile {
+    /* Legacy MinGW accesses the 48-byte FILE header and calls
+     * EnterCriticalSection(FILE + 48) directly. Keep both away from
+     * pthread_mutex_t and the host descriptor, even on glibc. */
+    u8 guest_header[48];
+    CritSec guest_lock;
     pthread_mutex_t m;
     bool m_init;
     int fd;
@@ -3322,7 +3327,7 @@ typedef struct GFile { /* what FILE* points to; programs treat it as opaque */
     i32 pid;
 } GFile;
 static GFile g_files[512];
-static u8 g_iob[3][48];         /* old programs index an array of 48-byte entries */
+static u8 g_iob[20][48];         /* old programs index an array of 48-byte entries */
 static GFile *gf(u64 p) { u64 d = p - (u64)g_iob; return d < sizeof g_iob ? &g_files[d / 48] : (GFile *)p; }
 static u64 gf_ptr(GFile *f) { u64 i = (u64)(f - g_files); return i < 3 ? (u64)g_iob[i] : (u64)f; }
 static int f_flush(GFile *f) {

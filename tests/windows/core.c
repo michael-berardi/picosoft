@@ -131,6 +131,27 @@ static int regions(void) {
     return VirtualFree(p,0,MEM_RELEASE) ? 0 : 27;
 }
 
+static DWORD WINAPI notify(void *id) {
+    Sleep(10);
+    return !PostThreadMessageW((DWORD)(ULONG_PTR)id,WM_APP,0,0);
+}
+static DWORD WINAPI abandon(void *m) { return WaitForSingleObject(m,1000); }
+static int waits(void) {
+    HANDLE event = CreateEventW(NULL,FALSE,TRUE,NULL);
+    if (MsgWaitForMultipleObjects(1,&event,TRUE,0,QS_POSTMESSAGE) != WAIT_TIMEOUT) return 28;
+    HANDLE t = CreateThread(NULL,0,notify,(void *)(ULONG_PTR)GetCurrentThreadId(),0,NULL);
+    if (MsgWaitForMultipleObjectsEx(1,&event,2000,QS_POSTMESSAGE,MWMO_WAITALL) != WAIT_OBJECT_0) return 29;
+    MSG msg;
+    if (!PeekMessageW(&msg,NULL,0,0,PM_REMOVE) || msg.message!=WM_APP || WaitForSingleObject(event,0)!=WAIT_TIMEOUT) return 30;
+    if (WaitForSingleObject(t,1000)) return 31;
+    CloseHandle(t);
+    HANDLE m = CreateMutexW(NULL,FALSE,NULL);
+    t = CreateThread(NULL,0,abandon,m,0,NULL);
+    if (WaitForSingleObject(t,1000) || WaitForSingleObject(m,1000)!=WAIT_ABANDONED || !ReleaseMutex(m)) return 32;
+    CloseHandle(m); CloseHandle(t); CloseHandle(event);
+    return 0;
+}
+
 int main(void) {
     int rc = api_fault();
     if (rc) return rc;
@@ -147,6 +168,8 @@ int main(void) {
     rc = texts();
     if (rc) return rc;
     rc = regions();
+    if (rc) return rc;
+    rc = waits();
     if (rc) return rc;
     return 0;
 }

@@ -40,7 +40,7 @@ Unreleased. **21 fixed, 28 left.** Each numbered row tracks one finding or relat
 31. Fixed — socket readiness filtered by direction, completion associations synchronized, timed overlapped result waiting, SO_LINGER and larger select sets handled.
 32. Fixed — Winsock send and receive use a single vector up to the host IOV_MAX, retained across overlapped retries. UDP regression checks 40 fragments and truncation.
 33. Fixed — named message/byte pipes, NOWAIT and named sections, regular file and anonymous pipe overlapped event/IOCP completion and cancellation paths. Legacy MinGW stream locks now have guest storage separate from host state.
-34. Left — kqueue or epoll/pidfd child reaping, blocking poll for sockets/pipes, and single shared event/semaphore parking implemented. Wait-all, mixed shared objects, abandoned mutexes and GUI message waits still use timed rechecks. Disk cancellation cannot undo a submitted write; CancelIo lacks issuing-thread filtering.
+34. Left — GUI message waits now join handle waits under the same wakeup lock; wait-all parks on the first missing file/event/semaphore without consuming other signals. Tested posted messages, wait-all timeout and local abandonment. Mixed named wait-any, cross-process mutex abandonment, queue freshness, APCs and cancellation still incomplete.
 35. Fixed — text CR lookahead, scanf count widths, ANSI version values and standalone version-resource reads without module loading.
 36. Left — scanf floating suffix pushback and edge cases need broader differential tests.
 37. Fixed — UTF-16 WinHTTP URL offsets and status-callback synchronization.

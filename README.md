@@ -21,7 +21,7 @@ On an Apple silicon Mac (macOS 14+) or an ARM64 Linux system with glibc (tested 
 curl -fsSL https://raw.githubusercontent.com/michael-berardi/picosoft/main/install.sh | sh
 ```
 
-Or build from source with Clack 0.10.0:
+Or build from source with Clack 0.10.3:
 
 ```sh
 git clone https://github.com/michael-berardi/picosoft.git

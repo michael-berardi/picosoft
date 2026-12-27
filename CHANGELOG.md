@@ -1,7 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.2.0
 
+- Extend i686 import and structure handling, GUI callbacks and menus. Test PE32 window creation, subclassing, SEH and an unsigned-file trust check.
+- Add native file, directory, volume and process queries, IDN conversion, inherited file and mapping handles, and alertable waits. Keep the application's command line separate from its executable name.
+- Cover DLL attachment, guard faults, growable exception tables, scoped IPv6, certificate usage and signed-file verification in the Windows tests.
+- Use compact decoded operations, hashed builtin lookup and offset-based PE32 signatures. Report refused fixed reservations on relevant unhandled faults. See [measured results](docs/COMPATIBILITY.md) for speed, size and known program failures.
 - Add experimental PE32/i686 execution with translated addresses, FS, a subset of stdcall/cdecl imports, registry views and exception handling.
 - Add BMI, host AES rounds, carryless multiplication, random words and selected VEX instructions. Keep unsupported feature sets out of CPU detection.
 - Share decoded code across threads and translate hot register-only x86-64 loops on ARM64. Add ARM64 jump buffers, page layout selection, bounded x18 discovery and partial unwind support.

@@ -1,15 +1,8 @@
 # PicoSoft
 
-PicoSoft runs 64-bit and selected 32-bit Windows test programs on Apple silicon without Windows, Wine or a virtual machine. It matched the expected output of all 784 programs in Clack’s Windows compatibility suite.
+PicoSoft runs selected Windows programs on Apple silicon Macs and ARM64 Linux without a Windows installation. It interprets x86 and x86-64, translates some hot integer loops and runs ARM64 code directly. The i686 backend is experimental.
 
-One executable under 2 MB interprets x86 and x86-64, translates some hot integer loops and runs ARM64 instructions directly on Apple silicon. A new bottle starts with 591 bytes of file contents. No Windows disk image or background service is required.
-
-| Check | Result |
-| --- | ---: |
-| Clack Windows compatibility programs on macOS | 784 of 784 |
-| Bezel native Win32 checks | 120 of 120 |
-| Bezel window, dialog and shortcut checks | 19 of 19 |
-| Win64 hello.exe on an Apple M5 Max, median of 15 runs | 5.0 ms |
+The 0.2.0 candidate passed 34 unit tests on each of macOS and Debian 13 ARM64. The end-to-end suites passed with 34 directory programs on macOS and 33 on Linux, plus separate checks. On macOS, headless checks included 7-Zip, ripgrep, Python 3.13, Node 22 and the portable x64 Notepad++ editor. **The installed i686 editor and both unmodified MinGit local-clone workloads failed.** See [program checks](docs/COMPATIBILITY.md) for the exact scope.
 
 [Measurements and limits](docs/BENCHMARKS.md) · [Architecture](docs/ARCHITECTURE.md) · [Updates](docs/updates.md)
 

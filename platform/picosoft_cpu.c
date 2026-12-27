@@ -1954,6 +1954,34 @@ void *ps_alloc32(u64 n) {
     pthread_mutex_unlock(&heap32_lock);
     return memset(h + 1, 0, h->size - sizeof *h);
 }
+void *ps_arena_map32(u64 hint, u64 n, int prot) {
+    n = (n + PAGE - 1) & ~(PAGE - 1);
+    pthread_mutex_lock(&arena_lock);
+    u64 v = hint >= PAGE && hint + n <= 0xfff00000 ? (hint & ~(PAGE - 1)) : arena_next;
+    void *p = NULL;
+    if (v + n <= 0xfff00000 && !mprotect((void *)host(v), n, prot)) {
+        p = (void *)host(v);
+        if (v == arena_next) arena_next = (u32)(v + n);
+    }
+    pthread_mutex_unlock(&arena_lock);
+    return p;
+}
+u64 ps_size32(void *p) {
+    if (!p) return 0;
+    Chunk32 *h = (Chunk32 *)p - 1;
+    return h->size > sizeof *h ? h->size - sizeof *h : 0;
+}
+void *ps_realloc32(void *p, u64 n) {
+    if (!p) return ps_alloc32(n);
+    if (!n) { ps_free32(p); return NULL; }
+    u64 old = ps_size32(p);
+    if (n <= old) return p;
+    void *q = ps_alloc32(n);
+    if (!q) return NULL;
+    memcpy(q, p, (size_t)old);
+    ps_free32(p);
+    return q;
+}
 void ps_free32(void *p) {
     if (!p) return;
     Chunk32 *h = (Chunk32 *)p - 1;
@@ -2660,31 +2688,107 @@ static int veh_snapshot(u64 *out, int cap) {
     pthread_mutex_unlock(&g_veh_mu);
     return n;
 }
+u32 ps_call32_ebp(Cpu *c, u32 fn, u32 ebp, int n, const u32 *args) {
+    u64 keep_rbx = c->r[RBX], keep_rsi = c->r[RSI], keep_rdi = c->r[RDI], keep_rbp = c->r[RBP];
+    u64 a64[16] = {0};
+    for (int i = 0; i < n && i < 16; i++) a64[i] = args[i];
+    c->r[RBP] = ebp;
+    u32 r = (u32)ps_call(c, fn, n, a64);
+    c->r[RBX] = keep_rbx; c->r[RSI] = keep_rsi; c->r[RDI] = keep_rdi; c->r[RBP] = keep_rbp;
+    return r;
+}
+_Noreturn void ps_jump32(Cpu *c, u32 eip, u32 esp, u32 ebp, u32 eax) {
+    c->rip = host(eip);
+    c->r[RSP] = esp;
+    c->r[RBP] = ebp;
+    c->r[RAX] = eax;
+    Frame *f = c->frame;
+    while (f->prev && host(esp) > f->top) { pool_release(f->pool); f = f->prev; }
+    c->frame = f;
+    ps_drop_locks(f->lock_floor);
+    ps_drop_temps(c, f->temp_floor);
+    _longjmp(f->jb, 1);
+}
+void ps_unwind32(Cpu *c, u32 target_frame, u32 target_ip, u32 rec_addr, u32 ret_val) {
+    u32 *mem = ps_alloc32(716 + 104);
+    if (!mem) ps_fatal(1, "out of memory for unwind");
+    u32 *ctx = mem, *syn = ctx + 179, *disp = syn + 20;
+    static const int regs[] = {RDI, RSI, RBX, RDX, RCX, RAX, RBP};
+    ctx[0] = 0x10007;
+    for (int i = 0; i < 7; i++) ctx[39 + i] = (u32)c->r[regs[i]];
+    ctx[44] = ret_val; ctx[46] = target_ip ? target_ip : (u32)c->rip; ctx[47] = 0x23; ctx[48] = ps_flags(c); ctx[49] = (u32)c->r[RSP]; ctx[50] = 0x2B;
+    u32 *rec;
+    if (rec_addr) {
+        rec = (u32 *)host(rec_addr);
+    } else {
+        rec = syn;
+        rec[0] = 0xC0000027u; /* STATUS_UNWIND */
+        rec[1] = 0; rec[2] = 0; rec[3] = ctx[46]; rec[4] = 0;
+        rec_addr = (u32)(u64)rec;
+    }
+    rec[1] |= target_frame ? 2u : 6u; /* EXCEPTION_UNWINDING [| EXIT_UNWIND] */
+    u32 *fs0 = (u32 *)host(c->r[RFS]);
+    for (int depth = 0; depth < 4096; depth++) {
+        u32 chain = *fs0;
+        if (chain == 0xFFFFFFFFu || (target_frame && chain == target_frame)) break;
+        if (host(chain) < c->stack_map || host(chain) > c->stack_hi - 8) break;
+        if (target_frame && chain > target_frame) break;
+        u32 *node = (u32 *)host(chain);
+        u32 next = node[0], handler = node[1];
+        *disp = 0;
+        u32 res = (u32)PS_CALL(c, handler, rec_addr, chain, (u64)ctx, (u64)disp);
+        if (res == 3u) { /* ExceptionCollidedUnwind */
+            u32 nf = *disp;
+            if (nf == chain || nf == 0) *fs0 = next;
+            else *fs0 = nf;
+            continue;
+        }
+        *fs0 = next;
+        if (next != 0xFFFFFFFFu && next <= chain) break;
+    }
+    ps_free32(mem);
+}
 _Noreturn void ps_except32(Cpu *c, u32 code, u32 flags, u32 n, const u32 *args) {
-    u32 *ctx = ps_alloc32(716 + 88);
+    u32 *ctx = ps_alloc32(716 + 104);
     if (!ctx) ps_fatal(1, "out of memory for exception");
-    u32 *rec = ctx + 179, *ep = rec + 20;
-    ep[0] = (u32)(u64)rec; ep[1] = (u32)(u64)ctx;
-    rec[0] = code; rec[1] = flags; rec[3] = (u32)c->rip; rec[4] = n > 15 ? 15 : n;
+    u32 *rec = ctx + 179, *ep = rec + 20, *disp = ep + 2;
+    ep[0] = (u32)(u64)rec; ep[1] = (u32)(u64)ctx; *disp = 0;
+    rec[0] = code; rec[1] = flags; rec[2] = 0; rec[3] = (u32)c->rip; rec[4] = n > 15 ? 15 : n;
     if (args) memcpy(rec + 5, args, 4 * rec[4]);
     static const int regs[] = {RDI, RSI, RBX, RDX, RCX, RAX, RBP};
-    ctx[0] = 0x10003;
-    for (int i=0;i<7;i++) ctx[39+i] = (u32)c->r[regs[i]];
-    ctx[46] = rec[3]; ctx[48] = ps_flags(c); ctx[49] = (u32)c->r[RSP];
+    ctx[0] = 0x10007;
+    for (int i = 0; i < 7; i++) ctx[39 + i] = (u32)c->r[regs[i]];
+    ctx[46] = rec[3]; ctx[47] = 0x23; ctx[48] = ps_flags(c); ctx[49] = (u32)c->r[RSP]; ctx[50] = 0x2B;
     u64 snap[VEH_MAX]; int count = veh_snapshot(snap, VEH_MAX);
-    for (int i=0;i<count;i++) if ((i32)PS_CALL(c,snap[i],(u64)ep) == -1) goto resume;
+    for (int i = 0; i < count; i++) if ((i32)PS_CALL(c, snap[i], (u64)ep) == -1) goto resume;
     u32 chain = *(u32 *)host(c->r[RFS]);
-    while (host(chain) >= c->stack_map && host(chain) <= c->stack_hi-8) {
-        u32 *node = (void *)host(chain);
-        if (!(i32)PS_CALL(c,node[1],(u64)rec,chain,(u64)ctx,0)) goto resume;
-        if (node[0] <= chain) break;
-        chain = node[0];
+    u32 nested_frame = 0;
+    for (int depth = 0; depth < 4096 && chain != 0xFFFFFFFFu; depth++) {
+        if (host(chain) < c->stack_map || host(chain) > c->stack_hi - 8) break;
+        u32 *node = (u32 *)host(chain);
+        u32 next = node[0], handler = node[1];
+        *disp = 0;
+        u32 res = (u32)PS_CALL(c, handler, (u64)rec, chain, (u64)ctx, (u64)disp);
+        if (res == 0u) {
+            if (rec[1] & 1u) ps_fatal(0xC0000025u, "noncontinuable x86 exception 0x%08x", code);
+            goto resume;
+        }
+        if (res == 2u) { /* ExceptionNestedException */
+            nested_frame = *disp;
+            rec[1] |= 0x10u;
+        } else if (res == 1u) {
+            if (nested_frame && chain == nested_frame) { rec[1] &= ~0x10u; nested_frame = 0; }
+        } else break;
+        if (next == 0xFFFFFFFFu || next <= chain) break;
+        chain = next;
     }
-    if (!ps_unhandled_filter || (i32)PS_CALL(c,ps_unhandled_filter,(u64)ep) != -1)
+    if (!ps_unhandled_filter || (i32)PS_CALL(c, ps_unhandled_filter, (u64)ep) != -1) {
+        if (!rec[3] && ps_not_found[0]) ps_fatal(code, "the program called a function that does not exist; the last one it looked for in vain was %s", ps_not_found);
         ps_fatal(code, "unhandled x86 exception 0x%08x at 0x%08x (address 0x%08x)", code, rec[3], rec[6]);
+    }
 resume:
-    for (int i=0;i<7;i++) c->r[regs[i]] = ctx[39+i];
-    c->rip = ctx[46]; set_fl(c,ctx[48]); c->r[RSP] = ctx[49];
+    for (int i = 0; i < 7; i++) c->r[regs[i]] = ctx[39 + i];
+    c->rip = ctx[46]; set_fl(c, ctx[48]); c->r[RSP] = ctx[49];
     ps_free32(ctx);
     _longjmp(c->frame->jb, 1);
 }
@@ -2854,6 +2958,7 @@ static const char *ordinal_name(const char *dll, u32 n) {
     if (!strcmp(dll, "ws2_32.dll") || !strcmp(dll, "wsock32.dll")) { for (size_t i = 0; i < sizeof ws_ord / sizeof *ws_ord; i++) if (ws_ord[i].n == n) return ws_ord[i].s; }
     if (!strcmp(dll, "oleaut32.dll")) { for (size_t i = 0; i < sizeof ole_ord / sizeof *ole_ord; i++) if (ole_ord[i].n == n) return ole_ord[i].s; }
     if (!strcmp(dll, "comctl32.dll") && n == 17) return "InitCommonControls";
+    if (!strcmp(dll, "shell32.dll") && n == 89) return "SHCloneSpecialIDList";
     return NULL;
 }
 static u64 ps_proc_depth(Module *m, const char *name, u32 ordinal, int depth) {
@@ -3253,8 +3358,11 @@ void ps_run_exe(Cpu *c) {
         u32 *peb = ps_alloc32(0x1000);
         if (!peb) ps_fatal(1, "out of memory for PEB32");
         g_peb = (u8 *)peb;
-        peb[2] = (u32)(u64)ps_exe->base; peb[6] = 0x10000; peb[0x64/4] = (u32)sysconf(_SC_NPROCESSORS_ONLN);
-        peb[0xa4/4] = 10;
+        u32 *pp = ps_alloc32(0x400);
+        if (!pp) ps_fatal(1, "out of memory for PEB32");
+        pp[0] = 0x400; pp[1] = 0x400; pp[2] = 1;
+        peb[2] = (u32)(u64)ps_exe->base; peb[4] = (u32)(u64)pp; peb[6] = 0x10000; peb[0x64/4] = (u32)sysconf(_SC_NPROCESSORS_ONLN);
+        peb[0xa4/4] = 10; peb[0xac/4] = 19045; peb[0xb0/4] = 2;
         ((u32 *)host(c->r[RFS]))[12] = (u32)(u64)peb;
     } else peb_init();
     memcpy(c->teb + 0x60, &g_peb, 8);

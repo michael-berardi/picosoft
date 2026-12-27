@@ -573,7 +573,7 @@ bool ps_dll_path(const char *name, char *out, size_t n) {
     return false;
 }
 bool ps_system_dll(const char *name) {
-    static const char *const k[] = {"kernel32", "kernelbase", "ntdll", "msvcrt", "ucrtbase", "user32", "gdi32", "advapi32", "shell32", "shlwapi", "ole32", "oleaut32", "comdlg32", "comctl32", "dwmapi", "version",
+    static const char *const k[] = {"kernel32", "kernelbase", "ntdll", "msvcrt", "ucrtbase", "user32", "gdi32", "advapi32", "shell32", "shfolder", "shlwapi", "ole32", "oleaut32", "comdlg32", "comctl32", "dwmapi", "version",
         "ws2_32", "wsock32", "bcrypt", "bcryptprimitives", "winhttp", "uxtheme", "userenv", "psapi", "winmm", "secur32", "imm32", "shcore", "rpcrt4", "mswsock", "wer", "iphlpapi", "dbghelp", "crypt32", "ucrtbased", NULL};
     char b[64];
     snprintf(b, sizeof b, "%s", name);
@@ -3720,8 +3720,8 @@ static void format(Cpu *c, Out *o, u64 fmt, bool w, const u64 *ap, bool wide_s) 
         if (ch == '.') { prec = 0; ch = FCH(++i); if (ch == '*') { prec = (i32)fmt_arg(&ap,false); ch = FCH(++i); } else while (ch >= '0' && ch <= '9') { prec = prec * 10 + ch - '0'; ch = FCH(++i); } }
         int size = 4, lng = 0, sh = 0;
         for (;; ch = FCH(++i)) {
-            if (ch == 'l') { if (++lng > 1) size = 8; } else if (ch == 'h') { size = ++sh > 1 ? 1 : 2; } else if (ch == 'z' || ch == 'j' || ch == 't') size = 8; else if (ch == 'w') lng = 1; else if (ch == 'L') {}
-            else if (ch == 'I') { if (FCH(i + 1) == '6' && FCH(i + 2) == '4') { size = 8; i += 2; } else if (FCH(i + 1) == '3' && FCH(i + 2) == '2') { size = 4; i += 2; } else size = 8; }
+            if (ch == 'l') { if (++lng > 1) size = 8; } else if (ch == 'h') { size = ++sh > 1 ? 1 : 2; } else if (ch == 'j') size = 8; else if (ch == 'z' || ch == 't') size = ps_bias ? 4 : 8; else if (ch == 'w') lng = 1; else if (ch == 'L') {}
+            else if (ch == 'I') { if (FCH(i + 1) == '6' && FCH(i + 2) == '4') { size = 8; i += 2; } else if (FCH(i + 1) == '3' && FCH(i + 2) == '2') { size = 4; i += 2; } else size = ps_bias ? 4 : 8; }
             else break;
         }
         if (!ch) break;
@@ -3730,7 +3730,7 @@ static void format(Cpu *c, Out *o, u64 fmt, bool w, const u64 *ap, bool wide_s) 
         if (strchr("diuoxXpbB", (int)ch)) {
             u64 v = fmt_arg(&ap,size == 8);
             bool neg = false;
-            if (ch == 'p') { size = 8; prec = 16; ch = 'X'; }
+            if (ch == 'p') { size = ps_bias ? 4 : 8; prec = ps_bias ? 8 : 16; ch = 'X'; }
             if (ch == 'd' || ch == 'i') { i64 s = size == 8 ? (i64)v : size == 4 ? (i32)v : size == 2 ? (i16)v : (i8)v; neg = s < 0; v = neg ? 0 - (u64)s : (u64)s; }
             else v = size == 8 ? v : size == 4 ? (u32)v : size == 2 ? (u16)v : (u8)v;
             u32 base = ch == 'o' ? 8 : ch == 'x' || ch == 'X' ? 16 : ch == 'b' || ch == 'B' ? 2 : 10;

@@ -2415,7 +2415,8 @@ static void on_fault(Cpu *c) {
 }
 
 /* ---- unwinding ---- */
-typedef struct DynTable { u64 table, base; u32 count; } DynTable;
+typedef struct DynTable { u64 handle, table, base; u32 count, max_count; } DynTable;
+static u64 g_dyn_next = 0x10000;
 static DynTable *g_dyn;
 static u32 g_dyn_n, g_dyn_cap;
 static pthread_rwlock_t g_dyn_lock = PTHREAD_RWLOCK_INITIALIZER;
@@ -2429,7 +2430,7 @@ bool ps_add_func_table(u64 table, u32 count, u64 base) {
         if (!nt) { pthread_rwlock_unlock(&g_dyn_lock); return false; }
         g_dyn = nt; g_dyn_cap = nc;
     }
-    g_dyn[g_dyn_n++] = (DynTable){table, base, count};
+    g_dyn[g_dyn_n++] = (DynTable){0, table, base, count, count};
     pthread_rwlock_unlock(&g_dyn_lock);
     return true;
 }
@@ -2444,6 +2445,41 @@ bool ps_del_func_table(u64 table) {
     }
     pthread_rwlock_unlock(&g_dyn_lock);
     return false;
+}
+u64 ps_add_growable_func_table(u64 table, u32 count, u32 max_count, u64 base, u64 end) {
+    (void)end;
+    if (!table || count > max_count) return 0;
+    pthread_rwlock_wrlock(&g_dyn_lock);
+    if (g_dyn_n == g_dyn_cap) {
+        u32 nc = g_dyn_cap ? g_dyn_cap * 2 : 32;
+        DynTable *nt = realloc(g_dyn, (size_t)nc * sizeof *nt);
+        if (!nt) { pthread_rwlock_unlock(&g_dyn_lock); return 0; }
+        g_dyn = nt; g_dyn_cap = nc;
+    }
+    u64 handle = g_dyn_next++;
+    g_dyn[g_dyn_n++] = (DynTable){handle, table, base, count, max_count};
+    pthread_rwlock_unlock(&g_dyn_lock);
+    return handle;
+}
+void ps_grow_func_table(u64 handle, u32 new_count) {
+    pthread_rwlock_wrlock(&g_dyn_lock);
+    for (u32 i = 0; i < g_dyn_n; i++) {
+        if (g_dyn[i].handle == handle) {
+            g_dyn[i].count = new_count <= g_dyn[i].max_count ? new_count : g_dyn[i].max_count;
+            break;
+        }
+    }
+    pthread_rwlock_unlock(&g_dyn_lock);
+}
+void ps_del_growable_func_table(u64 handle) {
+    pthread_rwlock_wrlock(&g_dyn_lock);
+    for (u32 i = 0; i < g_dyn_n; i++) {
+        if (g_dyn[i].handle == handle) {
+            g_dyn[i] = g_dyn[--g_dyn_n];
+            break;
+        }
+    }
+    pthread_rwlock_unlock(&g_dyn_lock);
 }
 u64 ps_lookup_entry(u64 pc, u64 *base) {
     Module *m = ps_module_at(pc);
@@ -3010,8 +3046,10 @@ Module *ps_load(const char *path, bool exe, char *err, size_t errn) {
     if (entry) { if (!in_image(m, entry, 1)) BAD("%s has damaged headers", path); m->entry = (u64)m->base + entry; }
     if (guest((u64)m->base) != m->pref) {
         u32 n = DIR(5, 1);
-        if (!n || (rd16(co + 18) & 1)) BAD("%s must be loaded at address 0x%llx, which is not free", path, (unsigned long long)m->pref);
-        if (!relocate(m, DIR(5, 0), n, (u64)m->base - m->pref)) BAD("%s has damaged relocations", path);
+        bool stripped = (rd16(co + 18) & 1) != 0;
+        bool dyn_base = (rd16(op + 70) & 0x40) != 0;
+        if (stripped || (!n && !dyn_base && m->entry)) BAD("%s must be loaded at address 0x%llx, which is not free", path, (unsigned long long)m->pref);
+        if (n && !relocate(m, DIR(5, 0), n, (u64)m->base - m->pref)) BAD("%s has damaged relocations", path);
         u64 b = (u64)m->base;
         memcpy(m->base + pe + 24 + (pe32 ? 28 : 24), &b, WORD);
     }
@@ -3130,19 +3168,34 @@ static bool attach_one(Cpu *c, Module *m, u32 reason) {
     return (PS_CALL(c, m->entry, (u64)m->base, reason, reason == 1 && c == ps_cpu ? 0 : 1) & 0xffffffff) != 0;
 }
 /* 1 process start (new modules only), 2 thread start, 3 thread end, 0 process end */
-void ps_attach(Cpu *c, u32 reason) {
+static void attach_from(Cpu *c, u32 reason, Module *after) {
     pthread_mutex_lock(&g_load);
-    Module *list[256];
+    Module *list[512];
     int n = 0;
-    for (Module *m = ps_modules; m && n < 256; m = m->next)
+    for (Module *m = after ? after->next : ps_modules; m && n < 512; m = m->next)
         if (!m->builtin && (reason == 1 ? !m->attached : m->attached)) list[n++] = m;
     /* Imports were linked after the module that needs them, so the last goes first. */
     for (int i = 0; i < n; i++) {
         Module *m = reason == 1 || reason == 2 ? list[n - 1 - i] : list[i];
-        if (reason == 1) m->attached = true;
+        if (reason == 1) {
+            if (m->attached) continue;
+            m->attached = true;
+        }
         if (!attach_one(c, m, reason) && reason == 1) ps_fatal(0xC0000142, "%s did not start", m->name);
     }
     pthread_mutex_unlock(&g_load);
+}
+void ps_attach(Cpu *c, u32 reason) { attach_from(c, reason, NULL); }
+Module *ps_load_and_attach(Cpu *c, const char *name, char *err, size_t errn) {
+    pthread_once(&g_load_once, load_init);
+    thunks_init();
+    pthread_mutex_lock(&g_load);
+    Module *tail = NULL;
+    for (Module *p = ps_modules; p; p = p->next) tail = p;
+    Module *m = ps_load_name(name, err, errn);
+    if (m) attach_from(c, 1, tail);
+    pthread_mutex_unlock(&g_load);
+    return m;
 }
 
 /* ---- PEB and its module list ---- */

@@ -44,6 +44,11 @@
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
+#ifdef __APPLE__
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#endif
 #include <sys/time.h>
 #include <sys/uio.h>
 #include <sys/un.h>
@@ -289,6 +294,7 @@ typedef struct Obj {
 } Obj;
 typedef struct Pipe Pipe;
 static void obj_drop(Obj *o);
+static void ntdir_drop(Obj *o);
 static u64 pipe_open(Cpu *c, const char *w, u32 acc, u32 disp, u32 fl);
 static u64 pipe_io(Cpu *c, u64 h, bool wr, u64 buf, u32 n, u64 count, u64 ov);
 static u64 pipe_peek(Cpu *c, u64 h, u64 buf, u32 n, u64 got, u64 avail, u64 left);
@@ -392,6 +398,7 @@ static void obj_free(Obj *o) {
     if (o->type == T_PROC && o->job) { h_put(o->job); o->job = NULL; }
     free(o->names);
     if (o->d) closedir(o->d);
+    ntdir_drop(o);
     if (o->type == T_HASH || o->type == T_BKEY) {
         if (o->type == T_BKEY && o->data) { volatile u8 *key=o->data; for (int i=0;i<32;i++) key[i]=0; }
         free(o->data);
@@ -725,8 +732,80 @@ API(NtQueryInformationFile) {
     case 4: q[0] = ft_of(BTIM(&st)); q[1] = ft_of(ATIM(&st)); q[2] = ft_of(MTIM(&st)); q[3] = ft_of(CTIM(&st)); q[4] = attrs_of(&st, ""); return nt_done(io, 0, 40);
     case 5: q[0] = (u64)st.st_blocks * 512; q[1] = (u64)st.st_size; q[2] = (u32)st.st_nlink | (u64)(S_ISDIR(st.st_mode) ? 1 : 0) << 40; return nt_done(io, 0, 24);
     case 6: q[0] = st.st_ino; return nt_done(io, 0, 8);
+    case 9: {
+        char pt[PATH_MAX];
+        const char *hp = obj_path(o, pt);
+        char *wp = hp ? win_path(c, hp) : "\\";
+        const char *rel = (isalpha((u8)wp[0]) && wp[1] == ':') ? wp + 2 : wp;
+        u16 wbuf[PATH_MAX]; u32 wn = ps_utf8_to_16(rel, -1, wbuf, PATH_MAX); if (wn) wn--;
+        u32 nb = wn * 2, cap = U(3);
+        if (cap < 4) return nt_done(io, 0xC0000004u, 0);
+        *(u32 *)q = nb;
+        u32 cp = cap - 4 < nb ? cap - 4 : nb;
+        if (cp) memcpy((u8 *)q + 4, wbuf, cp);
+        return nt_done(io, cp < nb ? 0x80000005u : 0, 4 + cp);
+    }
     case 14: q[0] = (u64)lseek(o->fd, 0, SEEK_CUR); return nt_done(io, 0, 8);
-    case 16: *(u32 *)q = 0x20; return nt_done(io, 0, 4); /* every handle works synchronously */
+    case 8: { /* FileAccessInformation */
+        int fl = fcntl(o->fd, F_GETFL);
+        int am = fl < 0 ? O_RDWR : (fl & O_ACCMODE);
+        u32 acc = am == O_RDONLY ? 0x00120089u : am == O_WRONLY ? 0x00120116u : 0x0012019Fu;
+        *(u32 *)q = acc;
+        return nt_done(io, 0, 4);
+    }
+    case 16: *(u32 *)q = o->async ? 0u : 0x20u; return nt_done(io, 0, 4);
+    case 23: { /* FilePipeInformation */
+        if (U(3) < 8) return nt_done(io, 0xC0000004u, 0);
+        u32 rm = false ? 1u : 0u;
+        u32 cm = false ? 1u : 0u;
+        memcpy(q, &rm, 4); memcpy((u8 *)q + 4, &cm, 4);
+        return nt_done(io, 0, 8);
+    }
+    case 24: { /* FilePipeLocalInformation */
+        if (U(3) < 40) return nt_done(io, 0xC0000004u, 0);
+        u32 info[10] = {0};
+        info[0] = false ? 1u : 0u;
+        info[1] = 2u; /* FILE_PIPE_FULL_DUPLEX */
+        info[2] = 0xffffffffu;
+        info[3] = 1u;
+        info[4] = 65536u;
+        info[6] = 65536u;
+        info[7] = 65536u;
+        info[8] = 3u; /* FILE_PIPE_CONNECTED_STATE */
+        info[9] = false ? 1u : 0u;
+        memcpy(q, info, 40);
+        return nt_done(io, 0, 40);
+    }
+    case 18: { /* FileAllInformation */
+        u32 cap = U(3);
+        if (cap < 100) return nt_done(io, 0xC0000004u, 0);
+        u8 *b = (u8 *)q;
+        memset(b, 0, cap < 104 ? cap : 104);
+        u64 cr = ft_of(BTIM(&st)), ac = ft_of(ATIM(&st)), mo = ft_of(MTIM(&st)), ch = ft_of(CTIM(&st));
+        u32 attr = attrs_of(&st, "");
+        u64 alloc = (u64)st.st_blocks * 512, eof = S_ISDIR(st.st_mode) ? 0 : (u64)st.st_size;
+        u32 nlink = (u32)st.st_nlink;
+        u64 ino = (u64)st.st_ino;
+        u64 pos = (u64)lseek(o->fd, 0, SEEK_CUR);
+        if ((i64)pos < 0) pos = 0;
+        u32 mode = 0x20, access_f = 0x0012019Fu;
+        memcpy(b + 0, &cr, 8); memcpy(b + 8, &ac, 8); memcpy(b + 16, &mo, 8); memcpy(b + 24, &ch, 8); memcpy(b + 32, &attr, 4);
+        memcpy(b + 40, &alloc, 8); memcpy(b + 48, &eof, 8); memcpy(b + 56, &nlink, 4); b[60] = o->del ? 1 : 0; b[61] = S_ISDIR(st.st_mode) ? 1 : 0;
+        memcpy(b + 64, &ino, 8);
+        memcpy(b + 76, &access_f, 4);
+        memcpy(b + 80, &pos, 8);
+        memcpy(b + 88, &mode, 4);
+        char pt[PATH_MAX];
+        const char *hp = obj_path(o, pt);
+        char *wp = hp ? win_path(c, hp) : "\\";
+        const char *rel = (isalpha((u8)wp[0]) && wp[1] == ':') ? wp + 2 : wp;
+        u16 wbuf[PATH_MAX]; u32 wn = ps_utf8_to_16(rel, -1, wbuf, PATH_MAX); if (wn) wn--;
+        u32 nb = wn * 2;
+        memcpy(b + 96, &nb, 4);
+        u32 cp = cap - 100 < nb ? cap - 100 : nb;
+        if (cp) memcpy(b + 100, wbuf, cp);
+        return nt_done(io, cp < nb ? 0x80000005u : 0, 100 + cp);
+    }
     }
     return 0xC0000003;
 }
@@ -1223,7 +1302,14 @@ API(MapViewOfFile) {
 static u64 region_free(u64 a, bool exact) {
     pthread_rwlock_wrlock(&g_rl);
     for (Region **p = &g_regions; *p; p = &(*p)->next)
-        if (exact ? (*p)->base == a : (a - (*p)->base < (*p)->size)) { Region *r = *p; *p = r->next; pthread_rwlock_unlock(&g_rl); munmap((void *)r->base, r->size); h_put(r->mapping); free(r->commit); free(r); return 1; }
+        if (exact ? (*p)->base == a : (a - (*p)->base < (*p)->size)) {
+            Region *r = *p; *p = r->next;
+            bool code = false;
+            if (r->commit) { u64 np = r->size / 4096; for (u64 i = 0; i < np; i++) if (r->commit[i] & 0xf0) { code = true; break; } }
+            pthread_rwlock_unlock(&g_rl);
+            if (code) ps_code_changed();
+            munmap((void *)r->base, r->size); h_put(r->mapping); free(r->commit); free(r); return 1;
+        }
     pthread_rwlock_unlock(&g_rl);
     return 0;
 }
@@ -1337,8 +1423,9 @@ API(DuplicateHandle) { /* option 1 closes the source, also when no copy is asked
     if (end && from < ~1ull) h_close(from);
     return r;
 }
-API(SetHandleInformation) { HOBJ o = h_get(c, A(0), 0); if (!o) return 0; if (U(1) & 1) o->inherit = U(2) & 1; return 1; }
-API(GetHandleInformation) { HOBJ o = h_get(c, A(0), 0); if (!o) return 0; PUT(u32, 1, o->inherit); return 1; }
+static int sock_fd(u64 h);
+API(SetHandleInformation) { if (is_sock(A(0))) { int fd = sock_fd(A(0)); int fl = fcntl(fd, F_GETFD); if (fl < 0) return fail(c, E_HANDLE); if (U(1) & 1) fcntl(fd, F_SETFD, (U(2) & 1) ? (fl & ~FD_CLOEXEC) : (fl | FD_CLOEXEC)); return 1; } HOBJ o = h_get(c, A(0), 0); if (!o) return 0; if (U(1) & 1) o->inherit = U(2) & 1; return 1; }
+API(GetHandleInformation) { if (is_sock(A(0))) { int fd = sock_fd(A(0)); int fl = fcntl(fd, F_GETFD); if (fl < 0) return fail(c, E_HANDLE); PUT(u32, 1, (fl & FD_CLOEXEC) ? 0 : 1); return 1; } HOBJ o = h_get(c, A(0), 0); if (!o) return 0; PUT(u32, 1, o->inherit); return 1; }
 API(OutputDebugStringA) { (void)c; return 0; }
 ALIAS(OutputDebugStringW, OutputDebugStringA)
 
@@ -1549,15 +1636,38 @@ API(VirtualAlloc) {
     int pr = t & 0x1000 ? prot_of(prot) : PROT_NONE;
     if (!c->native) pr &= ~PROT_EXEC;
     int mflags = MAP_PRIVATE | MAP_ANON | MAP_NORESERVE;
-    u8 *p = mmap((void *)a, n + (a ? 0 : 65536), pr, mflags, -1, 0);
-    if (p == MAP_FAILED && (pr & (PROT_WRITE | PROT_EXEC)) == (PROT_WRITE | PROT_EXEC)) {
-#if defined(__APPLE__) && defined(MAP_JIT)
-        if (c->native && !a) p = mmap(NULL, n + 65536, pr, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+    u8 *p = MAP_FAILED;
+    if (a) {
+#if defined(__APPLE__)
+        mach_vm_address_t ma = (mach_vm_address_t)a;
+        if (mach_vm_allocate(mach_task_self(), &ma, (mach_vm_size_t)n, VM_FLAGS_FIXED) == KERN_SUCCESS) {
+            p = (u8 *)ma;
+            if (mprotect(p, n, pr) != 0) {
+                if ((pr & (PROT_WRITE | PROT_EXEC)) == (PROT_WRITE | PROT_EXEC)) mprotect(p, n, PROT_READ | PROT_WRITE);
+                else { munmap(p, n); p = MAP_FAILED; }
+            }
+        }
+        if (p == MAP_FAILED) return fail(c, 487);
+#elif defined(MAP_FIXED_NOREPLACE)
+        p = mmap((void *)a, n, pr, mflags | MAP_FIXED_NOREPLACE, -1, 0);
+        if (p == MAP_FAILED && (pr & (PROT_WRITE | PROT_EXEC)) == (PROT_WRITE | PROT_EXEC))
+            p = mmap((void *)a, n, PROT_READ | PROT_WRITE, mflags | MAP_FIXED_NOREPLACE, -1, 0);
+        if (p == MAP_FAILED) return fail(c, errno == EEXIST ? 487 : E_MEM);
+#else
+        p = mmap((void *)a, n, pr, mflags, -1, 0);
+        if (p == MAP_FAILED) return fail(c, E_MEM);
+        if ((u64)p != a) { munmap(p, n); return fail(c, 487); }
 #endif
-        if (p == MAP_FAILED) p = mmap((void *)a, n + (a ? 0 : 65536), PROT_READ | PROT_WRITE, mflags, -1, 0);
+    } else {
+        p = mmap(NULL, n + 65536, pr, mflags, -1, 0);
+        if (p == MAP_FAILED && (pr & (PROT_WRITE | PROT_EXEC)) == (PROT_WRITE | PROT_EXEC)) {
+#if defined(__APPLE__) && defined(MAP_JIT)
+            if (c->native) p = mmap(NULL, n + 65536, pr, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+#endif
+            if (p == MAP_FAILED) p = mmap(NULL, n + 65536, PROT_READ | PROT_WRITE, mflags, -1, 0);
+        }
+        if (p == MAP_FAILED) return fail(c, E_MEM);
     }
-    if (p == MAP_FAILED) return fail(c, E_MEM);
-    if (a && (u64)p != a) { munmap(p, n); return fail(c, 487); }
     if (!a) {
         u64 at = ((u64)p + 65535) & ~65535ull, pre = at - (u64)p;
         if (pre) munmap(p, pre);
@@ -1569,7 +1679,6 @@ API(VirtualAlloc) {
 }
 API(VirtualFree) {
     u64 a = A(0), n = A(1);
-    ps_code_changed();
     if (U(2) & 0x8000) return !n && region_free(a, true) ? 1 : fail(c, 487);
     pthread_rwlock_wrlock(&g_rl);
     Region *r = region_at(a);
@@ -1577,6 +1686,8 @@ API(VirtualFree) {
     if (!n) { a = r->base; n = r->size; }
     if (a < r->base || n > r->base + r->size - a) { pthread_rwlock_unlock(&g_rl); return fail(c, 487); }
     u64 lo = a & ~4095ull, hi = (a+n+4095) & ~4095ull;
+    bool code = false;
+    for (u64 p=lo; !code && p<hi; p+=4096) code = (r->commit[(p-r->base)/4096] & 0xf0) != 0;
     u64 full = (lo+g_pg-1) & ~(g_pg-1), last = hi & ~(g_pg-1);
     bool fail_map = last > full && mmap((void *)full, last-full, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_FIXED | MAP_NORESERVE, -1, 0) == MAP_FAILED;
     /* Zero partial host pages without discarding committed neighbours. */
@@ -1590,6 +1701,7 @@ API(VirtualFree) {
     }
     if (!fail_map) fail_map = !region_protect(r,lo,hi,0);
     pthread_rwlock_unlock(&g_rl);
+    if (code) ps_code_changed();
     return fail_map ? fail_errno(c) : 1;
 }
 API(VirtualProtect) {
@@ -2922,9 +3034,8 @@ AW(GetModuleFileName) {
 static u64 load_dll(Cpu *c, const char *name) {
     char e[PATH_MAX + 200] = "";
     if (!name) return fail(c, E_PARAM);
-    Module *m = ps_load_name(name, e, sizeof e);
+    Module *m = ps_load_and_attach(c, name, e, sizeof e);
     if (!m) { if (strncmp(e, "cannot find", 11)) fprintf(stderr, "picosoft: %s\n", e); return fail(c, E_MOD); }
-    ps_attach(c, 1);
     return (u64)m->base;
 }
 AW(LoadLibrary) { return load_dll(c, str_in(c, W, A(0))); }
@@ -3079,7 +3190,7 @@ API(GetSystemInfo) {
 ALIAS(GetNativeSystemInfo, GetSystemInfo)
 API(GetActiveProcessorCount) { (void)c; return (u64)sysconf(_SC_NPROCESSORS_ONLN); }
 CONST(GetActiveProcessorGroupCount, 1) CONST(GetCurrentProcessorNumber, 0) CONST(GetVersion, 0x4A65000A)
-static void put_version(u8 *p, bool w) { u32 v[4] = {10, 0, 19045, 2}, sz; memcpy(&sz, p, 4); memcpy(p + 4, v, 16); memset(p + 20, 0, sz > 20 ? sz - 20 : 0); if (sz >= (w ? 284u : 156u)) p[w ? 282 : 154] = 1; }
+static void put_version(u8 *p, bool w) { u32 v[4] = {10, 0, 19045, 2}, sz, base = w ? 276u : 148u, ex = w ? 284u : 156u; memcpy(&sz, p, 4); u32 n = sz == ex ? ex : base; memcpy(p + 4, v, 16); memset(p + 20, 0, n - 20); if (n == ex) p[w ? 282 : 154] = 1; }
 API(GetVersionExW) { put_version(P(u8, 0), true); return 1; }
 API(GetVersionExA) { put_version(P(u8, 0), false); return 1; }
 API(RtlGetVersion) { put_version(P(u8, 0), true); return 0; }
@@ -4570,6 +4681,8 @@ API(WSASetLastError) { set_err(c, U(0)); return 0; }
    for programs that keep a table by handle. */
 static bool is_sock(u64 h) { return h >= SOCK0 && h < 2 * SOCK0 && !(h & 3); }
 static int sock_fd(u64 h) { return is_sock(h) ? (int)((h - SOCK0) / 4) : -1; }
+static atomic_uchar g_sock_conn[65536];
+static void sock_mark_conn(int fd, bool v) { if (fd >= 0 && fd < 65536) atomic_store(&g_sock_conn[fd], v ? 1 : 0); }
 #define S(n) sock_fd(A(n))
 static i64 sock_new(Cpu *c, u32 af, u32 ty, u32 pr) {
     int s = socket(af_host(af), (int)(ty & 15), (int)pr);
@@ -4622,9 +4735,9 @@ API(WSASocketW) {
 }
 ALIAS(WSASocketA, WSASocketW)
 API(bind) { struct sockaddr_storage s; socklen_t l = sa_in(A(1), I(2), &s); RETS(bind(S(0), (struct sockaddr *)&s, l)); }
-API(connect) { struct sockaddr_storage s; socklen_t l = sa_in(A(1), I(2), &s); int r; do r = connect(S(0), (struct sockaddr *)&s, l); while (r < 0 && errno == EINTR); RETS(r); }
+API(connect) { struct sockaddr_storage s; socklen_t l = sa_in(A(1), I(2), &s); int fd = S(0), r; do r = connect(fd, (struct sockaddr *)&s, l); while (r < 0 && errno == EINTR); if (!r) sock_mark_conn(fd, true); RETS(r); }
 API(listen) { RETS(listen(S(0), I(1) > 1024 || I(1) < 0 ? 1024 : I(1))); }
-API(accept) { struct sockaddr_storage s; socklen_t l = sizeof s; int r; do r = accept(S(0), (struct sockaddr *)&s, &l); while (r < 0 && errno == EINTR); if (r >= (int)(SOCK0 / 4)) { close(r); r = -1; errno = EMFILE; } if (r >= 0) { fcntl(r, F_SETFD, FD_CLOEXEC); fcntl(r, F_SETFL, fcntl(r, F_GETFL) & ~O_NONBLOCK); sa_out(&s, l, A(1), P(i32, 2)); r = (int)(SOCK0 + (u64)r * 4); } if (r < 0) { set_err(c, wsa_of(errno)); return ~0ull; } return (u64)r; }
+API(accept) { struct sockaddr_storage s; socklen_t l = sizeof s; int r; do r = accept(S(0), (struct sockaddr *)&s, &l); while (r < 0 && errno == EINTR); if (r >= (int)(SOCK0 / 4)) { close(r); r = -1; errno = EMFILE; } if (r >= 0) { sock_mark_conn(r, true); fcntl(r, F_SETFD, FD_CLOEXEC); fcntl(r, F_SETFL, fcntl(r, F_GETFL) & ~O_NONBLOCK); sa_out(&s, l, A(1), P(i32, 2)); r = (int)(SOCK0 + (u64)r * 4); } if (r < 0) { set_err(c, wsa_of(errno)); return ~0ull; } return (u64)r; }
 /* Where the time of a socket that blocks is up, the host says EAGAIN and Windows WSAETIMEDOUT. */
 static i64 timed(int fd, i64 r) { if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) { int f = fcntl(fd, F_GETFL); errno = f >= 0 && !(f & O_NONBLOCK) ? ETIMEDOUT : EAGAIN; } return r; }
 static int msg_flags(u32 f) { return (f & 1 ? MSG_OOB : 0) | (f & 2 ? MSG_PEEK : 0) | (f & 8 ? MSG_WAITALL : 0); }
@@ -4639,7 +4752,7 @@ API(sendto) { struct sockaddr_storage s; socklen_t l = A(4) ? sa_in(A(4), I(5), 
 API(recvfrom) { struct sockaddr_storage s; socklen_t l = sizeof s; ssize_t r = recvfrom(S(0), P(void, 1), U(2), msg_flags(U(3)), (struct sockaddr *)&s, &l); if (r >= 0) sa_out(&s, l, A(4), P(i32, 5)); RETS(timed(S(0), r)); }
 API(getsockname) { struct sockaddr_storage s; socklen_t l = sizeof s; int r = getsockname(S(0), (struct sockaddr *)&s, &l); if (!r) sa_out(&s, l, A(1), P(i32, 2)); RETS(r); }
 API(getpeername) { struct sockaddr_storage s; socklen_t l = sizeof s; int r = getpeername(S(0), (struct sockaddr *)&s, &l); if (!r) sa_out(&s, l, A(1), P(i32, 2)); RETS(r); }
-API(shutdown) { RETS(shutdown(S(0), I(1))); }
+API(shutdown) { int fd = S(0), r = shutdown(fd, I(1)); if (r < 0 && errno == ENOTCONN && fd >= 0 && fd < 65536 && atomic_load(&g_sock_conn[fd])) return 0; RETS(r); }
 static bool opt_host(u32 lv, u32 op, int *l, int *o) {
     if (lv == 0xffff) {
         *l = SOL_SOCKET;
@@ -4883,6 +4996,18 @@ static bool pend_step(Pend *p, u32 *err) {
         p->done+=r;return !wr || p->done==p->bn;
     }
     if (p->kind == OV_RECV || p->kind == OV_SEND) {
+        int stype = SOCK_STREAM;
+        socklen_t stl = sizeof stype;
+        getsockopt(p->fd, SOL_SOCKET, SO_TYPE, &stype, &stl);
+        u64 total_len = 0;
+        for (u32 i = 0; i < p->bn; i++) total_len += p->b[i].n;
+        if (p->kind == OV_RECV && total_len == 0 && stype == SOCK_STREAM) {
+            struct pollfd q = {p->fd, POLLIN, 0};
+            if (poll(&q, 1, 0) <= 0) return false;
+            int soe = 0; socklen_t soel = sizeof soe;
+            if (q.revents & POLLERR) { getsockopt(p->fd, SOL_SOCKET, SO_ERROR, &soe, &soel); if (soe) *err = wsa_of(soe); }
+            return true;
+        }
         for (;;) {
             struct iovec small[16], *v = p->iov ? p->iov : small;
             u64 skip = p->done;
@@ -4891,16 +5016,14 @@ static bool pend_step(Pend *p, u32 *err) {
             struct sockaddr_storage from;
             struct msghdr h = {.msg_iov = v, .msg_iovlen = n};
             if (p->kind == OV_RECV) { h.msg_name = &from; h.msg_namelen = sizeof from; } else if (p->ton) { h.msg_name = &p->to; h.msg_namelen = p->ton; }
-            if (p->kind == OV_SEND && !n && p->done) return true;
+            if (p->kind == OV_SEND && !n) return true;
             r = p->kind == OV_RECV ? recvmsg(p->fd, &h, p->flags | MSG_DONTWAIT) : sendmsg(p->fd, &h, p->flags | MSG_DONTWAIT | NOSIG);
             if (r < 0 && errno == EINTR) continue;
             if (r < 0 && (errno == EAGAIN || errno == ENOBUFS)) return false;
             if (r < 0) { *err = wsa_of(errno); return true; }
             p->done += (u64)r;
-            if (p->kind == OV_RECV) { if (p->addr) sa_out(&from, h.msg_namelen, p->addr, (i32 *)p->addrn); if (h.msg_flags & MSG_TRUNC) *err = 10040; return true; }
-            u64 all = 0;
-            for (u32 i = 0; i < p->bn; i++) all += p->b[i].n;
-            if (p->done >= all) return true;
+            if (p->kind == OV_RECV) { if (p->addr) sa_out(&from, h.msg_namelen, p->addr, (i32 *)p->addrn); if (stype != SOCK_STREAM && (h.msg_flags & MSG_TRUNC)) *err = 10040; return true; }
+            if (p->done >= total_len) return true;
         }
     }
     if (p->kind == OV_CONNECT) {
@@ -4910,6 +5033,7 @@ static bool pend_step(Pend *p, u32 *err) {
         if (poll(&q, 1, 0) <= 0) return false;
         getsockopt(p->fd, SOL_SOCKET, SO_ERROR, &e, &n);
         fcntl(p->fd, F_SETFL, p->other);
+        if (!e) sock_mark_conn(p->fd, true);
         *err = e ? wsa_of(e) : 0;
         return true;
     }
@@ -4926,6 +5050,7 @@ static bool pend_step(Pend *p, u32 *err) {
     fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK);
     dup2(fd, p->other);
     close(fd);
+    sock_mark_conn(p->other, true);
     fcntl(p->other, F_SETFD, FD_CLOEXEC);
     i32 a = (i32)p->addrn, b = (i32)(p->addrn >> 32);
     if (b) sa_out(&s, l, p->addr + (u64)a, &b);
@@ -5067,7 +5192,7 @@ API(ConnectEx) {
 }
 API(DisconnectEx) { if (shutdown(S(0), SHUT_RDWR)) return fail(c, wsa_of(errno)); if (A(1)) ov_done(S(0), A(1), 0, 0, true); return 1; }
 API(WSAIoctl) {
-    static const struct { u32 g; const char *n; } ext[] = {{0x25a207b9, "ConnectEx"}, {0xb5367df1, "AcceptEx"}, {0xb5367df2, "GetAcceptExSockaddrs"}, {0x7fda2e11, "DisconnectEx"}};
+    static const struct { u32 g; const char *n; } ext[] = {{0x25a207b9, "ConnectEx"}, {0xb5367df1, "AcceptEx"}, {0xb5367df2, "GetAcceptExSockaddrs"}, {0x7fda2e11, "DisconnectEx"}, {0xb5367df0, "TransmitFile"}};
     u32 k = U(1);
     PUT(u32, 6, 0);
     if (k == 0xC8000006) for (size_t i = 0; i < sizeof ext / sizeof *ext; i++) if (*P(u32, 2) == ext[i].g) { *P(u64, 4) = ps_thunk(ext[i].n); PUT(u32, 6, 8); return 0; }
@@ -5124,7 +5249,7 @@ API(WSAGetOverlappedResult) { PUT(u32, 4, 0); return ov_result(c, A(1), A(2), I(
 static int io_fd(u64 h) { pthread_mutex_lock(&g_lock); Obj *o = is_sock(h) ? NULL : h_raw(h); int fd = o ? o->type==T_FILE ? o->fd : -1 : sock_fd(h); pthread_mutex_unlock(&g_lock); return fd; }
 API(CancelIoEx) { int fd = io_fd(A(0)); return fd >= 0 && (pend_cancel(fd, A(1)) || disk_cancel(fd,A(1),false)) ? 1 : fail(c, E_NOTFOUND); }
 API(CancelIo) { int fd = io_fd(A(0)); if (fd >= 0) { pend_cancel(fd,0); disk_cancel(fd,0,false); } return 1; }
-API(closesocket) { int fd = S(0); if (fd < 0) { errno = ENOTSOCK; RETS(-1); } pend_cancel(fd, 0); if (fd < 65536) { pthread_mutex_lock(&g_ties_mu); memset(&g_ties[fd], 0, sizeof *g_ties); pthread_mutex_unlock(&g_ties_mu); } RETS(close(fd)); }
+API(closesocket) { int fd = S(0); if (fd < 0) { errno = ENOTSOCK; RETS(-1); } sock_mark_conn(fd, false); pend_cancel(fd, 0); if (fd < 65536) { pthread_mutex_lock(&g_ties_mu); memset(&g_ties[fd], 0, sizeof *g_ties); pthread_mutex_unlock(&g_ties_mu); } RETS(close(fd)); }
 API(CreateIoCompletionPort) {
     HOBJ o = NULL;
     u64 h = A(1);
@@ -5902,7 +6027,7 @@ API(CertOpenStore) {
     u64 prov = A(0);
     u32 flags = U(3);
     u64 para = A(4);
-    bool is_mem = (prov == 2) || (prov >= 0x10000 && !strcasecmp((const char *)prov, "Memory"));
+    bool is_mem = (prov == 2 || prov == 11) || (prov >= 0x10000 && (!strcasecmp((const char *)prov, "Memory") || !strcasecmp((const char *)prov, "Collection")));
     bool is_sys_w = (prov == 10 || prov == 13) || (prov >= 0x10000 && !strcasecmp((const char *)prov, "System"));
     bool is_sys_a = (prov == 9 || prov == 12);
     (void)flags;
@@ -7219,26 +7344,52 @@ static u64 pipe_peek(Cpu *c, u64 h, u64 buf, u32 n, u64 got, u64 avail, u64 left
     if (left) *(u32 *)left = remain;
     return 1;
 }
+static bool is_posix_pipe(Obj *o) {
+    struct stat st;
+    return o && o->type == T_FILE && o->fd >= 0 && !fstat(o->fd, &st) && (S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode));
+}
 API(GetNamedPipeInfo) {
-    Obj *o = pipe_get(c, A(0), false);
-    if (!o) return 0;
-    PipeInfo i = o->pipe->i;
-    PUT(u32, 1, i.type | o->pipe->server); PUT(u32, 2, i.out); PUT(u32, 3, i.in); PUT(u32, 4, i.max);
-    obj_drop(o);
+    HOBJ f = h_get(c, A(0), T_FILE);
+    if (!f) return 0;
+    if (!f->pipe) {
+        if (!is_posix_pipe(f)) return fail(c, E_HANDLE);
+        PUT(u32, 1, 0); PUT(u32, 2, 65536); PUT(u32, 3, 65536); PUT(u32, 4, 1);
+        return 1;
+    }
+    PipeInfo i = f->pipe->i;
+    PUT(u32, 1, i.type | f->pipe->server); PUT(u32, 2, i.out); PUT(u32, 3, i.in); PUT(u32, 4, i.max);
     return 1;
 }
 API(SetNamedPipeHandleState) {
-    Obj *o = pipe_get(c, A(0), false);
-    if (!o) return 0;
+    HOBJ f = h_get(c, A(0), T_FILE);
+    if (!f) return 0;
     u32 mode = A(1) ? *P(u32,1) : 0;
-    bool ok = !(mode & ~3u) && (!(mode & 2) || o->pipe->i.type);
+    if (!f->pipe) {
+        if (!is_posix_pipe(f)) return fail(c, E_HANDLE);
+        if ((mode & ~3u) || (mode & 2)) return fail(c, E_PARAM);
+        if (A(1)) {
+            int fl = fcntl(f->fd, F_GETFL);
+            if (fl >= 0) fcntl(f->fd, F_SETFL, (mode & 1) ? (fl | O_NONBLOCK) : (fl & ~O_NONBLOCK));
+        }
+        return 1;
+    }
+    bool ok = !(mode & ~3u) && (!(mode & 2) || f->pipe->i.type);
     pthread_mutex_lock(&g_pm);
-    if (ok && A(1)) o->pipe->mode = mode;
+    if (ok && A(1)) f->pipe->mode = mode;
     pthread_mutex_unlock(&g_pm);
-    obj_drop(o);
     return ok ? 1 : fail(c, E_PARAM);
 }
 AW(GetNamedPipeHandleState) {
+    HOBJ f = h_get(c, A(0), T_FILE);
+    if (!f) return 0;
+    if (!f->pipe) {
+        if (!is_posix_pipe(f)) return fail(c, E_HANDLE);
+        int fl = fcntl(f->fd, F_GETFL);
+        PUT(u32, 1, (fl >= 0 && (fl & O_NONBLOCK)) ? 1u : 0u);
+        PUT(u32, 2, 1u); PUT(u32, 3, 0u); PUT(u32, 4, 0u);
+        if (A(5)) str_out(W, A(5), U(6), "user");
+        return 1;
+    }
     Obj *o = pipe_get(c, A(0), false);
     if (!o) return 0;
     pthread_mutex_lock(&g_pm);
@@ -10438,6 +10589,7 @@ static void write_png(const char *path, const u32 *px, int w, int h, int stride)
 /* ==== start and end ==== */
 static atomic_int g_ending;
 static pthread_t g_ender;
+#include "picosoft_runtimes.inc"
 _Noreturn void ps_exit(u32 code) {
     int was = atomic_exchange(&g_ending, 1);
     if (was && !pthread_equal(g_ender, pthread_self())) for (;;) pause();

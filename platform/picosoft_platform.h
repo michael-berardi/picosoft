@@ -21,7 +21,13 @@ extern u64 ps_bias;
 #define PS_THUNK_BASE (ps_bias ? ps_bias + 0xfff00000 : 0x7FFE00000000ULL)
 static inline u64 ptr32(u32 v) { return v ? ps_bias + v : 0; }
 void *ps_alloc32(u64 n);
+void *ps_realloc32(void *p, u64 n);
+u64 ps_size32(void *p);
 void ps_free32(void *p);
+void *ps_arena_map32(u64 hint, u64 n, int prot);
+u32 ps_call32_ebp(struct Cpu *c, u32 fn, u32 ebp, int n, const u32 *args);
+_Noreturn void ps_jump32(struct Cpu *c, u32 eip, u32 esp, u32 ebp, u32 eax);
+void ps_unwind32(struct Cpu *c, u32 target_frame, u32 target_ip, u32 rec_addr, u32 ret_val);
 u64 ps_api32(struct Cpu *c, const char *name, u64 (*fn)(struct Cpu *), u32 *pop);
 _Noreturn void ps_except32(struct Cpu *c, u32 code, u32 flags, u32 n, const u32 *args);
 #define PS_LIKELY(x) __builtin_expect(!!(x), 1)
@@ -94,6 +100,7 @@ void ps_random(void *p, size_t n);
 _Noreturn void ps_throw(Cpu *c, u32 code, u64 addr, int write);
 void ps_signals(void);
 u32 ps_flags(Cpu *c);
+u64 ps_arm_pf_mask(void);
 /* Argument n of the running API call (Win64 convention). */
 static inline u64 ps_arg(const Cpu *c, int n) {
     if (ps_bias) return c->args32[n];

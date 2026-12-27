@@ -212,6 +212,19 @@ AW(SetFileSecurity) {
 /* ---- MSVCRT onexit / C++ support ---- */
 API(__dllonexit) {
     u64 fn = A(0);
+    if (ps_bias) {
+        u32 *pbegin = P(u32, 1), *pend = P(u32, 2);
+        if (!pbegin || !pend) return 0;
+        u32 *beg = *pbegin ? (u32 *)ptr32(*pbegin) : NULL;
+        u32 *end = *pend ? (u32 *)ptr32(*pend) : NULL;
+        size_t n = (beg && end && end >= beg) ? (size_t)(end - beg) : 0;
+        u32 *nb = ps_realloc32(beg, (u64)(n + 1) * sizeof(u32));
+        if (!nb) return 0;
+        nb[n] = (u32)fn;
+        *pbegin = (u32)(u64)nb;
+        *pend = (u32)(u64)(nb + n + 1);
+        return fn;
+    }
     u64 **pbegin = P(u64 *, 1), **pend = P(u64 *, 2);
     if (!pbegin || !pend) return 0;
     u64 *beg = *pbegin, *end = *pend;
@@ -227,39 +240,7 @@ static u64 api_cxx_dtor_type_info(Cpu *c) { (void)c; return 0; }
 SECT const ApiDef def_cxx_terminate = {"?terminate@@YAXXZ", api_terminate};
 SECT const ApiDef def_cxx_dtor_ti = {"??1type_info@@UEAA@XZ", api_cxx_dtor_type_info};
 
-/* ---- OLEAUT32 VariantCopy / SysStringByteLen ---- */
-API(VariantCopy) {
-    u8 *dst = P(u8, 0), *src = P(u8, 1);
-    if (!dst || !src) return 0x80070057u; /* E_INVALIDARG */
-    if (dst == src) return 0;
-    u16 dvt = *(u16 *)dst, svt = *(u16 *)src;
-    if (dvt == 8 && ((u64 *)(void *)dst)[1]) free((u8 *)((u64 *)(void *)dst)[1] - 8);
-    memcpy(dst, src, 24);
-    if (svt == 8 && ((u64 *)(void *)src)[1]) {
-        u64 sb = ((u64 *)(void *)src)[1];
-        u32 bytes = ((u32 *)sb)[-1];
-        u8 *nb = malloc((size_t)bytes + 10);
-        if (!nb) { memset(dst, 0, 24); return 0x8007000Eu; }
-        memset(nb, 0, 8);
-        memcpy(nb + 4, &bytes, 4);
-        memcpy(nb + 8, (void *)sb, bytes);
-        nb[8 + bytes] = 0; nb[9 + bytes] = 0;
-        ((u64 *)(void *)dst)[1] = (u64)(nb + 8);
-    }
-    return 0;
-}
-API(SysStringByteLen) { return A(0) ? P(u32, 0)[-1] : 0; }
-API(SysAllocStringByteLen) {
-    u32 n = U(1);
-    u8 *p = malloc((size_t)n + 10);
-    if (!p) return 0;
-    memset(p, 0, 8);
-    memcpy(p + 4, &n, 4);
-    if (A(0) && n) memcpy(p + 8, P(void, 0), n);
-    else if (n) memset(p + 8, 0, n);
-    p[8 + n] = 0; p[9 + n] = 0;
-    return (u64)(p + 8);
-}
+/* OLEAUT32 VariantCopy / SysStringByteLen / SysAllocStringByteLen live in picosoft_arch_apis.inc */
 
 /* ---- Per-thread APC queue & alertable waits ---- */
 typedef struct ApcItem {
@@ -1007,10 +988,26 @@ static i64 crt_spawn(Cpu *c, int mode, const char *cmdname, char *const *argv, c
     if (mode == 2) ps_exit(code);
     return (i64)(i32)code;
 }
-API(_spawnve) { return (u64)crt_spawn(c, I(0), P(char, 1), P(char *, 2), P(char *, 3), false); }
-API(_spawnv) { return (u64)crt_spawn(c, I(0), P(char, 1), P(char *, 2), NULL, false); }
-API(_spawnvp) { return (u64)crt_spawn(c, I(0), P(char, 1), P(char *, 2), NULL, true); }
-API(_spawnvpe) { return (u64)crt_spawn(c, I(0), P(char, 1), P(char *, 2), P(char *, 3), true); }
+static char **guest_strv(u64 p) {
+    if (!p) return NULL;
+    int n = 0;
+    if (ps_bias) { while (n < 4096 && ((const u32 *)p)[n]) n++; }
+    else { while (n < 4096 && ((char *const *)p)[n]) n++; }
+    char **v = need(calloc((size_t)n + 1, sizeof *v));
+    for (int i = 0; i < n; i++) v[i] = ps_bias ? (char *)ptr32(((const u32 *)p)[i]) : ((char *const *)p)[i];
+    return v;
+}
+static u64 crt_spawn_guest(Cpu *c, int mode, const char *cmdname, u64 argv_p, u64 envp_p, bool search_path) {
+    if (!ps_bias) return (u64)crt_spawn(c, mode, cmdname, (char *const *)argv_p, (char *const *)envp_p, search_path);
+    char **av = guest_strv(argv_p), **ev = guest_strv(envp_p);
+    i64 r = crt_spawn(c, mode, cmdname, av, ev, search_path);
+    free(av); free(ev);
+    return (u64)r;
+}
+API(_spawnve) { return crt_spawn_guest(c, I(0), P(char, 1), A(2), A(3), false); }
+API(_spawnv) { return crt_spawn_guest(c, I(0), P(char, 1), A(2), 0, false); }
+API(_spawnvp) { return crt_spawn_guest(c, I(0), P(char, 1), A(2), 0, true); }
+API(_spawnvpe) { return crt_spawn_guest(c, I(0), P(char, 1), A(2), A(3), true); }
 static u64 crt_execl(Cpu *c, bool search_path) {
     const char *path = P(char, 0);
     char *argv[64];
@@ -1035,20 +1032,27 @@ API(_execvpe) { return (u64)crt_spawn(c, 2, P(char, 0), P(char *, 1), P(char *, 
 /* ---- Process32First / Process32Next (ANSI) ---- */
 static u64 proc32_fill_a(u8 *p, u32 pid, u32 ppid, const char *name) {
     u32 sz = *(u32 *)p;
-    if (sz < 304) return 0;
+    u32 min_sz = ps_bias ? 296u : 304u;
+    if (sz < min_sz) return 0;
     memset(p + 4, 0, sz - 4);
     u32 n = 1;
     memcpy(p + 8, &pid, 4);
-    memcpy(p + 28, &n, 4);
-    memcpy(p + 32, &ppid, 4);
-    str_cut(false, (u64)(p + 44), 260, name);
+    if (ps_bias) {
+        memcpy(p + 20, &n, 4);
+        memcpy(p + 24, &ppid, 4);
+        str_cut(false, (u64)(p + 36), 260, name);
+    } else {
+        memcpy(p + 28, &n, 4);
+        memcpy(p + 32, &ppid, 4);
+        str_cut(false, (u64)(p + 44), 260, name);
+    }
     return 1;
 }
 API(Process32First) {
     HOBJ sn = h_get(c, A(0), T_SNAP);
     u8 *p = P(u8, 1);
     if (!sn) return 0;
-    if (!p || *(u32 *)p < 304) return fail(c, E_PARAM);
+    if (!p || *(u32 *)p < (ps_bias ? 296u : 304u)) return fail(c, E_PARAM);
     sn->count = 1;
     return proc32_fill_a(p, (u32)getpid(), (u32)getppid(), ps_exe ? ps_exe->name : "program.exe");
 }
@@ -1056,7 +1060,7 @@ API(Process32Next) {
     HOBJ sn = h_get(c, A(0), T_SNAP);
     u8 *p = P(u8, 1);
     if (!sn) return 0;
-    if (!p || *(u32 *)p < 304) return fail(c, E_PARAM);
+    if (!p || *(u32 *)p < (ps_bias ? 296u : 304u)) return fail(c, E_PARAM);
     pthread_mutex_lock(&g_lock);
     int idx = sn->count - 1, cur = 0;
     u32 pid = 0;

@@ -35,6 +35,7 @@
 #endif
 #ifdef __APPLE__
 #include <libkern/OSCacheControl.h>
+#include <sys/sysctl.h>
 #endif
 
 typedef __int128 i128;
@@ -1953,6 +1954,34 @@ void *ps_alloc32(u64 n) {
     pthread_mutex_unlock(&heap32_lock);
     return memset(h + 1, 0, h->size - sizeof *h);
 }
+void *ps_arena_map32(u64 hint, u64 n, int prot) {
+    n = (n + PAGE - 1) & ~(PAGE - 1);
+    pthread_mutex_lock(&arena_lock);
+    u64 v = hint >= PAGE && hint + n <= 0xfff00000 ? (hint & ~(PAGE - 1)) : arena_next;
+    void *p = NULL;
+    if (v + n <= 0xfff00000 && !mprotect((void *)host(v), n, prot)) {
+        p = (void *)host(v);
+        if (v == arena_next) arena_next = (u32)(v + n);
+    }
+    pthread_mutex_unlock(&arena_lock);
+    return p;
+}
+u64 ps_size32(void *p) {
+    if (!p) return 0;
+    Chunk32 *h = (Chunk32 *)p - 1;
+    return h->size > sizeof *h ? h->size - sizeof *h : 0;
+}
+void *ps_realloc32(void *p, u64 n) {
+    if (!p) return ps_alloc32(n);
+    if (!n) { ps_free32(p); return NULL; }
+    u64 old = ps_size32(p);
+    if (n <= old) return p;
+    void *q = ps_alloc32(n);
+    if (!q) return NULL;
+    memcpy(q, p, (size_t)old);
+    ps_free32(p);
+    return q;
+}
 void ps_free32(void *p) {
     if (!p) return;
     Chunk32 *h = (Chunk32 *)p - 1;
@@ -2162,24 +2191,31 @@ typedef struct Patch { u64 pc; u32 insn; } Patch;
 typedef struct PatchTab { u32 n; Patch e[]; } PatchTab;
 static _Atomic(PatchTab *) g_patch_tab;
 static pthread_mutex_t g_patch_mu = PTHREAD_MUTEX_INITIALIZER;
-static bool teb_step(u64 pc, u64 *x, u64 teb) { /* carries out an instruction that named the TEB register */
+static bool teb_exec(u32 i, u64 *x, u64 *fp, u64 *lr, u64 teb, bool mem_only) {
+    u32 d = i & 31, imm = i >> 10 & 4095;
+    u64 v = 0;
+    if (!mem_only && (i & 0xFFFFFFE0u) == 0xAA1203E0u) v = teb;                       /* mov xd, x18 */
+    else if (!mem_only && (i & 0xFFC003E0u) == (0x91000000u | (18u << 5))) v = teb + imm; /* add xd, x18, #n */
+    else if ((i & 0xFFC003E0u) == (0xF9400000u | (18u << 5))) v = *(u64 *)(teb + imm * 8); /* ldr x */
+    else if ((i & 0xFFC003E0u) == (0xB9400000u | (18u << 5))) v = *(u32 *)(teb + imm * 4); /* ldr w */
+    else if ((i & 0xFFC003E0u) == (0x79400000u | (18u << 5))) v = *(u16 *)(teb + imm * 2); /* ldrh w */
+    else if ((i & 0xFFC003E0u) == (0x39400000u | (18u << 5))) v = *(u8 *)(teb + imm);      /* ldrb w */
+    else if ((i & 0xFFC003E0u) == (0xF9000000u | (18u << 5))) { *(u64 *)(teb + imm * 8) = d == 31 ? 0 : d == 29 ? *fp : d == 30 ? *lr : x[d]; return true; }
+    else if ((i & 0xFFC003E0u) == (0xB9000000u | (18u << 5))) { *(u32 *)(teb + imm * 4) = d == 31 ? 0 : (u32)(d == 29 ? *fp : d == 30 ? *lr : x[d]); return true; }
+    else if ((i & 0xFFC003E0u) == (0x79000000u | (18u << 5))) { *(u16 *)(teb + imm * 2) = d == 31 ? 0 : (u16)(d == 29 ? *fp : d == 30 ? *lr : x[d]); return true; }
+    else if ((i & 0xFFC003E0u) == (0x39000000u | (18u << 5))) { *(u8 *)(teb + imm) = d == 31 ? 0 : (u8)(d == 29 ? *fp : d == 30 ? *lr : x[d]); return true; }
+    else return false;
+    if (d < 29) x[d] = v; else if (d == 29) *fp = v; else if (d == 30) *lr = v;
+    return true;
+}
+static bool teb_step(u64 pc, u64 *x, u64 *fp, u64 *lr, u64 teb) { /* carries out an instruction that named the TEB register */
     PatchTab *pt = atomic_load_explicit(&g_patch_tab, memory_order_acquire);
     if (!pt) return false;
     for (u32 lo = 0, hi = pt->n; lo < hi;) {
         u32 mid = (lo + hi) / 2;
         if (pt->e[mid].pc < pc) { lo = mid + 1; continue; }
         if (pt->e[mid].pc > pc) { hi = mid; continue; }
-        u32 i = pt->e[mid].insn, d = i & 31, imm = i >> 10 & 4095;
-        u64 v;
-        if ((i & 0xFFE0FFE0) == 0xAA0003E0) v = teb;                                  /* mov xd, x18 */
-        else if ((i & 0xFFC00000) == 0x91000000) v = teb + imm;                       /* add xd, x18, #n */
-        else if ((i & 0xFFC00000) == 0xF9400000) v = *(u64 *)(teb + imm * 8);         /* ldr x */
-        else if ((i & 0xFFC00000) == 0xB9400000) v = *(u32 *)(teb + imm * 4);         /* ldr w */
-        else if ((i & 0xFFC00000) == 0xF9000000) { *(u64 *)(teb + imm * 8) = d == 31 ? 0 : x[d]; return true; }
-        else if ((i & 0xFFC00000) == 0xB9000000) { *(u32 *)(teb + imm * 4) = d == 31 ? 0 : (u32)x[d]; return true; }
-        else return false;
-        if (d != 31) x[d] = v;
-        return true;
+        return teb_exec(pt->e[mid].insn, x, fp, lr, teb, false);
     }
     return false;
 }
@@ -2227,6 +2263,11 @@ static bool native_fault(Cpu *c, u64 *x, u64 *fp, u64 *lr, u64 *sp, u64 *pc, u32
 #endif
 /* Windows keeps a page of system facts and clocks at 0x7FFE0000. The page is filled when it is read:
  * some hosts keep that address for themselves, so reads of it are carried out here. */
+#if defined(__aarch64__)
+#include "picosoft_arm_sysreg.inc"
+#else
+u64 ps_arm_pf_mask(void) { return 0; }
+#endif
 #define SHARED 0x7FFE0000ull
 static u8 g_shared[0x1000];
 static atomic_flag g_shared_spin = ATOMIC_FLAG_INIT;
@@ -2248,6 +2289,15 @@ static void shared_fill(u8 *o) {
     for (size_t i = 0; root[i]; i++) o[0x30 + 2 * i] = (u8)root[i];
     memcpy(o + 0x260, v, 9);
     memcpy(o + 0x26C, &major, 4);
+#if defined(__aarch64__)
+    if (ps_exe && ps_exe->machine == 0xAA64) {
+        u16 acpu[2] = {0xAA64, 0xAA64};
+        memcpy(o + 0x2C, acpu, 4);
+        u64 pf = g_arm_feat.pf_mask;
+        for (int i = 0; i < 64; i++) o[0x274 + i] = (u8)((pf >> i) & 1);
+        return;
+    }
+#endif
     for (int i = 0; i < 64; i++) o[0x274 + i] = i == 6 || i == 8 || i == 10 || i == 12 || i == 13 || i == 14 || i == 23 || i == 36 || i == 37 || i == 38;
 }
 #if defined(__aarch64__)
@@ -2286,10 +2336,13 @@ static void on_signal(int sig, siginfo_t *si, void *ucv) {
     (void)uc;
     if (!c || !c->live) { signal(sig, SIG_DFL); return; }
     int w = 0;
+    u32 fcode = sig == SIGFPE ? 0xC0000094 : sig == SIGILL ? 0xC000001D : sig == SIGTRAP ? 0x80000003 : 0xC0000005;
 #if defined(__APPLE__) && defined(__aarch64__)
     u64 pc = uc->uc_mcontext->__ss.__pc;
     w = uc->uc_mcontext->__es.__esr >> 6 & 1;
-    if (sig == SIGTRAP && c->native && teb_step(pc, uc->uc_mcontext->__ss.__x, (u64)c->teb)) { uc->uc_mcontext->__ss.__pc += 4; return; }
+    if (sig == SIGTRAP && c->native && teb_step(pc, uc->uc_mcontext->__ss.__x, &uc->uc_mcontext->__ss.__fp, &uc->uc_mcontext->__ss.__lr, (u64)c->teb)) { uc->uc_mcontext->__ss.__pc += 4; return; }
+    if ((sig == SIGSEGV || sig == SIGBUS) && c->native && !(pc & 3) && (u64)si->si_addr < 0x4000 && teb_exec(*(const u32 *)pc, uc->uc_mcontext->__ss.__x, &uc->uc_mcontext->__ss.__fp, &uc->uc_mcontext->__ss.__lr, (u64)c->teb, true)) { uc->uc_mcontext->__ss.__pc += 4; return; }
+    if (sig == SIGILL && c->native && !(pc & 3) && arm_sysreg_step(*(const u32 *)pc, uc->uc_mcontext->__ss.__x, &uc->uc_mcontext->__ss.__fp, &uc->uc_mcontext->__ss.__lr, (u64)c->teb, &fcode)) { uc->uc_mcontext->__ss.__pc += 4; return; }
     if (sig != SIGTRAP && !w && (u64)si->si_addr - SHARED < sizeof g_shared && shared_read(*(u32 *)pc, (u64)si->si_addr, uc->uc_mcontext->__ss.__x)) { uc->uc_mcontext->__ss.__pc += 4; return; }
 #elif defined(__linux__) && defined(__aarch64__)
     u64 pc = uc->uc_mcontext.pc;
@@ -2301,7 +2354,9 @@ static void on_signal(int sig, siginfo_t *si, void *ucv) {
         if (e->head.magic == FPSIMD_MAGIC && e->head.size >= sizeof *fpstate) fpstate = (void *)p;
         p += e->head.size;
     }
-    if (sig == SIGTRAP && c->native && teb_step(pc, (u64 *)uc->uc_mcontext.regs, (u64)c->teb)) { uc->uc_mcontext.pc += 4; return; }
+    if (sig == SIGTRAP && c->native && teb_step(pc, (u64 *)uc->uc_mcontext.regs, (u64 *)uc->uc_mcontext.regs + 29, (u64 *)uc->uc_mcontext.regs + 30, (u64)c->teb)) { uc->uc_mcontext.pc += 4; return; }
+    if ((sig == SIGSEGV || sig == SIGBUS) && c->native && !(pc & 3) && (u64)si->si_addr < 0x4000 && teb_exec(*(const u32 *)pc, (u64 *)uc->uc_mcontext.regs, (u64 *)uc->uc_mcontext.regs + 29, (u64 *)uc->uc_mcontext.regs + 30, (u64)c->teb, true)) { uc->uc_mcontext.pc += 4; return; }
+    if (sig == SIGILL && c->native && !(pc & 3) && arm_sysreg_step(*(const u32 *)pc, (u64 *)uc->uc_mcontext.regs, (u64 *)uc->uc_mcontext.regs + 29, (u64 *)uc->uc_mcontext.regs + 30, (u64)c->teb, &fcode)) { uc->uc_mcontext.pc += 4; return; }
     if (sig == SIGSEGV && !w && (u64)si->si_addr - SHARED < sizeof g_shared && shared_read(*(u32 *)pc, (u64)si->si_addr, (u64 *)uc->uc_mcontext.regs)) { uc->uc_mcontext.pc += 4; return; }
 #else
     u64 pc = 0;
@@ -2310,7 +2365,7 @@ static void on_signal(int sig, siginfo_t *si, void *ucv) {
 #endif
     if (sig != SIGTRAP && (u64)si->si_addr - SHARED < sizeof g_shared && shared_map()) return;
 #endif
-    c->fcode = sig == SIGFPE ? 0xC0000094 : sig == SIGILL ? 0xC000001D : sig == SIGTRAP ? 0x80000003 : 0xC0000005;
+    c->fcode = fcode;
     c->faddr = (u64)si->si_addr;
     c->fwrite = w;
     if (c->native) {
@@ -2343,6 +2398,9 @@ static void on_signal(int sig, siginfo_t *si, void *ucv) {
 #endif
 }
 void ps_signals(void) {
+#if defined(__aarch64__)
+    arm_features_init();
+#endif
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
     sa.sa_sigaction = on_signal;
@@ -2630,31 +2688,107 @@ static int veh_snapshot(u64 *out, int cap) {
     pthread_mutex_unlock(&g_veh_mu);
     return n;
 }
+u32 ps_call32_ebp(Cpu *c, u32 fn, u32 ebp, int n, const u32 *args) {
+    u64 keep_rbx = c->r[RBX], keep_rsi = c->r[RSI], keep_rdi = c->r[RDI], keep_rbp = c->r[RBP];
+    u64 a64[16] = {0};
+    for (int i = 0; i < n && i < 16; i++) a64[i] = args[i];
+    c->r[RBP] = ebp;
+    u32 r = (u32)ps_call(c, fn, n, a64);
+    c->r[RBX] = keep_rbx; c->r[RSI] = keep_rsi; c->r[RDI] = keep_rdi; c->r[RBP] = keep_rbp;
+    return r;
+}
+_Noreturn void ps_jump32(Cpu *c, u32 eip, u32 esp, u32 ebp, u32 eax) {
+    c->rip = host(eip);
+    c->r[RSP] = esp;
+    c->r[RBP] = ebp;
+    c->r[RAX] = eax;
+    Frame *f = c->frame;
+    while (f->prev && esp > (u32)f->top) { pool_release(f->pool); f = f->prev; }
+    c->frame = f;
+    ps_drop_locks(f->lock_floor);
+    ps_drop_temps(c, f->temp_floor);
+    _longjmp(f->jb, 1);
+}
+void ps_unwind32(Cpu *c, u32 target_frame, u32 target_ip, u32 rec_addr, u32 ret_val) {
+    u32 *mem = ps_alloc32(716 + 104);
+    if (!mem) ps_fatal(1, "out of memory for unwind");
+    u32 *ctx = mem, *syn = ctx + 179, *disp = syn + 20;
+    static const int regs[] = {RDI, RSI, RBX, RDX, RCX, RAX, RBP};
+    ctx[0] = 0x10007;
+    for (int i = 0; i < 7; i++) ctx[39 + i] = (u32)c->r[regs[i]];
+    ctx[44] = ret_val; ctx[46] = target_ip ? target_ip : (u32)c->rip; ctx[47] = 0x23; ctx[48] = ps_flags(c); ctx[49] = (u32)c->r[RSP]; ctx[50] = 0x2B;
+    u32 *rec;
+    if (rec_addr) {
+        rec = (u32 *)host(rec_addr);
+    } else {
+        rec = syn;
+        rec[0] = 0xC0000027u; /* STATUS_UNWIND */
+        rec[1] = 0; rec[2] = 0; rec[3] = ctx[46]; rec[4] = 0;
+        rec_addr = (u32)(u64)rec;
+    }
+    rec[1] |= target_frame ? 2u : 6u; /* EXCEPTION_UNWINDING [| EXIT_UNWIND] */
+    u32 *fs0 = (u32 *)host(c->r[RFS]);
+    for (int depth = 0; depth < 4096; depth++) {
+        u32 chain = *fs0;
+        if (chain == 0xFFFFFFFFu || (target_frame && chain == target_frame)) break;
+        if (host(chain) < c->stack_map || host(chain) > c->stack_hi - 8) break;
+        if (target_frame && chain > target_frame) break;
+        u32 *node = (u32 *)host(chain);
+        u32 next = node[0], handler = node[1];
+        *disp = 0;
+        u32 res = (u32)PS_CALL(c, handler, rec_addr, chain, (u64)ctx, (u64)disp);
+        if (res == 3u) { /* ExceptionCollidedUnwind */
+            u32 nf = *disp;
+            if (nf == chain || nf == 0) *fs0 = next;
+            else *fs0 = nf;
+            continue;
+        }
+        *fs0 = next;
+        if (next != 0xFFFFFFFFu && next <= chain) break;
+    }
+    ps_free32(mem);
+}
 _Noreturn void ps_except32(Cpu *c, u32 code, u32 flags, u32 n, const u32 *args) {
-    u32 *ctx = ps_alloc32(716 + 88);
+    u32 *ctx = ps_alloc32(716 + 104);
     if (!ctx) ps_fatal(1, "out of memory for exception");
-    u32 *rec = ctx + 179, *ep = rec + 20;
-    ep[0] = (u32)(u64)rec; ep[1] = (u32)(u64)ctx;
-    rec[0] = code; rec[1] = flags; rec[3] = (u32)c->rip; rec[4] = n > 15 ? 15 : n;
+    u32 *rec = ctx + 179, *ep = rec + 20, *disp = ep + 2;
+    ep[0] = (u32)(u64)rec; ep[1] = (u32)(u64)ctx; *disp = 0;
+    rec[0] = code; rec[1] = flags; rec[2] = 0; rec[3] = (u32)c->rip; rec[4] = n > 15 ? 15 : n;
     if (args) memcpy(rec + 5, args, 4 * rec[4]);
     static const int regs[] = {RDI, RSI, RBX, RDX, RCX, RAX, RBP};
-    ctx[0] = 0x10003;
-    for (int i=0;i<7;i++) ctx[39+i] = (u32)c->r[regs[i]];
-    ctx[46] = rec[3]; ctx[48] = ps_flags(c); ctx[49] = (u32)c->r[RSP];
+    ctx[0] = 0x10007;
+    for (int i = 0; i < 7; i++) ctx[39 + i] = (u32)c->r[regs[i]];
+    ctx[46] = rec[3]; ctx[47] = 0x23; ctx[48] = ps_flags(c); ctx[49] = (u32)c->r[RSP]; ctx[50] = 0x2B;
     u64 snap[VEH_MAX]; int count = veh_snapshot(snap, VEH_MAX);
-    for (int i=0;i<count;i++) if ((i32)PS_CALL(c,snap[i],(u64)ep) == -1) goto resume;
+    for (int i = 0; i < count; i++) if ((i32)PS_CALL(c, snap[i], (u64)ep) == -1) goto resume;
     u32 chain = *(u32 *)host(c->r[RFS]);
-    while (host(chain) >= c->stack_map && host(chain) <= c->stack_hi-8) {
-        u32 *node = (void *)host(chain);
-        if (!(i32)PS_CALL(c,node[1],(u64)rec,chain,(u64)ctx,0)) goto resume;
-        if (node[0] <= chain) break;
-        chain = node[0];
+    u32 nested_frame = 0;
+    for (int depth = 0; depth < 4096 && chain != 0xFFFFFFFFu; depth++) {
+        if (host(chain) < c->stack_map || host(chain) > c->stack_hi - 8) break;
+        u32 *node = (u32 *)host(chain);
+        u32 next = node[0], handler = node[1];
+        *disp = 0;
+        u32 res = (u32)PS_CALL(c, handler, (u64)rec, chain, (u64)ctx, (u64)disp);
+        if (res == 0u) {
+            if (rec[1] & 1u) ps_fatal(0xC0000025u, "noncontinuable x86 exception 0x%08x", code);
+            goto resume;
+        }
+        if (res == 2u) { /* ExceptionNestedException */
+            nested_frame = *disp;
+            rec[1] |= 0x10u;
+        } else if (res == 1u) {
+            if (nested_frame && chain == nested_frame) { rec[1] &= ~0x10u; nested_frame = 0; }
+        } else break;
+        if (next == 0xFFFFFFFFu || next <= chain) break;
+        chain = next;
     }
-    if (!ps_unhandled_filter || (i32)PS_CALL(c,ps_unhandled_filter,(u64)ep) != -1)
+    if (!ps_unhandled_filter || (i32)PS_CALL(c, ps_unhandled_filter, (u64)ep) != -1) {
+        if (!rec[3] && ps_not_found[0]) ps_fatal(code, "the program called a function that does not exist; the last one it looked for in vain was %s", ps_not_found);
         ps_fatal(code, "unhandled x86 exception 0x%08x at 0x%08x (address 0x%08x)", code, rec[3], rec[6]);
+    }
 resume:
-    for (int i=0;i<7;i++) c->r[regs[i]] = ctx[39+i];
-    c->rip = ctx[46]; set_fl(c,ctx[48]); c->r[RSP] = ctx[49];
+    for (int i = 0; i < 7; i++) c->r[regs[i]] = ctx[39 + i];
+    c->rip = ctx[46]; set_fl(c, ctx[48]); c->r[RSP] = ctx[49];
     ps_free32(ctx);
     _longjmp(c->frame->jb, 1);
 }
@@ -2824,6 +2958,7 @@ static const char *ordinal_name(const char *dll, u32 n) {
     if (!strcmp(dll, "ws2_32.dll") || !strcmp(dll, "wsock32.dll")) { for (size_t i = 0; i < sizeof ws_ord / sizeof *ws_ord; i++) if (ws_ord[i].n == n) return ws_ord[i].s; }
     if (!strcmp(dll, "oleaut32.dll")) { for (size_t i = 0; i < sizeof ole_ord / sizeof *ole_ord; i++) if (ole_ord[i].n == n) return ole_ord[i].s; }
     if (!strcmp(dll, "comctl32.dll") && n == 17) return "InitCommonControls";
+    if (!strcmp(dll, "shell32.dll") && n == 89) return "SHCloneSpecialIDList";
     return NULL;
 }
 static u64 ps_proc_depth(Module *m, const char *name, u32 ordinal, int depth) {
@@ -3223,8 +3358,11 @@ void ps_run_exe(Cpu *c) {
         u32 *peb = ps_alloc32(0x1000);
         if (!peb) ps_fatal(1, "out of memory for PEB32");
         g_peb = (u8 *)peb;
-        peb[2] = (u32)(u64)ps_exe->base; peb[6] = 0x10000; peb[0x64/4] = (u32)sysconf(_SC_NPROCESSORS_ONLN);
-        peb[0xa4/4] = 10;
+        u32 *pp = ps_alloc32(0x400);
+        if (!pp) ps_fatal(1, "out of memory for PEB32");
+        pp[0] = 0x400; pp[1] = 0x400; pp[2] = 1;
+        peb[2] = (u32)(u64)ps_exe->base; peb[4] = (u32)(u64)pp; peb[6] = 0x10000; peb[0x64/4] = (u32)sysconf(_SC_NPROCESSORS_ONLN);
+        peb[0xa4/4] = 10; peb[0xac/4] = 19045; peb[0xb0/4] = 2;
         ((u32 *)host(c->r[RFS]))[12] = (u32)(u64)peb;
     } else peb_init();
     memcpy(c->teb + 0x60, &g_peb, 8);
@@ -3354,8 +3492,37 @@ static u8 *arm_reachable(Module *m, const u8 *file, size_t len, u32 section, u32
         const u8 *e=m->base+m->exp_rva;u32 f=rd32(e+28),n=rd32(e+20);
         if(in_image(m,f,n*4ull))for(u32 i=0;i<n;i++)SEED(rd32(m->base+f+4*i)-va);
     }
+    const u8 *op=co+20; u32 ndir=rd32(op+108);
+    if(ndir>5) {
+        u32 rr=rd32(op+112+40), rs=rd32(op+112+44);
+        if(rs && in_image(m,rr,rs)) {
+            for(u32 off=0; off+8<=rs; ) {
+                u32 page=rd32(m->base+rr+off), blk=rd32(m->base+rr+off+4);
+                if(blk<8 || off+blk>rs) break;
+                for(u32 j=8; j+2<=blk; j+=2) {
+                    u16 ent=rd16(m->base+rr+off+j);
+                    if((ent>>12)==10) {
+                        u32 loc=page+(ent&0xfff);
+                        if(in_image(m,loc,8)) {
+                            u64 val=rd64(m->base+loc);
+                            if(val>=(u64)m->base+va && val<(u64)m->base+va+size) SEED(val-((u64)m->base+va));
+                        }
+                    }
+                }
+                off+=blk;
+            }
+        }
+    }
     while(top) {
         u32 k=todo[--top], ins=rd32(m->base+va+k*4);
+        if((ins&0x9f000000u)==0x90000000u && k+2<words) {
+            u32 rd=ins&31u, ins2=rd32(m->base+va+(k+1)*4), ins3=rd32(m->base+va+(k+2)*4);
+            if((ins2&0xffc003ffu)==(0x91000000u|(rd<<5)|rd) && (ins3&0xffdfffffu)==(0xd61f0000u|(rd<<5))) {
+                u32 imm21=(((ins>>5)&0x7ffffu)<<2)|((ins>>29)&3u);
+                i64 target=(i64)((va+k*4)&~4095u)+((i64)((i32)(imm21<<11)>>11)<<12)+((ins2>>10)&0xfffu);
+                if(target>=(i64)va && target<(i64)(va+size)) SEED((u32)(target-va));
+            }
+        }
         if((ins&0x7c000000)==0x14000000) {
             SEED(k*4+((i32)(ins<<6)>>4));
             if(!(ins>>31))continue;

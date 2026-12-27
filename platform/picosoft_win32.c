@@ -573,7 +573,7 @@ bool ps_dll_path(const char *name, char *out, size_t n) {
     return false;
 }
 bool ps_system_dll(const char *name) {
-    static const char *const k[] = {"kernel32", "kernelbase", "ntdll", "msvcrt", "ucrtbase", "user32", "gdi32", "advapi32", "shell32", "shlwapi", "ole32", "oleaut32", "comdlg32", "comctl32", "dwmapi", "version",
+    static const char *const k[] = {"kernel32", "kernelbase", "ntdll", "msvcrt", "ucrtbase", "user32", "gdi32", "advapi32", "shell32", "shfolder", "shlwapi", "ole32", "oleaut32", "comdlg32", "comctl32", "dwmapi", "version",
         "ws2_32", "wsock32", "bcrypt", "bcryptprimitives", "winhttp", "uxtheme", "userenv", "psapi", "winmm", "secur32", "imm32", "shcore", "rpcrt4", "mswsock", "wer", "iphlpapi", "dbghelp", "crypt32", "ucrtbased", "normaliz", "wldap32", NULL};
     char b[64];
     snprintf(b, sizeof b, "%s", name);
@@ -2964,7 +2964,7 @@ CONST(UpdateProcThreadAttribute, 1) CONST(DeleteProcThreadAttributeList, 0)
 API(IsWow64Process) { PUT(u32, 1, !!ps_bias); return 1; }
 API(IsProcessorFeaturePresent) {
     u32 f = U(0);
-    if (c->native) return f == 12 || f == 23 || f == 29 || f == 30 || f == 31 || f == 34;
+    if (c->native) return f < 64 && ((ps_arm_pf_mask() >> f) & 1);
     return f == 2 || f == 28 || f == 32 || f == 42 || f == 6 || f == 8 || f == 10 || f == 12 || f == 13 || f == 14 || f == 23 || f == 36 || f == 37 || f == 38;
 }
 /* A snapshot shows the program itself; processes of the host are not its business. */
@@ -3797,8 +3797,8 @@ static void format(Cpu *c, Out *o, u64 fmt, bool w, const u64 *ap, bool wide_s) 
         if (ch == '.') { prec = 0; ch = FCH(++i); if (ch == '*') { prec = (i32)fmt_arg(&ap,false); ch = FCH(++i); } else while (ch >= '0' && ch <= '9') { prec = prec * 10 + ch - '0'; ch = FCH(++i); } }
         int size = 4, lng = 0, sh = 0;
         for (;; ch = FCH(++i)) {
-            if (ch == 'l') { if (++lng > 1) size = 8; } else if (ch == 'h') { size = ++sh > 1 ? 1 : 2; } else if (ch == 'z' || ch == 'j' || ch == 't') size = 8; else if (ch == 'w') lng = 1; else if (ch == 'L') {}
-            else if (ch == 'I') { if (FCH(i + 1) == '6' && FCH(i + 2) == '4') { size = 8; i += 2; } else if (FCH(i + 1) == '3' && FCH(i + 2) == '2') { size = 4; i += 2; } else size = 8; }
+            if (ch == 'l') { if (++lng > 1) size = 8; } else if (ch == 'h') { size = ++sh > 1 ? 1 : 2; } else if (ch == 'j') size = 8; else if (ch == 'z' || ch == 't') size = ps_bias ? 4 : 8; else if (ch == 'w') lng = 1; else if (ch == 'L') {}
+            else if (ch == 'I') { if (FCH(i + 1) == '6' && FCH(i + 2) == '4') { size = 8; i += 2; } else if (FCH(i + 1) == '3' && FCH(i + 2) == '2') { size = 4; i += 2; } else size = ps_bias ? 4 : 8; }
             else break;
         }
         if (!ch) break;
@@ -3807,7 +3807,7 @@ static void format(Cpu *c, Out *o, u64 fmt, bool w, const u64 *ap, bool wide_s) 
         if (strchr("diuoxXpbB", (int)ch)) {
             u64 v = fmt_arg(&ap,size == 8);
             bool neg = false;
-            if (ch == 'p') { size = 8; prec = 16; ch = 'X'; }
+            if (ch == 'p') { size = ps_bias ? 4 : 8; prec = ps_bias ? 8 : 16; ch = 'X'; }
             if (ch == 'd' || ch == 'i') { i64 s = size == 8 ? (i64)v : size == 4 ? (i32)v : size == 2 ? (i16)v : (i8)v; neg = s < 0; v = neg ? 0 - (u64)s : (u64)s; }
             else v = size == 8 ? v : size == 4 ? (u32)v : size == 2 ? (u16)v : (u8)v;
             u32 base = ch == 'o' ? 8 : ch == 'x' || ch == 'X' ? 16 : ch == 'b' || ch == 'B' ? 2 : 10;
@@ -4346,6 +4346,7 @@ API(__getmainargs) { env_blocks(); PUT(i32, 0, g_argc); *P(u64, 1) = (u64)g_argv
 API(__wgetmainargs) { env_blocks(); PUT(i32, 0, g_argc); *P(u64, 1) = (u64)g_wargv; *P(u64, 2) = (u64)g_wenv; return 0; }
 API(_get_pgmptr) { *P(u64, 0) = (u64)(g_pgmptr ? g_pgmptr : g_argv[0]); return 0; }
 CONST(_ismbblead, 0)
+#include "picosoft_arch_apis.inc"
 #include "picosoft_wow.inc"
 static u64 api___timezone(Cpu *c); static u64 api___daylight(Cpu *c); static u64 api___tzname(Cpu *c);
 u64 ps_data_export(const char *n) {

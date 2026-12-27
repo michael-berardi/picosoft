@@ -15,6 +15,7 @@ WaitForSingleObject
 GetExitCodeThread
 SetLastError
 GetLastError
+IsProcessorFeaturePresent
 RtlLookupFunctionEntry
 RtlVirtualUnwind
 AddVectoredExceptionHandler

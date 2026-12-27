@@ -796,6 +796,67 @@ impl Shell {
         }
     }
 
+    /// FOR /R visits the tree without following directory links back to ancestors.
+    fn recursive_rows(&self, root: &str, values: &Vec<String>, dirs: bool) -> Vec<String> {
+        let mut rows = Vec::new();
+        let mut todo = vec![crate::paths::absolute(root).unwrap_or(root.to_string())];
+        while let Some(dir) = todo.pop() {
+            let Ok(entries) = std::fs::read_dir(dir.as_str()) else { continue; };
+            let mut names = Vec::new();
+            for entry in entries.filter_map(|e| e.ok()) {
+                let path = entry.path().display().to_string();
+                let Ok(meta) = std::fs::symlink_metadata(path.as_str()) else { continue; };
+                if meta.is_dir() { todo.push(path); }
+                if meta.is_dir() == dirs { names.push(entry.file_name().to_string_lossy().to_string()); }
+            }
+            for v in values {
+                let mask = v.trim_matches('"');
+                if mask.contains('*') || mask.contains('?') {
+                    for name in &names {
+                        if wildcard(mask, name.as_str()) {
+                            rows.push(crate::paths::to_windows(format!("{}/{}", dir, name).as_str(), self.drive.as_str()));
+                        }
+                    }
+                } else {
+                    let full = format!("{}/{}", dir, mask);
+                    rows.push(crate::paths::to_windows(full.as_str(), self.drive.as_str()));
+                }
+            }
+        }
+        rows
+    }
+
+    /// Expand FOR variables once: text supplied by one field is not a template
+    /// for another field. A modifier may itself be the variable (e.g. %~nx).
+    fn for_body(&self, body: &str, first: u8, values: &Vec<String>) -> String {
+        let mut out = String::new();
+        let bytes = body.as_bytes();
+        let mut start: usize = 0;
+        for (i, ch) in body.char_indices() {
+            if i < start || ch != '%' || i+1 == bytes.len() { continue; }
+            let modified = bytes[i+1] == b'~';
+            let begin = i + if modified { 2 } else { 1 };
+            let mut k = begin;
+            let mut matched = None;
+            while k < bytes.len() {
+                let v = bytes[k];
+                if v >= first && ((v-first) as usize) < values.len() { matched = Some(k); }
+                if !modified || !"fdpnx".contains(v as char) { break; }
+                k += 1;
+            }
+            let Some(at) = matched else { continue; };
+            out.push_str(&body[start..i]);
+            let value = values[(bytes[at]-first) as usize].as_str();
+            let plain = value.trim_matches('"');
+            if !modified { out.push_str(value); }
+            else if at == begin || plain.is_empty() { out.push_str(plain); }
+            else { out.push_str(self.pieces(self.host(plain).as_str(), &body[begin..at]).as_str()); }
+            start = at+1;
+        }
+        out.push_str(&body[start..]);
+        out
+    }
+
     fn each(&self, text: &str, st: &mut State) {
         let Some(open) = text.find('(') else { self.stop("for: missing list",st); return; };
         let Some(close) = block_end(&text[open..]) else { self.stop("for: incomplete list",st); return; };
@@ -807,6 +868,8 @@ impl Shell {
             self.stop("for: expected %variable in (...) do command",st); return;
         }
         let var = head[n-2].clone();
+        if var.len() != 2 || !var.as_bytes()[1].is_ascii_alphabetic() { self.stop("for: expected a variable letter", st); return; }
+        let first = var.as_bytes()[1];
         let kind = if n > 2 { head[0].to_lowercase() } else { String::new() };
         let list = self.late(text[open+1..close].trim(), st);
         let values = arguments(list.as_str());
@@ -817,7 +880,7 @@ impl Shell {
             let end = values[2].parse::<i32>().unwrap_or(0) as i64;
             if step == 0 { self.stop("for /l: zero step",st); return; }
             while (step > 0 && i <= end) || (step < 0 && i >= end) {
-                self.line(body.replace(var.as_str(), format!("{}",i).as_str()).as_str(),st);
+                self.line(self.for_body(body.as_str(), first, &vec![format!("{}", i)]).as_str(), st);
                 if st.next != ON { return; }
                 i += step;
             }
@@ -858,6 +921,14 @@ impl Shell {
                 s
             };
             rows = source.split('\n').skip(skip).map(|v| v.trim_end_matches('\r').to_string()).filter(|v| !v.is_empty()).collect::<Vec<String>>();
+        } else if kind == "/r" || (kind == "/d" && n > 3 && head[1].to_lowercase() == "/r") {
+            let mut dirs = false;
+            let mut root = std::env::current_dir().to_string();
+            for option in &head[..n-2] {
+                if option.to_lowercase() == "/d" { dirs = true; }
+                else if option.to_lowercase() != "/r" { root = self.host(option.trim_matches('"')); }
+            }
+            rows = self.recursive_rows(root.as_str(), &values, dirs);
         } else {
             for v in &values {
                 let raw = v.trim_matches('"').to_string();
@@ -874,20 +945,9 @@ impl Shell {
         }
         let Some(fields) = token_list(token.as_str()) else { self.stop("for /f: invalid tokens", st); return; };
         for row in &rows {
-            let mut command = body.clone();
-            if kind == "/f" {
-                let values = token_values(row.as_str(), delim.as_str(), eol.as_str(), &fields);
-                if values.is_empty() { continue; }
-                let mut index = var.as_bytes()[var.len()-1] as usize;
-                for value in &values {
-                    if index > 127 { self.stop("for /f: too many variables", st); return; }
-                    command = command.replace(format!("%{}", index as u8 as char).as_str(),value.as_str());
-                    index += 1;
-                }
-            } else {
-                command = command.replace(format!("%~{}",var.trim_start_matches('%')).as_str(),row.trim_matches('"')).replace(var.as_str(),row.as_str());
-            }
-            self.line(command.as_str(),st);
+            let values = if kind == "/f" { token_values(row.as_str(), delim.as_str(), eol.as_str(), &fields) } else { vec![row.clone()] };
+            if values.is_empty() { continue; }
+            self.line(self.for_body(body.as_str(), first, &values).as_str(), st);
             if st.next != ON { return; }
         }
     }
@@ -1307,4 +1367,10 @@ fn batch_token_ranges_and_remainder() {
     assert_eq!(out, "one+two+three:four|".to_string());
     assert!(token_values("  #no", " ", "#", &token_list("*").unwrap()).is_empty());
     assert!(token_list("1-33").is_none() && token_list("3-1").is_none());
+}
+
+#[test]
+fn recursive_for_and_variable_modifiers() {
+    let (_, out, _) = tried("tree", "mkdir DIR/tree/sub\necho text>DIR/tree/sub/Note.txt\nfor /r \"DIR/tree\" %%i in (*.TXT) do echo %%~ni:%%~xi>OUT\nfor %%x in (\"file one.ext\") do echo %%~nx>>OUT\n");
+    assert_eq!(out, "Note:.txt|file one|".to_string());
 }

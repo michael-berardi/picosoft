@@ -44,6 +44,7 @@
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/time.h>
 #include <sys/uio.h>
 #include <sys/un.h>
@@ -3091,7 +3092,7 @@ AW(GetUserName) { u32 *n = P(u32, 1), k = str_units(W, "user"); if (*n < k) { *n
 AW(GetStartupInfo) { u8 *p = P(u8, 0); memset(p, 0, 104); u32 sz = 104, fl = 0x100; memcpy(p, &sz, 4); memcpy(p + 60, &fl, 4); memcpy(p + 80, g_std, 24); return 0; }
 
 /* ---- code pages and comparing ---- */
-CONST(GetACP, 65001) CONST(GetOEMCP, 65001) CONST(AreFileApisANSI, 1) CONST(IsValidCodePage, 1) CONST(IsDBCSLeadByte, 0) CONST(IsDBCSLeadByteEx, 0) CONST(GetUserDefaultLCID, 0x409) CONST(GetSystemDefaultLCID, 0x409) CONST(GetThreadLocale, 0x409) CONST(GetUserDefaultLangID, 0x409)
+CONST(GetACP, 65001) CONST(GetOEMCP, 65001) CONST(IsValidCodePage, 1) CONST(IsDBCSLeadByte, 0) CONST(IsDBCSLeadByteEx, 0) CONST(GetUserDefaultLCID, 0x409) CONST(GetSystemDefaultLCID, 0x409) CONST(GetThreadLocale, 0x409) CONST(GetUserDefaultLangID, 0x409)
 CONST(GetSystemDefaultLangID, 0x409) CONST(GetUserDefaultUILanguage, 0x409) CONST(GetSystemDefaultUILanguage, 0x409) CONST(IsValidLocale, 1)
 AW(GetCPInfo) { u32 cp = U(0); u8 *p = P(u8, 1); memset(p, 0, 20); u32 m = cp == 65001 || cp < 4 ? 4 : 1; memcpy(p, &m, 4); p[4] = '?'; return 1; }
 ALIAS(GetCPInfo, GetCPInfoA)
@@ -10578,6 +10579,7 @@ static _Noreturn void start(void) {
     ps_exit(0);
 }
 
+#include "picosoft_console.inc"
 #ifndef PICOSOFT_NO_CLACK
 #include "clack_rt.h"
 /* Called from Clack. Runs the program described by a JSON object and ends the process with its exit code. */

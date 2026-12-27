@@ -1142,8 +1142,8 @@ AW(FindWindowEx) {
         Wnd *w = g_wnd[i];
         if (!w || w->dead || w->parent != par) continue;
         if (!seen) { if (w->h == after) seen = true; continue; }
-        if (cn && strcasecmp(w->cls, cn)) continue;
-        if (tx && strcmp(w->text, tx)) continue;
+        if (cn && (!w->cls || strcasecmp(w->cls, cn))) continue;
+        if (tx && (!w->text || strcmp(w->text, tx))) continue;
         return w->h;
     }
     return 0;

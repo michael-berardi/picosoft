@@ -8933,14 +8933,7 @@ static u64 create(Cpu *c, bool wide, u32 ex, u64 cn, u64 name, u32 style, int x,
     cls_builtin();
     Class *k = cls_find(cn > 65535 ? str_in(c, wide, cn) : NULL, cn);
     if (!k) return fail(c, 1407);
-    int i = 0;
-    pthread_mutex_lock(&g_ul);
-    while (i < MAXW && g_wnd[i] && !(g_wnd[i]->dead && !g_wnd[i]->owner)) i++;
     Wnd *w = need(calloc(1, sizeof *w));
-    if (i < MAXW) g_wnd[i] = w;
-    pthread_mutex_unlock(&g_ul);
-    if (i == MAXW) { free(w); return fail(c, 1158); }
-    w->h = 0x10000 + (u64)i * 2;
     w->style = style & ~0x31000000u; w->ex = ex; w->proc = k->proc; w->cls = strdup(k->name); w->cls_brush = k->brush; w->icon = k->icon;
     w->owner = c; w->owner_tid = tid(c); w->unicode = wide;
     w->parent = style & 0x40000000 && parent != (u64)-3 ? wnd(parent) : NULL;
@@ -8948,6 +8941,12 @@ static u64 create(Cpu *c, bool wide, u32 ex, u64 cn, u64 name, u32 style, int x,
     w->extran = k->extra; w->extra = need(calloc(1, k->extra + 8));
     char *t = str_in(c, wide, name);
     w->text = strdup(t ? t : "");
+    int i = 0;
+    pthread_mutex_lock(&g_ul);
+    while (i < MAXW && g_wnd[i] && !(g_wnd[i]->dead && !g_wnd[i]->owner)) i++;
+    if (i < MAXW) { w->h = 0x10000 + (u64)i * 2; g_wnd[i] = w; }
+    pthread_mutex_unlock(&g_ul);
+    if (i == MAXW) { free(w->cls); free(w->text); free(w->extra); free(w); return fail(c, 1158); }
     int orig_x = x, orig_y = y;
     if (cw == INT32_MIN) { cw = 900; ch = 640; }
     if (x == INT32_MIN) { x = 60; y = 60; }
@@ -9230,7 +9229,7 @@ API(GetDlgCtrlID) { Wnd *w = wnd(A(0)); return w ? (u32)w->menu : 0; }
 AW(SetDlgItemText) { u64 t = A(2); Wnd *w = wnd(api_GetDlgItem(c)); if (!w) return 0; send_msg(c, w, 0x0C, 0, t); return 1; }
 AW(GetDlgItemText) { Wnd *w = wnd(api_GetDlgItem(c)); if (!w) return 0; str_cut(W, A(2), U(3), w->text); return str_units(W, w->text) - 1; }
 API(SendDlgItemMessageW) { Wnd *w = wnd(api_GetDlgItem(c)); return w ? send_msg(c, w, U(2), A(3), A(4)) : 0; }
-AW(FindWindow) { char *k = A(0) > 65535 ? str_in(c, W, A(0)) : NULL, *t = str_in(c, W, A(1)); for (int i = 0; i < MAXW; i++) { Wnd *w = g_wnd[i]; if (w && !w->dead && !w->parent && !msg_only(w) && (!k || !strcasecmp(k, w->cls)) && (!t || !strcmp(t, w->text))) return w->h; } return 0; }
+AW(FindWindow) { char *k = A(0) > 65535 ? str_in(c, W, A(0)) : NULL, *t = str_in(c, W, A(1)); for (int i = 0; i < MAXW; i++) { Wnd *w = g_wnd[i]; if (w && !w->dead && !w->parent && !msg_only(w) && (!k || (w->cls && !strcasecmp(k, w->cls))) && (!t || (w->text && !strcmp(t, w->text)))) return w->h; } return 0; }
 API(EnumChildWindows) { Wnd *p = wnd(A(0)); u64 f = A(1), l = A(2); for (int i = 0; i < MAXW; i++) { Wnd *w = g_wnd[i]; if (w && !w->dead && w->parent && w->parent == p && !(u32)PS_CALL(c, f, w->h, l)) return 0; } return 1; }
 API(EnumWindows) { u64 f = A(0), l = A(1); for (int i = 0; i < MAXW; i++) { Wnd *w = g_wnd[i]; if (w && !w->dead && !w->parent && !msg_only(w) && !(u32)PS_CALL(c, f, w->h, l)) return 0; } return 1; }
 API(GetWindowThreadProcessId) { Wnd *w = wnd(A(0)); PUT(u32, 1, getpid()); return w ? w->owner_tid : 0; }

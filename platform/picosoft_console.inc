@@ -143,6 +143,43 @@ API(CharNextExA) {
 }
 
 /* ---- ADVAPI32 file security ---- */
+static u32 posix_bits_mask(mode_t m, int shift) {
+    u32 r = 0x00120080u; /* SYNCHRONIZE | READ_CONTROL | FILE_READ_ATTRIBUTES */
+    if ((m >> shift) & 4) r |= 0x00120089u; /* FILE_GENERIC_READ */
+    if ((m >> shift) & 2) r |= 0x00120116u; /* FILE_GENERIC_WRITE */
+    if ((m >> shift) & 1) r |= 0x001200A0u; /* FILE_GENERIC_EXECUTE */
+    return r;
+}
+static u32 build_posix_dacl(const struct stat *st, u8 *buf, size_t cap) {
+    u8 sids[3][SID_MAX];
+    u32 masks[3] = {
+        posix_bits_mask(st->st_mode, 6),
+        posix_bits_mask(st->st_mode, 3),
+        posix_bits_mask(st->st_mode, 0)
+    };
+    sid_make(sids[0], 22, 2, (u32[]){1, (u32)st->st_uid});
+    sid_make(sids[1], 22, 2, (u32[]){2, (u32)st->st_gid});
+    sid_known("WD", sids[2]);
+    u32 pos = 8;
+    u16 cnt = 0;
+    for (int i = 0; i < 3; i++) {
+        u32 sl = sid_len(sids[i]);
+        u16 az = (u16)(8 + sl);
+        if (pos + az > cap) break;
+        u8 *e = buf + pos;
+        e[0] = 0; e[1] = 0;
+        memcpy(e + 2, &az, 2);
+        memcpy(e + 4, &masks[i], 4);
+        memcpy(e + 8, sids[i], sl);
+        pos += az; cnt++;
+    }
+    memset(buf, 0, 8);
+    buf[0] = 2; /* ACL_REVISION */
+    u16 sz16 = (u16)pos;
+    memcpy(buf + 2, &sz16, 2);
+    memcpy(buf + 4, &cnt, 2);
+    return pos;
+}
 AW(GetFileSecurity) {
     char *p = PATHARG(0);
     u32 what = U(1), cap = U(3);
@@ -150,10 +187,11 @@ AW(GetFileSecurity) {
     if (!p || !A(4)) return fail(c, E_PARAM);
     struct stat st;
     if (lstat(p, &st)) return fail_errno(c);
-    u8 own[SID_MAX], grp[SID_MAX];
+    u8 own[SID_MAX], grp[SID_MAX], dacl[256];
     Sd d = {0};
     if (what & 1) { sid_make(own, 22, 2, (u32[]){1, (u32)st.st_uid}); d.part[0] = own; }
     if (what & 2) { sid_make(grp, 22, 2, (u32[]){2, (u32)st.st_gid}); d.part[1] = grp; }
+    if (what & 4) { build_posix_dacl(&st, dacl, sizeof dacl); d.part[3] = dacl; d.ctl |= SD_DACL; }
     u32 need_sz = sd_size(&d);
     *P(u32, 4) = need_sz;
     if (!buf || cap < need_sz) return fail(c, E_BUF);
@@ -811,3 +849,408 @@ API(Module32FirstW) { return mod32_step(c, true, true); }
 API(Module32NextW) { return mod32_step(c, true, false); }
 API(Module32First) { return mod32_step(c, false, true); }
 API(Module32Next) { return mod32_step(c, false, false); }
+
+/* ---- MSVCRT _filbuf / _flsbuf / _umask / _creat / _mktemp / _spawn / _exec ---- */
+static void sync_guest_file(u64 p, GFile *f) {
+    if (!p) return;
+    u8 *b = (u8 *)p;
+    i32 zero = 0, flag = (f->eof ? 0x10 : 0) | (f->err ? 0x20 : 0), fd = f->fd;
+    memcpy(b + 8, &zero, 4);
+    memcpy(b + 24, &flag, 4);
+    memcpy(b + 28, &fd, 4);
+}
+API(_filbuf) {
+    u64 p = A(0);
+    if (!p) return (u64)(i64)-1;
+    LOCKF(0);
+    int r = f_getc(f);
+    sync_guest_file(p, f);
+    UNLOCKF;
+    return (u64)(i64)r;
+}
+API(_flsbuf) {
+    u8 ch = (u8)U(0);
+    u64 p = A(1);
+    if (!p) return (u64)(i64)-1;
+    GFile *f = gf(p);
+    pthread_mutex_lock(&f->m);
+    int r = f_write(f, &ch, 1) == 1 ? (int)ch : -1;
+    sync_guest_file(p, f);
+    pthread_mutex_unlock(&f->m);
+    return (u64)(i64)r;
+}
+API(_umask) {
+    u32 m = U(0);
+    mode_t pm = (m & 0x80u) ? 0222 : 0;
+    mode_t old = umask(pm);
+    return (old & 0200) ? 0x80u : 0u;
+}
+API(_creat) {
+    const char *w = P(char, 0);
+    if (!w) { set_errno(c, EINVAL); return (u64)(i64)-1; }
+    return (u64)(i64)crt_open(c, w, 1u | 0x100u | 0x200u, U(1)); /* O_WRONLY|O_CREAT|O_TRUNC */
+}
+static bool mktemp_fill(Cpu *c, char *tmpl) {
+    static _Atomic u32 seq = 0;
+    size_t n = strlen(tmpl);
+    if (n < 6 || strcmp(tmpl + n - 6, "XXXXXX")) return false;
+    u32 pid = (u32)getpid() % 100000u;
+    for (u32 k = 0; k < 26; k++) {
+        u32 s = atomic_fetch_add(&seq, 1);
+        char letter = (char)('a' + (s % 26));
+        snprintf(tmpl + n - 6, 7, "%c%05u", letter, pid);
+        char *h = host_path(c, tmpl);
+        struct stat st;
+        if (!h || lstat(h, &st)) return true;
+    }
+    return false;
+}
+API(_mktemp) {
+    char *t = P(char, 0);
+    if (!t || !mktemp_fill(c, t)) { set_errno(c, EINVAL); return 0; }
+    return (u64)t;
+}
+API(_mktemp_s) {
+    char *t = P(char, 0);
+    size_t sz = (size_t)A(1);
+    if (!t || !sz || strnlen(t, sz) >= sz || !mktemp_fill(c, t)) { set_errno(c, EINVAL); return 22; }
+    return 0;
+}
+
+static char *join_win_argv(char *const *argv) {
+    size_t cap = 256, len = 0;
+    char *out = need(malloc(cap));
+    out[0] = 0;
+    for (int i = 0; argv && argv[i]; i++) {
+        const char *a = argv[i];
+        bool q = !*a || strpbrk(a, " \t\"") != NULL;
+        size_t need_len = len + strlen(a) * 2 + 6;
+        if (need_len > cap) { while (cap < need_len) cap *= 2; out = need(realloc(out, cap)); }
+        if (i) out[len++] = ' ';
+        if (q) out[len++] = '"';
+        for (const char *p = a; *p; p++) {
+            if (*p == '\\') {
+                size_t bs = 0;
+                while (p[bs] == '\\') bs++;
+                if (p[bs] == '"' || (q && !p[bs])) { for (size_t k = 0; k < bs * 2; k++) out[len++] = '\\'; }
+                else { for (size_t k = 0; k < bs; k++) out[len++] = '\\'; }
+                p += bs - 1;
+            } else if (*p == '"') {
+                out[len++] = '\\'; out[len++] = '"';
+            } else {
+                out[len++] = *p;
+            }
+        }
+        if (q) out[len++] = '"';
+        out[len] = 0;
+    }
+    return out;
+}
+static i64 crt_spawn(Cpu *c, int mode, const char *cmdname, char *const *argv, char *const *envp, bool search_path) {
+    if (!cmdname || !*cmdname || !argv) { set_errno(c, EINVAL); return -1; }
+    flush_all();
+    char *exe = NULL;
+    if (search_path) exe = exe_search(c, cmdname);
+    else {
+        struct stat st;
+        char *h = host_path(c, cmdname);
+        if (h && !stat(h, &st) && S_ISREG(st.st_mode)) exe = strdup(h);
+        else {
+            char *t = need(malloc(strlen(cmdname) + 8));
+            sprintf(t, "%s.exe", cmdname);
+            h = host_path(c, t);
+            free(t);
+            if (h && !stat(h, &st) && S_ISREG(st.st_mode)) exe = strdup(h);
+        }
+    }
+    if (!exe) { set_errno(c, ENOENT); return -1; }
+    char *cmdline = join_win_argv(argv);
+    int fds[3] = {host_fd(0), host_fd(1), host_fd(2)};
+    char **ev = NULL;
+    if (envp) {
+        int n = 0;
+        while (envp[n]) n++;
+        ev = need(calloc((size_t)n + 1, sizeof *ev));
+        for (int i = 0; i < n; i++) ev[i] = envp[i];
+    }
+    size_t cf_cap = 4096, cf_pos = 0;
+    char *cf_env = need(malloc(cf_cap));
+    cf_pos = (size_t)snprintf(cf_env, cf_cap, "PICOSOFT_CRT_FDS=");
+    pthread_mutex_lock(&g_lock);
+    for (int i = 3; i < 2048; i++) {
+        if (!g_fd[i].used) continue;
+        Obj *fo = h_raw(g_fd[i].h);
+        if (!fo || !fo->inherit) continue;
+        u32 flb = 1u | (g_fd[i].text ? 0x80u : 0u) | (g_fd[i].append ? 0x20u : 0u);
+        if (cf_pos + 40 > cf_cap) { cf_cap *= 2; cf_env = need(realloc(cf_env, cf_cap)); }
+        cf_pos += (size_t)snprintf(cf_env + cf_pos, cf_cap - cf_pos, "%s%d:%llx:%x", cf_pos > 17 ? "," : "", i, (unsigned long long)g_fd[i].h, flb);
+    }
+    pthread_mutex_unlock(&g_lock);
+    if (cf_pos == 17) { free(cf_env); cf_env = NULL; }
+    tls_spawn_inherit = true;
+    tls_crt_fds = cf_env;
+    Obj *o = spawn(c, exe, cmdline, ev, NULL, fds, NULL);
+    tls_spawn_inherit = false;
+    tls_crt_fds = NULL;
+    free(cf_env);
+    free(exe); free(cmdline); free(ev);
+    if (!o) { set_errno(c, ENOENT); return -1; }
+    if (mode == 1 || mode == 3) { /* _P_NOWAIT / _P_NOWAITO */
+        return (i64)h_add(o);
+    }
+    /* _P_WAIT (0) or _P_OVERLAY (2) */
+    pthread_mutex_lock(&g_lock);
+    while (!o->signaled) pthread_cond_wait(&g_cond, &g_lock);
+    u32 code = o->exit;
+    pthread_mutex_unlock(&g_lock);
+    obj_drop(o);
+    if (mode == 2) ps_exit(code);
+    return (i64)(i32)code;
+}
+API(_spawnve) { return (u64)crt_spawn(c, I(0), P(char, 1), P(char *, 2), P(char *, 3), false); }
+API(_spawnv) { return (u64)crt_spawn(c, I(0), P(char, 1), P(char *, 2), NULL, false); }
+API(_spawnvp) { return (u64)crt_spawn(c, I(0), P(char, 1), P(char *, 2), NULL, true); }
+API(_spawnvpe) { return (u64)crt_spawn(c, I(0), P(char, 1), P(char *, 2), P(char *, 3), true); }
+static u64 crt_execl(Cpu *c, bool search_path) {
+    const char *path = P(char, 0);
+    char *argv[64];
+    int n = 0;
+    while (n < 63) {
+        char *a = (char *)A(n + 1);
+        argv[n] = a;
+        if (!a) break;
+        n++;
+    }
+    argv[63] = NULL;
+    return (u64)crt_spawn(c, 2, path, argv, NULL, search_path);
+}
+API(_execl) { return crt_execl(c, false); }
+API(_execlp) { return crt_execl(c, true); }
+ALIAS(execl, _execl) ALIAS(execlp, _execlp)
+API(_execv) { return (u64)crt_spawn(c, 2, P(char, 0), P(char *, 1), NULL, false); }
+API(_execvp) { return (u64)crt_spawn(c, 2, P(char, 0), P(char *, 1), NULL, true); }
+API(_execve) { return (u64)crt_spawn(c, 2, P(char, 0), P(char *, 1), P(char *, 2), false); }
+API(_execvpe) { return (u64)crt_spawn(c, 2, P(char, 0), P(char *, 1), P(char *, 2), true); }
+
+/* ---- Process32First / Process32Next (ANSI) ---- */
+static u64 proc32_fill_a(u8 *p, u32 pid, u32 ppid, const char *name) {
+    u32 sz = *(u32 *)p;
+    if (sz < 304) return 0;
+    memset(p + 4, 0, sz - 4);
+    u32 n = 1;
+    memcpy(p + 8, &pid, 4);
+    memcpy(p + 28, &n, 4);
+    memcpy(p + 32, &ppid, 4);
+    str_cut(false, (u64)(p + 44), 260, name);
+    return 1;
+}
+API(Process32First) {
+    HOBJ sn = h_get(c, A(0), T_SNAP);
+    u8 *p = P(u8, 1);
+    if (!sn) return 0;
+    if (!p || *(u32 *)p < 304) return fail(c, E_PARAM);
+    sn->count = 1;
+    return proc32_fill_a(p, (u32)getpid(), (u32)getppid(), ps_exe ? ps_exe->name : "program.exe");
+}
+API(Process32Next) {
+    HOBJ sn = h_get(c, A(0), T_SNAP);
+    u8 *p = P(u8, 1);
+    if (!sn) return 0;
+    if (!p || *(u32 *)p < 304) return fail(c, E_PARAM);
+    pthread_mutex_lock(&g_lock);
+    int idx = sn->count - 1, cur = 0;
+    u32 pid = 0;
+    for (Obj *k = g_children; k; k = k->next) {
+        if (k->signaled) continue;
+        if (cur == idx) { pid = (u32)k->pid; break; }
+        cur++;
+    }
+    pthread_mutex_unlock(&g_lock);
+    if (!pid) return fail(c, E_NOMORE);
+    sn->count++;
+    return proc32_fill_a(p, pid, (u32)getpid(), "child.exe");
+}
+
+/* ---- Misc file/console/volume APIs ---- */
+AW(GetCompressedFileSize) {
+    char *p = PATHARG(0);
+    struct stat st;
+    if (!p || stat(p, &st)) { fail_errno(c); return 0xFFFFFFFFu; }
+    PUT(u32, 1, (u32)((u64)st.st_size >> 32));
+    set_err(c, 0);
+    return (u32)st.st_size;
+}
+static char g_console_title[256] = "PicoSoft";
+AW(GetConsoleTitle) { return str_out(W, A(0), U(1), g_console_title); }
+AW(SetConsoleTitle) { const char *s = str_in(c, W, A(0)); if (s) snprintf(g_console_title, sizeof g_console_title, "%s", s); return 1; }
+AW(FillConsoleOutputCharacter) { PUT(u32, 4, U(2)); return 1; }
+API(FillConsoleOutputAttribute) { PUT(u32, 4, U(2)); return 1; }
+API(SetConsoleScreenBufferSize) { return 1; }
+API(SetConsoleActiveScreenBuffer) { return 1; }
+API(CreateConsoleScreenBuffer) { int fd = dup(1); return fd < 0 ? ~0ull : file_obj(fd, NULL); }
+AW(PeekConsoleInput) { PUT(u32, 3, 0); return 1; }
+API(ReadConsoleInputA) {
+    HOBJ o = h_get(c, A(0), T_FILE);
+    u8 *out = P(u8, 1);
+    u32 max_ev = U(2);
+    if (!o || !out || !max_ev) return fail(c, o ? E_PARAM : E_HANDLE);
+    u8 ch = 0;
+    ssize_t k = read(o->fd, &ch, 1);
+    if (k <= 0) { PUT(u32, 3, 0); return 1; }
+    memset(out, 0, 20);
+    u16 et = 1, rc = 1;
+    u32 kd = 1;
+    memcpy(out, &et, 2); memcpy(out + 4, &kd, 4); memcpy(out + 8, &rc, 2);
+    out[14] = ch;
+    PUT(u32, 3, 1);
+    return 1;
+}
+API(GetCurrentConsoleFontEx) {
+    u8 *p = P(u8, 2);
+    if (!p || *(u32 *)p < 84) return fail(c, E_PARAM);
+    u32 sz = *(u32 *)p;
+    memset(p + 4, 0, sz - 4);
+    u16 w = 8, h = 16;
+    u32 fam = 0x36, wt = 400;
+    memcpy(p + 8, &w, 2); memcpy(p + 10, &h, 2);
+    memcpy(p + 12, &fam, 4); memcpy(p + 16, &wt, 4);
+    str_cut(true, (u64)(p + 20), 32, "Consolas");
+    return 1;
+}
+AW(FindFirstVolume) {
+    Obj *o = obj_new(T_FIND);
+    o->count = 1;
+    str_cut(W, A(0), U(1), "\\\\?\\Volume{00000000-0000-0000-0000-000000000001}\\");
+    return h_add(o);
+}
+AW(FindNextVolume) {
+    HOBJ o = h_get(c, A(0), T_FIND);
+    if (!o) return 0;
+    if (o->count == 1) {
+        o->count = 2;
+        str_cut(W, A(1), U(2), "\\\\?\\Volume{00000000-0000-0000-0000-000000000002}\\");
+        return 1;
+    }
+    return fail(c, E_NOMORE);
+}
+API(FindVolumeClose) { return h_close(A(0)) ? 1 : fail(c, E_HANDLE); }
+AW(GetVolumeNameForVolumeMountPoint) {
+    const char *mp = str_in(c, W, A(0));
+    if (!mp || !A(1)) return fail(c, E_PARAM);
+    const char *v = (mp[0] == 'Z' || mp[0] == 'z')
+        ? "\\\\?\\Volume{00000000-0000-0000-0000-000000000002}\\"
+        : "\\\\?\\Volume{00000000-0000-0000-0000-000000000001}\\";
+    if (str_units(W, v) > U(2)) return fail(c, E_BUF);
+    str_out(W, A(1), U(2), v);
+    return 1;
+}
+AW(GetVolumePathNamesForVolumeName) {
+    const char *vn = str_in(c, W, A(0));
+    if (!vn || !A(3)) return fail(c, E_PARAM);
+    const char *mp = strstr(vn, "000000000002") ? "Z:\\" : "C:\\";
+    u32 n = str_units(W, mp) + 1; /* double-NUL */
+    *P(u32, 3) = n;
+    if (!A(1) || U(2) < n) return fail(c, E_MORE);
+    str_out(W, A(1), U(2), mp);
+    if (W) P(u16, 1)[n - 1] = 0; else P(u8, 1)[n - 1] = 0;
+    return 1;
+}
+
+/* ---- ADVAPI32 DuplicateToken / AccessCheck / SetTokenInformation ---- */
+API(DuplicateToken) {
+    HOBJ o = h_get(c, A(0), T_TOKEN);
+    if (!o) return 0;
+    if (U(1) > 3 || !A(2)) return fail(c, E_PARAM);
+    *P(u64, 2) = token_open((u32)o->max);
+    return 1;
+}
+API(DuplicateTokenEx) {
+    HOBJ o = h_get(c, A(0), T_TOKEN);
+    if (!o) return 0;
+    if (U(3) > 3 || !A(5)) return fail(c, E_PARAM);
+    u32 acc = U(1) ? U(1) : (u32)o->max;
+    *P(u64, 5) = token_open(acc);
+    return 1;
+}
+API(SetTokenInformation) {
+    HOBJ o = h_get(c, A(0), T_TOKEN);
+    if (!o) return 0;
+    return fail(c, E_UNSUP);
+}
+static bool sid_matches_token(const u8 *sid) {
+    u8 user[SID_MAX], grps[4][SID_MAX];
+    sid_user(user);
+    u32 sl = sid_len(sid);
+    if (sl == sid_len(user) && !memcmp(sid, user, sl)) return true;
+    u32 n = token_groups(grps);
+    for (u32 i = 0; i < n; i++) {
+        if (sl == sid_len(grps[i]) && !memcmp(sid, grps[i], sl)) return true;
+    }
+    return false;
+}
+API(AccessCheck) {
+    Sd d;
+    if (!sd_open(P(u8, 0), &d)) return fail(c, E_BADSD);
+    if (!token_ok(c, A(1), 8)) return 0;
+    u32 desired = U(2);
+    const u32 *gm = P(u32, 3);
+    u32 *priv_len = P(u32, 5), *granted = P(u32, 6), *status = P(u32, 7);
+    if (!gm || !priv_len || !granted || !status) return fail(c, E_PARAM);
+    u32 req = desired & 0x0FFFFFFFu;
+    if (desired & 0x80000000u) req |= gm[0];
+    if (desired & 0x40000000u) req |= gm[1];
+    if (desired & 0x20000000u) req |= gm[2];
+    if (desired & 0x10000000u) req |= gm[3];
+    u32 allow = 0, deny = 0;
+    if (!(d.ctl & SD_DACL) || !d.part[3]) {
+        allow = req;
+    } else {
+        const u8 *acl = d.part[3];
+        u16 cnt = 0, acl_sz = 0;
+        memcpy(&acl_sz, acl + 2, 2);
+        memcpy(&cnt, acl + 4, 2);
+        u32 off = 8;
+        for (u16 i = 0; i < cnt && off + 8 <= acl_sz; i++) {
+            u8 type = acl[off];
+            u16 az = 0;
+            u32 mask = 0;
+            memcpy(&az, acl + off + 2, 2);
+            memcpy(&mask, acl + off + 4, 4);
+            if (az < 8 || off + az > acl_sz) break;
+            if (sid_ok(acl + off + 8) && sid_matches_token(acl + off + 8)) {
+                if (type == 0) allow |= (mask & ~deny);
+                else if (type == 1) deny |= mask;
+            }
+            off += az;
+        }
+    }
+    if (desired & 0x02000000u) { /* MAXIMUM_ALLOWED */
+        *granted = allow;
+        *status = allow ? 1 : 0;
+    } else {
+        bool ok = (req & allow) == req;
+        *granted = ok ? req : 0;
+        *status = ok ? 1 : 0;
+    }
+    *priv_len = 0;
+    if (!*status) set_err(c, E_ACCESS);
+    return 1;
+}
+
+static char *crt_fds_env_build(void) {
+    size_t cap = 4096, pos = 0;
+    char *env = need(malloc(cap));
+    pos = (size_t)snprintf(env, cap, "PICOSOFT_CRT_FDS=");
+    pthread_mutex_lock(&g_lock);
+    for (int i = 3; i < 2048; i++) {
+        if (!g_fd[i].used) continue;
+        Obj *fo = h_raw(g_fd[i].h);
+        if (!fo || !fo->inherit) continue;
+        u32 flb = 1u | (g_fd[i].text ? 0x80u : 0u) | (g_fd[i].append ? 0x20u : 0u);
+        if (pos + 40 > cap) { cap *= 2; env = need(realloc(env, cap)); }
+        pos += (size_t)snprintf(env + pos, cap - pos, "%s%d:%llx:%x", pos > 17 ? "," : "", i, (unsigned long long)g_fd[i].h, flb);
+    }
+    pthread_mutex_unlock(&g_lock);
+    if (pos == 17) { free(env); return NULL; }
+    return env;
+}

@@ -1,0 +1,65 @@
+# PicoSoft compatibility audit disposition
+
+Unreleased. **16 fixed, 33 left.** Each numbered row tracks one finding or related group from the full audit, including earlier fixes. **Left** includes partial work and unverified claims; it does not mean no progress. Counts are groups, not APIs. Roadmap and performance recommendations refer back to the same rows rather than counting a finding twice.
+
+## CPU, faults and loader
+
+01. Fixed — CPU identification: no MMX, leaf 7 respects subleaf, logical CPU count and feature queries corrected. Incomplete AVX families stay hidden.
+02. Fixed — split atomic and decoder cache locks released on fault.
+03. Left — invalid pointers inside arbitrary API locks: comprehensive fault-safe marshalling/cleanup still needed.
+04. Fixed — UWOP_EPILOG slot length and dynamic x64 function tables.
+05. Left — x64 fault inside epilogue: prologue reversal is not epilogue emulation.
+06. Fixed — guest mapping trims use actual host pages; linked jumps and compiled loops check generation.
+07. Left — 15-byte and page checks added; exact executable section boundaries and cross-page decode faults need more work.
+08. Fixed — LOCK CMP, operand-size MOVSXD, address-size LOOP/JECXZ, signed divide overflow and REX.W string lengths.
+09. Left — address-size string operations and nested ENTER still unsupported.
+10. Left — MXCSR host rounding isolation and FTZ/DAZ are incomplete; x87 arithmetic uses doubles, not extended precision. FIST16 fixed, save/restore and packed BCD incomplete.
+11. Fixed — stack guard rearm on context restore, shared-page serialization, synchronized VEH snapshots, partial CPU allocations and extended TLS cleanup.
+12. Left — Intel macOS write-fault bit unverified; supported Mac target is ARM64. VEH still has a finite 256-entry limit.
+13. Left — ARM64 x18 patching now follows reachable code from entry, symbols, exports and .pdata and skips branched-over literals; published patch tables are immutable. Indirect-only code, stripped binaries, dual-use data, missing addressing modes and trap cost still need a non-rewriting solution.
+14. Fixed — ARM64 ExitThread tested with a worker returning a distinct exit code; DLL static TLS propagated to live threads; builtin ordinals, forwarded export depth and builtin architecture headers corrected.
+15. Left — native signal dispatch still calls handlers on the alternate stack; full PSR, FP/NEON restoration and reentrancy unresolved.
+16. Left — up to 16 integer callback arguments and 32 inbound slots, but no general HFA, q-register, x8 aggregate-return or ARM64EC bridge.
+17. Left — FreeLibrary retains images for outstanding pointers; true unload and detach need lifetime tracking. PEB/LDR paths improved, exact parameters and PE32 lists incomplete.
+18. Left — ARM64 page-phase selection works for separable relocatable layouts. Other mixed pages still refused to preserve W^X. Jump buffers, common unwind recipes and vectored raises tested, not general prologue/epilogue unwinding, context restoration or C++ exceptions.
+19. Left — PE32 supports a tested i686 subset, FS/TEB, minimal PEB, static TLS, stdcall/cdecl, VEH and basic SEH chain, SysWOW64 and HKLM Software view selection. No complete pointer/structure marshalling, callbacks, fastcall/thiscall, virtual memory or installer support.
+20. Left — BMI, RDRAND, PCLMUL, host AES rounds, VEX arithmetic, FMA and half conversion vectors tested. AVX/AVX2 coverage, extended state, floating exceptions, MMX, SHA and RDSEED incomplete.
+21. Fixed — shared decoded pool and per-thread small lookup table, generation-aware linked branches and compare/test fusion.
+22. Left — ARM64 baseline compiles hot self-linked register loops only. Other blocks, x86-64 hosts, decoded Op compaction and broader flag elimination remain interpreter work. Code changes require invalidation like FlushInstructionCache.
+
+## Core, I/O and runtime
+
+23. Fixed — h_get retains references; duplicate-close, mapping FD/truncation, completion port and final wait reference cleanup addressed.
+24. Left — stream mutex attributes destroyed and stream locks reused in a bounded table; private HeapDestroy remains a stub without per-heap ownership.
+25. Left — wide getenv cache and owned path/query strings reduce temporary lifetime hazards; 32-slot temporary ring still requires a full lifetime review including environment expansion, temporary paths, search, format and version results.
+26. Fixed — macOS copy no longer unlinks before validating; IsWow64Process writes its output.
+27. Left — region locking, executable protection and decommit bounds improved; per-page state and sub-host-page protection still inexact.
+28. Left — job references, kill-on-close and membership implemented; job termination still traverses children under lock. No nested accounting.
+29. Fixed — affinity shift bounds, dynamic timezone initialization, TLS reuse and TLS/FLS bitmap locking.
+30. Left — suspended process startup and primary-thread waiting improved; full inherited handles, launch option forwarding, APCs, alternate users and ConPTY need more work.
+31. Fixed — socket readiness filtered by direction, completion associations synchronized, timed overlapped result waiting, SO_LINGER and larger select sets handled.
+32. Left — scatter receive still limited by the 16-iovec batch; needs multi-buffer datagram tests.
+33. Fixed — named message/byte pipes, NOWAIT and named sections, regular file and anonymous pipe overlapped event/IOCP completion and cancellation paths. Legacy MinGW stream locks now have guest storage separate from host state.
+34. Left — kqueue or epoll/pidfd child reaping, blocking poll for sockets/pipes, and single shared event/semaphore parking implemented. Wait-all, mixed shared objects, abandoned mutexes and GUI message waits still use timed rechecks. Disk cancellation cannot undo a submitted write; CancelIo lacks issuing-thread filtering.
+35. Fixed — text CR lookahead, scanf count widths, ANSI version values and standalone version-resource reads without module loading.
+36. Left — scanf floating suffix pushback and edge cases need broader differential tests.
+37. Fixed — UTF-16 WinHTTP URL offsets and status-callback synchronization.
+38. Left — HTTP/1.1 client only; other versions, chunked upload, complete request/date queries, pooled connections/workers, proxies, auth, cookies, WebSockets, client certificates and WinINet remain incomplete.
+39. Left — host ROOT enumeration and verification, client Schannel and additional BCrypt operations implemented; no personal-key import, server TLS, complete asymmetric crypto, KDFs or DPAPI.
+40. Left — HKCR overlay, expandable values and deferred saves implemented; no registry notifications, complete corruption recovery, transactional concurrent writer merge or WAL.
+
+## Desktop, shell and distribution
+
+41. Left — GDI synchronization, SaveDC/RestoreDC, viewport offsets and rounded rectangles improved; concurrent object lifetime, hatch styles, mirroring and DIB formats remain incomplete.
+42. Left — macOS clipboard bridging, modifier/middle mouse/wheel handling, window styles, nil-safe alerts and autorelease pools improved; live event loop and clipboard lifetime not tested under headless-only constraints.
+43. Left — classic open/save and COM file pickers and in-process activation implemented. No general color/font dialogs, Linux portal, custom hooks or out-of-process COM.
+44. Left — partial shell, OLE, controls, helper APIs and software graphics only. No complete automation/storage, rich editing, accessibility, printing, setup, DPI/monitor support, GDI+, live Linux desktop/fonts/clipboard, audio, accelerated graphics or GPU APIs.
+45. Fixed — Linux aarch64 asset lookup, redirection token handling and recursive command switches.
+46. Left — pipes, blocks, loops, delayed expansion and branch forms improved. Full case-insensitive substitution, tab/quoting semantics, advanced for modes, comparisons, input and wildcard parity need more tests.
+47. Left — extended DOS headers, case-insensitive Unix executable search, header and zero-fill RVAs and nested version record bounds require CLI/inspector changes.
+48. Left — MSI database, cabinet extraction, custom actions, services and driver environment require new subsystems; no general installer compatibility.
+49. Left — host frameworks and dynamic libraries keep the binary small; startup export prehash and further cache optimization deferred pending representative measurements.
+
+### Roadmap cross-reference
+
+Tier 0: 01–17, 23–38, 41–42, 45–47. Tier 1: 13–21, 28–34, 38–44, 46. Tier 2: 19–22, 41–44. Tier 3: 44, 48. Performance: 13, 21–22, 34–35, 38, 40, 49.

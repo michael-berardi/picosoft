@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Add experimental PE32/i686 execution with translated addresses, FS, a subset of stdcall/cdecl imports, registry views and exception handling.
+- Add BMI, host AES rounds, carryless multiplication, random words and selected VEX instructions. Keep unsupported feature sets out of CPU detection.
+- Share decoded code across threads and translate hot register-only x86-64 loops on ARM64. Add ARM64 jump buffers, page layout selection, bounded x18 discovery and partial unwind support.
+- Reap child processes through host notifications and support overlapped regular files and anonymous pipes. Separate legacy CRT locks from host stream data.
+- Add host trust stores, client Schannel, BCrypt operations, classic and COM file dialogs, in-process COM activation, message pipes, shared sections, job controls and batch improvements.
+- See [audit status](docs/PICOSOFT-STATUS.md) for remaining limitations.
+
 ## 0.1.2 (2026-12-26)
 
 - Hand arguments between Windows processes over local named pipes. Share mutexes, events and semaphores in one bottle.

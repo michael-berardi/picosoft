@@ -33,6 +33,7 @@ const HELP: &str = "PicoSoft runs Windows programs on macOS and Linux.
       --bottle <name>        use this bottle (default: default)
       --backend <which>      auto, native or linack (default: auto)
       --gui | --headless     show windows, or draw them in memory only
+      --mute-audio           request silent execution (currently always silent)
       --screenshot <file>    save the program's window as a PNG file
       --timeout <ms>         stop the program after this time, with exit code 124
       --cwd <folder>         start in this folder
@@ -88,6 +89,7 @@ fn parse_run(args: &[String]) -> Result<Run, String> {
         match a.as_str() {
             "--gui" => { r.gui = true; continue; }
             "--headless" => { r.headless = true; continue; }
+            "--mute-audio" => { continue; } // No audio backend.
             "--lf" => { r.lf = true; continue; }
             "--search" => { r.search = true; continue; }
             "--bottle" | "--bottle-path" | "--backend" | "--cmdline" | "--screenshot" | "--timeout" | "--cwd" | "-e" | "--env" => {}
@@ -252,7 +254,7 @@ fn test(args: &[String]) -> Result<i32, String> {
     let mut failed: usize = 0;
     for f in &files {
         let started = std::time::Instant::now();
-        let o = match Command::new(me.as_str()).args(["run", "--headless", "--lf", "--timeout", timeout.as_str(), f.as_str()]).stdin(Stdio::null()).output() { Ok(o) => o, Err(e) => { return Err(format!("cannot start {}: {}", me, e)); } };
+        let o = match Command::new(me.as_str()).args(["run", "--headless", "--mute-audio", "--lf", "--timeout", timeout.as_str(), f.as_str()]).stdin(Stdio::null()).output() { Ok(o) => o, Err(e) => { return Err(format!("cannot start {}: {}", me, e)); } };
         let ms = started.elapsed().as_millis() as u64;
         let code = o.status.code().unwrap_or(-1);
         let out = String::from_utf8_lossy(&o.stdout).to_string();
@@ -425,7 +427,7 @@ fn main() {
 #[test]
 fn run_options() {
     let v = |s: &str| s.split(' ').map(|x| x.to_string()).collect::<Vec<String>>();
-    let r = parse_run(&v("--bottle b -e A=1 --timeout 50 app.exe --gui x")).unwrap();
+    let r = parse_run(&v("--mute-audio --bottle b -e A=1 --timeout 50 app.exe --gui x")).unwrap();
     assert_eq!(r.exe, "app.exe".to_string());
     assert_eq!(r.args.join(" "), "--gui x".to_string());
     assert!(!r.gui && r.timeout == 50 && r.bottle == "b");

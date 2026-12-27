@@ -104,6 +104,10 @@ static void heap(void) {
 }
 #endif
 int main(void) {
+    char same[8] = "app";
+    char *(*volatile copy)(char *, const char *, size_t) = strncpy;
+    same[5] = 1;
+    CHECK(copy(same, same, 7) == same && !strcmp(same,"app") && !same[5]);
     rounding();
     math();
     text();

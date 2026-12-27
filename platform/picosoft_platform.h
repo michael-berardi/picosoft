@@ -61,6 +61,7 @@ typedef struct Cpu {
     X87 st[8];
     u8 top, ftag;
     u64 *args32;
+    u32 pop32; /* stdcall cleanup for internal PE32 methods */
     bool multi, native;     /* native: ARM64 guest code runs directly */
     u64 rip;
     const struct Op *volatile cur;
@@ -188,6 +189,9 @@ int ps_win32_init(void);
 _Noreturn void ps_exit(u32 code);
 _Noreturn void ps_fatal(u32 code, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 u64 ps_code_end(u64 addr);
+void ps_std_handles(void *dest);
+bool ps_drain_apcs(Cpu *c);
+bool ps_grow_stack(Cpu *c, u64 addr);
 bool ps_check_guard(u64 addr);
 void ps_api_table(const ApiDef **begin, const ApiDef **end);
 bool ps_dll_path(const char *name, char *out, size_t n);

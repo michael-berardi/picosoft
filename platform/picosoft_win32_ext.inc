@@ -1499,6 +1499,29 @@ API(ClearCommBreak) { return fail(c, E_HANDLE); }
 
 /* LSA (advapi32.dll) */
 API(LsaOpenPolicy) { PUT(u64, 3, 0x08000001u); return 0; }
+API(LsaQueryInformationPolicy) {
+    if (A(0) != 0x08000001u) return 0xc0000008u;
+    if (!A(2)) return 0xc000000du;
+    *P(u64, 2) = 0;
+    if (U(1) != 3 && U(1) != 5 && U(1) != 12) return 0xc0000003u;
+    /* Standalone machine: no DNS domain, no primary domain SID. */
+    u8 *info = calloc(1, 80 + 24 + SID_MAX);
+    if (!info) return 0xc0000017u;
+    bool account = U(1) == 5;
+    u16 *name = (u16 *)(info + 80);
+    u16 bytes = 2 * str_out(true, (u64)name, 12, account ? "PICOSOFT" : "WORKGROUP");
+    memcpy(info, &bytes, 2); bytes += 2;
+    memcpy(info + 2, &bytes, 2);
+    memcpy(info + 8, &name, 8);
+    if (account) {
+        u8 *sid = info + 104;
+        sid_make(sid, 22, 1, (u32[]){1});
+        memcpy(info + 16, &sid, 8);
+    }
+    *P(u64, 2) = (u64)info;
+    return 0;
+}
+API(LsaFreeMemory) { free(P(void, 0)); return 0; }
 API(LsaAddAccountRights) { return 0xC0000022u; } /* STATUS_ACCESS_DENIED */
 API(LsaClose) { return 0; }
 API(LookupAccountNameW) { return fail(c, 1332); } /* ERROR_NONE_MAPPED */

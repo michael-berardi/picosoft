@@ -95,7 +95,7 @@ static int floating(void) {
 }
 
 static int heaps(void) {
-    HANDLE a = HeapCreate(0, 0, 0), b = HeapCreate(0, 0, 0);
+    HANDLE a = HeapCreate(HEAP_NO_SERIALIZE | HEAP_GENERATE_EXCEPTIONS, 0x1000, 0x8000), b = HeapCreate(0, 0, 0);
     if (!a || !b || a == b) return 16;
     BYTE *v = HeapAlloc(a, HEAP_ZERO_MEMORY, 5);
     if (!v || v[4] || HeapFree(b,0,v) || HeapValidate(b,0,v) || HeapSize(b,0,v) != (SIZE_T)-1) return 17;

@@ -24,7 +24,20 @@ int WINAPI WinMain(HINSTANCE h, HINSTANCE prev, LPSTR args, int show) {
     DWORD_PTR data = 0;
     if (!SetWindowSubclass(window, sub, 42, 123) || !GetWindowSubclass(window, sub, 42, &data) || data != 123) return 4;
     if (SendMessageW(window, WM_USER, 0, 0) != 123 || !RemoveWindowSubclass(window, sub, 42)) return 5;
-    if (!DestroyWindow(window)) return 6;
+    WCHAR title[16];
+    if (!SendMessageW(window, WM_SETTEXT, 0, (LPARAM)L"new title") ||
+        SendMessageW(window, WM_GETTEXT, 16, (LPARAM)title) != 9 || wcscmp(title,L"new title")) return 10;
+    HWND tab = CreateWindowExW(0, WC_TABCONTROLW, L"", WS_CHILD, 0,0,96,32, window,NULL,h,NULL);
+    struct { TCITEMW item; DWORD guard[3]; } x = {
+        {.mask=TCIF_TEXT|TCIF_PARAM|TCIF_IMAGE, .pszText=L"doc", .iImage=3, .lParam=(LPARAM)&x}, {1,2,3}
+    };
+    if (!tab || !SetWindowSubclass(tab, sub, 42, 1) || SendMessageW(tab,TCM_INSERTITEMW,0,(LPARAM)&x)) return 11;
+    x.item.pszText=title; x.item.cchTextMax=16; x.item.lParam=0; x.item.iImage=0;
+    if (!SendMessageW(tab,TCM_GETITEMW,0,(LPARAM)&x) || wcscmp(title,L"doc") || x.item.iImage!=3 ||
+        x.item.lParam!=(LPARAM)&x || x.guard[0]!=1 || x.guard[1]!=2 || x.guard[2]!=3) return 12;
+    HIMAGELIST images = ImageList_Create(16,16,ILC_COLOR32,1,1);
+    if (!images || ImageList_GetImageCount(images)!=0 || !ImageList_Destroy(images)) return 13;
+    if (!DestroyWindow(window) || !UnregisterClassW((LPCWSTR)(ULONG_PTR)atom, h)) return 6;
     HMENU menu = CreatePopupMenu();
     MENUITEMINFOW mi = {.cbSize = sizeof mi, .fMask = MIIM_ID | MIIM_STRING, .wID = 11, .dwTypeData = L"test"};
     if (!menu || !InsertMenuItemW(menu, 0, TRUE, &mi)) return 7;

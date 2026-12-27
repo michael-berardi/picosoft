@@ -14,16 +14,19 @@ static DWORD WINAPI answer(void *multi) {
 }
 static void ask(int multi) { CloseHandle(CreateThread(NULL,0,answer,(void *)(INT_PTR)multi,0,NULL)); }
 int main(void) {
-    WCHAR file[1024]=L"report", dir[512];
+    WCHAR dir[512];
     GetCurrentDirectoryW(512,dir);
     HANDLE f=CreateFileW(L"one.txt",GENERIC_WRITE,0,NULL,CREATE_ALWAYS,0,NULL); CHECK(f!=INVALID_HANDLE_VALUE); CloseHandle(f);
     f=CreateFileW(L"two.txt",GENERIC_WRITE,0,NULL,CREATE_ALWAYS,0,NULL); CHECK(f!=INVALID_HANDLE_VALUE); CloseHandle(f);
+#ifdef _WIN64
+    WCHAR file[1024]=L"report";
     OPENFILENAMEW o={.lStructSize=sizeof o,.lpstrFile=file,.nMaxFile=1024,.lpstrTitle=L"Pick file",.lpstrInitialDir=dir,
         .lpstrDefExt=L"txt",.lpstrFilter=L"Text\0*.txt\0",.Flags=OFN_EXPLORER|OFN_NOCHANGEDIR};
     ask(0); CHECK(GetSaveFileNameW(&o) && !wcscmp(file+o.nFileOffset,L"report.txt"));
     *file=0; o.Flags|=OFN_ALLOWMULTISELECT|OFN_FILEMUSTEXIST;
     ask(1); CHECK(GetOpenFileNameW(&o) && !wcscmp(file,dir));
     CHECK(!memcmp(file+o.nFileOffset,L"one.txt\0two.txt\0",sizeof L"one.txt\0two.txt\0"));
+#endif
     CHECK(SUCCEEDED(CoInitialize(NULL)));
     IShellItem *folder=NULL,*item=NULL; IFileOpenDialog *open=NULL; IFileSaveDialog *save=NULL;
     CHECK(!SHCreateItemFromParsingName(dir,NULL,&IID_IShellItem,(void **)&folder));

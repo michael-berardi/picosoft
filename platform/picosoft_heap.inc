@@ -5,6 +5,7 @@ typedef struct HeapBlock { struct HeapBlock *next; void *ptr; u64 size; } HeapBl
 typedef struct Heap {
     struct Heap *next;
     u64 id, limit, used;
+    bool exceptions;
     HeapBlock *blocks;
 } Heap;
 static Heap *heaps;
@@ -16,10 +17,11 @@ static Heap **heap_slot(u64 id) {
     return p;
 }
 API(HeapCreate) {
-    if (U(0) & ~1u) return fail(c, E_UNSUP);
+    if (U(0) & ~5u) return fail(c, E_UNSUP);
     if (A(2) && (A(1) > A(2) || A(2) > (1ull<<46))) return fail(c, E_PARAM);
     Heap *h = calloc(1,sizeof *h);
     if (!h) return fail(c, E_MEM);
+    h->exceptions = (U(0) & 4) != 0;
     h->limit = A(2) ? (A(2)+4095)&~4095ull : 1ull<<46;
     pthread_mutex_lock(&heap_mu);
     u64 id = h->id = heap_id++;
@@ -82,7 +84,13 @@ static u64 heap_op(Cpu *c, enum HeapOp op) {
             }
         }
     }
+    bool raise = err == E_MEM && h && (h->exceptions || (flags & 4));
     pthread_mutex_unlock(&heap_mu);
+    if (raise) {
+        c->r[RCX] = 0xc0000017u; /* STATUS_NO_MEMORY */
+        c->r[RDX] = c->r[R8] = c->r[R9] = 0;
+        return api_RaiseException(c);
+    }
     if (err) { fail(c,err); return op == HEAP_SIZE ? ~0ull : 0; }
     return ret;
 }

@@ -95,7 +95,36 @@ static DWORD WINAPI tcp_peer_thread(LPVOID p) {
     return 0;
 }
 
+/* Exercise the startup contracts used by programs that replace their stack. */
+static volatile LONG startup_apc;
+static VOID CALLBACK init_apc(ULONG_PTR n) { startup_apc = (LONG)n; }
+static DWORD WINAPI after_apc(void *unused) { (void)unused; return startup_apc; }
+static int startup(void) {
+    BYTE *teb = (BYTE *)NtCurrentTeb();
+    BYTE *pp = *(BYTE **)(*(BYTE **)(teb + 0x60) + 0x20);
+    CHECK(*(HANDLE *)(pp + 0x28) == GetStdHandle(STD_OUTPUT_HANDLE), "PEB stdout");
+    WCHAR *dir = *(WCHAR **)(pp + 0x40);
+    WORD bytes = *(WORD *)(pp + 0x38);
+    CHECK(dir && bytes >= 6 && dir[bytes/2 - 1] == L'\\', "PEB current directory");
+    HANDLE th = CreateThread(NULL, 0, after_apc, NULL, CREATE_SUSPENDED, NULL);
+    DWORD code;
+    CHECK(th && QueueUserAPC(init_apc, th, 73) && ResumeThread(th) == 1, "early APC");
+    CHECK(WaitForSingleObject(th, 2000) == 0 && GetExitCodeThread(th, &code) && code == 73, "APC before entry");
+    CloseHandle(th);
+    BYTE *base = VirtualAlloc(NULL, 65536, MEM_RESERVE, PAGE_NOACCESS), *hi = base + 65536;
+    CHECK(base && VirtualAlloc(hi - 16384, 12288, MEM_COMMIT, PAGE_READWRITE|PAGE_GUARD), "stack guards");
+    CHECK(VirtualAlloc(hi - 4096, 4096, MEM_COMMIT, PAGE_READWRITE), "stack commit");
+    BYTE *volatile *dealloc = (BYTE **)(teb + 0x1478), *volatile *top = (BYTE **)(teb + 8), *volatile *limit = (BYTE **)(teb + 16);
+    BYTE *old = *dealloc, *old_top = *top, *old_limit = *limit;
+    *dealloc = base; *top = hi; *limit = hi - 4096;
+    for (int i = 2; i <= 10; i++) ((volatile BYTE *)hi)[-4096*i] = (BYTE)i;
+    *dealloc = old; *top = old_top; *limit = old_limit;
+    CHECK(hi[-40960] == 10 && VirtualFree(base, 0, MEM_RELEASE), "stack growth");
+    return 0;
+}
+
 int main(void) {
+    if (startup()) return 1;
     /* 1. Re-entrant LoadLibrary inside DllMain must attach DLL exactly once. */
     HMODULE dll = LoadLibraryW(L"runtimes_dll.dll");
     CHECK(dll != NULL, "LoadLibrary runtimes_dll.dll");

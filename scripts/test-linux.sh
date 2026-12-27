@@ -49,7 +49,7 @@ clack test .
 bash scripts/e2e.sh
 if [ "$(uname -m)" = aarch64 ]; then # e2e.sh builds this one on macOS only
   GO111MODULE=off GOOS=windows GOARCH=arm64 go build -o "$T/go_arm64.exe" tests/windows/program.go
-  PICOSOFT_HOME="$T/home" .clack-out/picosoft run --timeout 20000 "$T/go_arm64.exe"
+  PICOSOFT_HOME="$T/home" .clack-out/picosoft run --headless --mute-audio --timeout 20000 "$T/go_arm64.exe"
   echo "ok   go_arm64.exe"
 fi
 if [ -n "$MORE" ]; then
@@ -57,7 +57,7 @@ if [ -n "$MORE" ]; then
   for f in "$MORE"/*.exe; do
     [ -e "$f" ] || { echo "there is no .exe file in $MORE" >&2; exit 1; }
     code=0
-    timeout 60 .clack-out/picosoft run "$f" || code=$?
+    timeout 60 .clack-out/picosoft run --headless --mute-audio "$f" || code=$?
     [ "$code" = 0 ] || { echo "$(basename "$f") ended with $code" >&2; exit 1; }
     echo "ok   $(basename "$f")"
   done

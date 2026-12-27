@@ -14,7 +14,7 @@ mkdir "$T/w" "$T/gui" "$T/batch"
 if [ "$(uname -m)" = arm64 ] || [ "$(uname -m)" = aarch64 ]; then
   if command -v clang >/dev/null && command -v llvm-dlltool >/dev/null && command -v lld-link >/dev/null; then
     bash "$ROOT/scripts/test-arm.sh" "$T/arm"
-    "$PS" run --headless --timeout 5000 "$T/arm/arm.exe"
+    "$PS" run --headless --mute-audio --timeout 5000 "$T/arm/arm.exe"
     echo "ok   native ARM64"
   else echo "skip standalone ARM64: needs LLVM COFF tools"; fi
 fi
@@ -24,8 +24,11 @@ if command -v "$CC32" >/dev/null; then
   "$CC32" -O2 -Wall "$W/wow_abi.c" -o "$T/w/wow_abi.exe" -lm -lwintrust
   "$CC32" -O0 -Wall "$W/wow_seh.c" -o "$T/w/wow_seh.exe"
   "$CC32" -O0 -Wall -DGUI -mwindows "$W/wow.c" -o "$T/gui/wow.exe" -luser32 -lcomctl32
-  "$PS" run --headless --timeout 5000 "$T/gui/wow.exe"
+  "$PS" run --headless --mute-audio --timeout 5000 "$T/gui/wow.exe"
   echo "ok   wow.exe (headless GUI)"
+  "$CC32" -O2 -Wall "$W/dialogs.c" -o "$T/gui/dialogs32.exe" -lole32 -luuid -lshell32
+  (cd "$T/gui" && "$PS" run --headless --mute-audio --timeout 8000 dialogs32.exe)
+  echo "ok   dialogs32.exe (headless shell COM)"
 else echo "skip PE32: no $CC32"; fi
 "$CC" -O2 -Wall -Wextra "$W/crypto.c" -o "$T/w/crypto.exe" -lcrypt32 -lbcrypt
 "$CC" -O2 -Wall -Wextra "$W/schannel.c" -o "$T/schannel.exe" -lsecur32 -lcrypt32 -lws2_32
@@ -119,7 +122,7 @@ done
 PICOSOFT_JIT=1 "$PS" test --timeout 20000 "$T/w"
 
 code=0
-"$PS" run --headless --screenshot "$T/shot.png" "$T/gui/window.exe" || code=$?
+"$PS" run --headless --mute-audio --screenshot "$T/shot.png" "$T/gui/window.exe" || code=$?
 [ "$code" = 5 ] || { echo "window.exe ended with $code, not 5" >&2; exit 1; }
 colors="$(python3 - "$T/shot.png" <<'P'
 import struct, sys, zlib
@@ -144,12 +147,12 @@ echo "ok   window.exe (screenshot with $colors colors)"
 "$PS" inspect --json "$T/w/plugin.dll" | grep -q 'plugin_add'
 echo "ok   inspect"
 code=0
-"$PS" run --timeout 300 "$T/w/language.exe" --version >/dev/null || code=$?
+"$PS" run --headless --mute-audio --timeout 300 "$T/w/language.exe" --version >/dev/null || code=$?
 [ "$code" = 0 ]
 "$CC" -O2 -Wall "$W/timeout.c" -o "$T/timeout.exe"
 mkdir "$T/timeout"
 code=0
-(cd "$T/timeout" && exec "$PS" run --timeout 6000 "$T/timeout.exe") >"$T/timeout.out" 2>"$T/timeout.err" || code=$?
+(cd "$T/timeout" && exec "$PS" run --headless --mute-audio --timeout 6000 "$T/timeout.exe") >"$T/timeout.out" 2>"$T/timeout.err" || code=$?
 [ "$code" = 124 ] || { echo "timeout.exe ended with $code, not 124" >&2; exit 1; }
 [ "$(cat "$T/timeout.err")" = "picosoft: stopped after 6000 ms (--timeout)" ] || { echo "unexpected errors:" >&2; cat "$T/timeout.err" >&2; exit 1; }
 for i in child shell orphan batch; do [ -s "$T/timeout/$i" ] || { echo "timeout.exe did not get to start: $i" >&2; exit 1; }; done

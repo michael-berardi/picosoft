@@ -55,6 +55,49 @@ static int child_mode(const char *arg) {
     return 0;
 }
 
+static int native_helpers(HMODULE nt) {
+    typedef NTSTATUS (NTAPI *AddAce)(PACL, ULONG, ACCESS_MASK, PSID);
+    typedef BOOLEAN (NTAPI *FreeAce)(PACL, void **);
+    typedef NTSTATUS (NTAPI *SidText)(PUNICODE_STRING, PSID, BOOLEAN);
+    typedef NTSTATUS (NTAPI *OpenKey)(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES);
+    typedef NTSTATUS (NTAPI *CreateKey)(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, ULONG, PUNICODE_STRING, ULONG, PULONG);
+    typedef NTSTATUS (NTAPI *QueryKey)(HANDLE, PUNICODE_STRING, ULONG, void *, ULONG, PULONG);
+    AddAce add = (AddAce)(void *)GetProcAddress(nt, "RtlAddAccessAllowedAce");
+    FreeAce first = (FreeAce)(void *)GetProcAddress(nt, "RtlFirstFreeAce");
+    SidText text = (SidText)(void *)GetProcAddress(nt, "RtlConvertSidToUnicodeString");
+    OpenKey open_key = (OpenKey)(void *)GetProcAddress(nt, "NtOpenKey");
+    CreateKey create = (CreateKey)(void *)GetProcAddress(nt, "NtCreateKey");
+    QueryKey query = (QueryKey)(void *)GetProcAddress(nt, "NtQueryValueKey");
+    CHECK(add && first && text && open_key && create && query);
+    SID sid = {.Revision=1, .SubAuthorityCount=1, .IdentifierAuthority={{0,0,0,0,0,1}}};
+    WCHAR buf[20]; UNICODE_STRING u = {0, sizeof buf, buf};
+    CHECK(!text(&u, &sid, FALSE) && u.Length == 14 && !wcscmp(buf, L"S-1-1-0"));
+    BYTE space[32] = {2,0,28}; ACL *acl = (ACL *)space; void *end = NULL;
+    CHECK(first(acl,&end) && end == space + 8);
+    CHECK(!add(acl,2,GENERIC_READ,&sid) && acl->AceCount == 1 && first(acl,&end) && !end);
+    CHECK(add(acl,2,GENERIC_WRITE,&sid) != 0 && acl->AceCount == 1 && !space[28]);
+    space[10] = 0xff;
+    CHECK(!first(acl,&end));
+    WCHAR machine[] = L"\\Registry\\Machine", path[] = L"Software\\PicoSoftTest", name[] = L"number";
+    u = (UNICODE_STRING){sizeof machine-2,sizeof machine,machine};
+    OBJECT_ATTRIBUTES oa = {.Length = sizeof oa, .ObjectName = &u, .Attributes = OBJ_CASE_INSENSITIVE};
+    HANDLE root, key; ULONG n, out[4] = {0}; DWORD value = 71;
+    CHECK(!open_key(&root, KEY_READ, &oa));
+    oa.RootDirectory = root; u = (UNICODE_STRING){sizeof path-2,sizeof path,path};
+    CHECK(!create(&key, KEY_ALL_ACCESS, &oa, 0, NULL, 0, &n));
+    CHECK(!RegSetValueExW((HKEY)key, name, 0, REG_DWORD, (BYTE *)&value, sizeof value));
+    u = (UNICODE_STRING){sizeof name-2,sizeof name,name};
+    CHECK(query(key,&u,2,NULL,0,&n) != 0 && n == 16);
+    CHECK(!query(key,&u,2,out,sizeof out,&n) && out[1]==REG_DWORD && out[2]==4 && out[3]==71);
+    CloseHandle(key); CloseHandle(root);
+    HANDLE r,w;
+    CHECK(CreatePipe(&r,&w,NULL,0));
+    CHECK(!GetNumberOfConsoleInputEvents(r,&value) && GetLastError() == ERROR_INVALID_HANDLE);
+    CHECK(!DuplicateHandle(GetCurrentProcess(), w, GetCurrentProcess(), NULL, 0, FALSE, DUPLICATE_SAME_ACCESS));
+    CloseHandle(w); CHECK(!ReadFile(r,buf,1,&value,NULL) && GetLastError()==ERROR_BROKEN_PIPE); CloseHandle(r);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "--child-map")) return child_mode(argv[2]);
 
@@ -113,7 +156,7 @@ int main(int argc, char **argv) {
 
     /* 5. NT native calls: NtWriteFile, NtReadFile, NtQueryVolumeInformationFile, NtQueryDirectoryFile, NtQueryObject, NtCreateEvent */
     HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
-    CHECK(ntdll != NULL);
+    CHECK(ntdll != NULL && !native_helpers(ntdll));
     FnNtQueryVolumeInformationFile pNtQVol = (FnNtQueryVolumeInformationFile)(void *)GetProcAddress(ntdll, "NtQueryVolumeInformationFile");
     FnNtReadFile pNtRead = (FnNtReadFile)(void *)GetProcAddress(ntdll, "NtReadFile");
     FnNtWriteFile pNtWrite = (FnNtWriteFile)(void *)GetProcAddress(ntdll, "NtWriteFile");

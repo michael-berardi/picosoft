@@ -592,8 +592,14 @@ API(NtQueryObject) {
     case 1: { /* ObjectNameInformation: UNICODE_STRING + UTF-16 name */
         char buf[PATH_MAX + 64] = "";
         if (o->type == T_FILE) {
-            if (o->pipe) {
+            struct stat st;
+            bool known = !fstat(o->fd, &st);
+            if (known && S_ISCHR(st.st_mode) && !o->tty) {
+                strcpy(buf, "\\Device\\Null");
+            } else if (o->pipe) {
                 snprintf(buf, sizeof buf, "\\Device\\NamedPipe\\%s", o->pipe->file);
+            } else if (o->anon_pipe || (known && S_ISFIFO(st.st_mode))) {
+                strcpy(buf, "\\Device\\NamedPipe\\anon");
             } else {
                 char at[PATH_MAX];
                 const char *p = obj_path(o, at);
@@ -1742,6 +1748,58 @@ API(NtClose) {
     return h_close(h) ? 0 : 0xC0000008u;
 }
 ALIAS(ZwClose, NtClose)
+static u64 nt_open_key(Cpu *c, bool create) {
+    const u64 *oa = P(u64, 2);
+    const char *name = nt_oa_name(c, oa);
+    if (!A(0) || !oa || (u32)oa[0] != 48 || !name) return 0xc000000du;
+    u64 root = oa[1];
+    if (!root) {
+        const char *machine = "\\Registry\\Machine", *users = "\\Registry\\User";
+        if (!strncasecmp(name, machine, strlen(machine))) {
+            root = 0x80000002; name += strlen(machine);
+        } else if (!strncasecmp(name, users, strlen(users))) {
+            root = 0x80000003; name += strlen(users);
+        } else return 0xc000003au;
+        if (*name && *name != '\\') return 0xc000003au;
+    }
+    char *path = reg_path(c, root, name);
+    if (!path) return 0xc0000008u;
+    reg_begin(create);
+    bool found = is_root(path) || reg_key_view(path);
+    if (!found && create) reg_add(path);
+    u32 err = reg_end(0, create && !found);
+    if (err) return status_of(err);
+    if (!found && !create) return 0xc0000034u;
+    if (create) PUT(u32, 6, found ? 2 : 1);
+    *P(u64, 0) = key_handle(path);
+    return 0;
+}
+API(NtOpenKey) { return nt_open_key(c, false); }
+API(NtCreateKey) { return nt_open_key(c, true); }
+API(NtQueryValueKey) {
+    /* KeyValuePartialInformation */
+    if (U(2) != 2) return 0xc0000003u;
+    HOBJ key = h_get(c, A(0), T_KEY);
+    if (!key) return 0xc0000008u;
+    const u16 *us = P(u16, 1);
+    if (!us || !A(5)) return 0xc000000du;
+    u64 text;
+    memcpy(&text, us + 4, 8);
+    const char *name = us[0] ? str_n(c, true, text, us[0] / 2) : "";
+    if (!name) return 0xc000000du;
+    reg_begin(false);
+    RVal *v = reg_val_view(key->path, name);
+    if (!v) return reg_end(0xc0000034u, false);
+    if (v->n > UINT32_MAX - 12) return reg_end(0xc000000du, false);
+    u32 len = 12 + v->n;
+    PUT(u32, 5, len);
+    if (U(4) < 12 || !A(3)) return reg_end(0xc0000023u, false);
+    u32 header[] = {0, v->type, v->n};
+    memcpy(P(u8, 3), header, 12);
+    u32 n = U(4) < len ? U(4) - 12 : v->n;
+    if (n) memcpy(P(u8, 3) + 12, v->data, n);
+    return reg_end(n < len - 12 ? 0x80000005u : 0, false);
+}
 
 API(NtCreateEvent) {
     u64 *out = P(u64, 0);
@@ -2185,6 +2243,8 @@ API(NtDuplicateToken) {
 }
 API(NtAdjustPrivilegesToken) { return 0; }
 API(NtSetInformationToken) { return 0xC0000003u; }
+/* Guest descriptors cannot be applied to host objects. */
+API(NtSetSecurityObject) { (void)c; return 0xc0000022u; }
 API(NtAccessCheck) {
     u64 sr0 = c->r[RCX];
     u64 ok = api_AccessCheck(c);
@@ -2259,7 +2319,7 @@ ALIAS(RtlFreeHeap, HeapFree)
 ALIAS(RtlWaitOnAddress, WaitOnAddress)
 ALIAS(RtlWakeAddressSingle, WakeByAddressAll)
 ALIAS(RtlLengthSid, GetLengthSid)
-ALIAS(RtlCopySid, CopySid)
+API(RtlCopySid) { return api_CopySid(c) ? 0 : get_err(c) == E_BUF ? 0xc0000023u : 0xc0000078u; }
 ALIAS(RtlEqualSid, EqualSid)
 ALIAS(RtlInitializeSid, InitializeSid)
 ALIAS(RtlSubAuthoritySid, GetSidSubAuthority)
@@ -2290,6 +2350,28 @@ API(RtlInitAnsiString) {
     memcpy(dst, &len, 2); memcpy(dst + 2, &maxl, 2);
     u64 ptr = (u64)src;
     memcpy(dst + 8, &ptr, 8);
+    return 0;
+}
+API(RtlConvertSidToUnicodeString) {
+    u16 *out = P(u16, 0);
+    if (!out) return 0xc000000du;
+    if (!sid_ok(P(u8, 1))) return 0xc0000078u;
+    char text[256];
+    sid_text(P(u8, 1), text, sizeof text);
+    u16 n = (u16)(2 * strlen(text));
+    u16 *buf;
+    if ((u8)U(2)) {
+        buf = wide_dup(text);
+        memcpy(out + 4, &buf, sizeof buf);
+        out[1] = n + 2;
+    } else {
+        if (out[1] < n) return 0xc0000023u;
+        memcpy(&buf, out + 4, sizeof buf);
+        if (!buf) return 0xc000000du;
+        for (u16 i = 0; i < n / 2; i++) buf[i] = text[i];
+        if (out[1] >= n + 2) buf[n / 2] = 0;
+    }
+    out[0] = n;
     return 0;
 }
 API(RtlFreeUnicodeString) {
@@ -2420,13 +2502,62 @@ API(RtlSetCurrentDirectory_U) {
 API(RtlCreateSecurityDescriptor) { return api_InitializeSecurityDescriptor(c) ? 0 : 0xC0000058u; }
 API(RtlCreateAcl) {
     u8 *acl = P(u8, 0); u32 sz = U(1), rev = U(2);
-    if (!acl || sz < 8 || (rev != 2 && rev != 4)) return 0xC000000Du;
+    if (!acl || sz < 8 || sz > UINT16_MAX || (rev != 2 && rev != 4)) return 0xC000000Du;
     memset(acl, 0, 8);
     acl[0] = (u8)rev;
     u16 sz16 = (u16)sz;
     memcpy(acl + 2, &sz16, 2);
     return 0;
 }
+/* Walk only ACEs wholly contained in the caller's ACL. The first free
+ * byte may be at the end, but never beyond the declared length. */
+static u8 *acl_entry(u8 *acl, u32 index) {
+    if (!acl || (acl[0] != 2 && acl[0] != 4)) return NULL;
+    u32 n = acl_len(acl), pos = 8;
+    if (n < pos) return NULL;
+    for (u32 i = 0; i < index; i++) {
+        if (n - pos < 4) return NULL;
+        u32 size = acl_len(acl + pos);
+        if (size < 4 || (size & 3) || size > n - pos) return NULL;
+        pos += size;
+    }
+    return acl + pos;
+}
+API(RtlFirstFreeAce) {
+    u8 *acl = P(u8, 0);
+    if (!acl || !A(1)) return 0;
+    u8 *end = acl_entry(acl, ((u16 *)acl)[2]);
+    *P(u8 *, 1) = end == acl + acl_len(acl) ? NULL : end;
+    return end != NULL;
+}
+API(RtlGetAce) {
+    u8 *acl = P(u8, 0);
+    if (!acl || !A(2) || U(1) >= ((u16 *)acl)[2]) return 0xc000000du;
+    u8 *ace = acl_entry(acl, U(1));
+    if (!ace || !acl_entry(acl, U(1) + 1)) return 0xc0000077u;
+    *P(u8 *, 2) = ace;
+    return 0;
+}
+static u64 rtl_add_ace(Cpu *c, u8 type, bool ex) {
+    u8 *acl = P(u8, 0), *sid = P(u8, 3 + ex);
+    u32 rev = U(1), mask = U(2 + ex), flags = ex ? U(2) : 0;
+    if (!acl || (rev != 2 && rev != 4) || (flags & ~31u)) return 0xc000000du;
+    if (!sid_ok(sid)) return 0xc0000078u;
+    u16 *count = (u16 *)acl + 2;
+    u8 *ace = acl_entry(acl, *count);
+    if (!ace) return 0xc0000077u;
+    u16 size = (u16)(8 + sid_len(sid));
+    if (size > acl + acl_len(acl) - ace) return 0xc0000099u;
+    memmove(ace + 8, sid, size - 8);
+    ace[0] = type; ace[1] = (u8)flags;
+    memcpy(ace + 2, &size, 2); memcpy(ace + 4, &mask, 4);
+    if (rev > acl[0]) acl[0] = (u8)rev;
+    (*count)++;
+    return 0;
+}
+API(RtlAddAccessAllowedAce) { return rtl_add_ace(c, 0, false); }
+API(RtlAddAccessAllowedAceEx) { return rtl_add_ace(c, 0, true); }
+API(RtlAddAccessDeniedAceEx) { return rtl_add_ace(c, 1, true); }
 API(RtlGetControlSecurityDescriptor) { return api_GetSecurityDescriptorControl(c) ? 0 : 0xC0000079u; }
 API(RtlGetOwnerSecurityDescriptor) { return api_GetSecurityDescriptorOwner(c) ? 0 : 0xC0000079u; }
 API(RtlGetGroupSecurityDescriptor) { return api_GetSecurityDescriptorGroup(c) ? 0 : 0xC0000079u; }

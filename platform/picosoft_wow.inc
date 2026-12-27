@@ -1055,6 +1055,11 @@ u64 ps_api32(Cpu *c, const char *name, ApiFn fn, u32 *pop) {
         case 'i': args[j] = a[sp_idx++]; break;
         case 's': args[j] = (u64)(i64)(i32)a[sp_idx++]; break;
         case 'q': args[j] = (u64)a[sp_idx] | ((u64)a[sp_idx + 1] << 32); sp_idx += 2; break;
+        case 'r': { /* resource name or MAKEINTRESOURCE */
+            u32 v = a[sp_idx++];
+            args[j] = v <= 65535 ? v : ptr32(v);
+            break;
+        }
         case 'p': case 'c': args[j] = ptr32(a[sp_idx++]); break;
         case 'h': {
             u32 v = a[sp_idx++];

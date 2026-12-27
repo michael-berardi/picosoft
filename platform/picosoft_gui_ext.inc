@@ -504,7 +504,7 @@ API(GetIconInfo) {
     Gdi *ico = gdi(A(0), G_ICON);
     u8 *ii = P(u8, 1);
     if (!ico || !ii) return fail(c, E_PARAM);
-    memset(ii, 0, 32);
+    memset(ii, 0, ps_bias ? 20 : 32);
     u32 fIcon = 1; memcpy(ii, &fIcon, 4);
     int w = ico->bm.w ? ico->bm.w : 16, h = ico->bm.h ? ico->bm.h : 16;
     Gdi *c_bm = gnew(G_BITMAP);
@@ -515,8 +515,8 @@ API(GetIconInfo) {
     m_bm->bm.w = w; m_bm->bm.h = h; m_bm->bm.stride = w; m_bm->bpp = 32; m_bm->pitch = w * 4;
     m_bm->bm.px = need(calloc((size_t)w * (size_t)h, 4));
     u64 hm = gdi_add(m_bm), hc = gdi_add(c_bm);
-    memcpy(ii + 16, &hm, 8);
-    memcpy(ii + 24, &hc, 8);
+    memcpy(ii + (ps_bias ? 12 : 16), &hm, ps_bias ? 4 : 8);
+    memcpy(ii + (ps_bias ? 16 : 24), &hc, ps_bias ? 4 : 8);
     return 1;
 }
 
@@ -798,11 +798,12 @@ API(GetMenuBarInfo) {
     Wnd *w = wnd(A(0)); u8 *mbi = P(u8, 3);
     if (!w || !mbi || !w->menu) return 0;
     u32 sz = 0; memcpy(&sz, mbi, 4);
-    if (sz < 48) return 0;
-    memset(mbi + 4, 0, sz - 4);
+    u32 size = ps_bias ? 32 : 48;
+    if (sz < size) return 0;
+    memset(mbi + 4, 0, size - 4);
     i32 r[4] = {w->x + 8, w->y + 31, w->x + w->w - 8, w->y + 51};
     memcpy(mbi + 4, r, 16);
-    memcpy(mbi + 24, &w->menu, 8);
+    memcpy(mbi + (ps_bias ? 20 : 24), &w->menu, ps_bias ? 4 : 8);
     return 1;
 }
 API(InsertMenuA) {
@@ -1198,16 +1199,15 @@ API(GetComboBoxInfo) {
     Wnd *w = wnd(A(0)); u8 *cbi = P(u8, 1);
     if (!w || !cbi) return 0;
     u32 sz = 0; memcpy(&sz, cbi, 4);
-    if (sz < 64) return 0;
-    memset(cbi + 4, 0, sz - 4);
+    u32 width = ps_bias ? 4 : 8;
+    if (sz < 40 + width * 3) return 0;
+    memset(cbi + 4, 0, 36);
     i32 cw, ch; client(w, &cw, &ch);
     i32 ri[4] = {2, 2, cw > 20 ? cw - 18 : cw, ch > 4 ? ch - 2 : ch};
     i32 rb[4] = {cw > 20 ? cw - 18 : 0, 2, cw - 2, ch > 4 ? ch - 2 : ch};
     memcpy(cbi + 4, ri, 16);
     memcpy(cbi + 20, rb, 16);
-    memcpy(cbi + 40, &w->h, 8);
-    memcpy(cbi + 48, &w->h, 8);
-    memcpy(cbi + 56, &w->h, 8);
+    for (int i = 0; i < 3; i++) memcpy(cbi + 40 + i * width, &w->h, width);
     return 1;
 }
 ALIAS(SetClassLongPtrA, SetClassLongPtrW)
@@ -1531,7 +1531,7 @@ typedef struct ImgList {
 API(ImageList_Create) {
     int cx = I(0), cy = I(1), init = I(3);
     if (cx <= 0) cx = 16; if (cy <= 0) cy = 16;
-    ImgList *il = need(calloc(1, sizeof *il));
+    ImgList *il = need(ps_bias ? ps_alloc32(sizeof *il) : calloc(1, sizeof *il));
     il->cx = cx; il->cy = cy;
     il->cap = init > 4 ? init : 8;
     il->imgs = need(calloc((size_t)il->cap, sizeof(u32 *)));
@@ -1541,7 +1541,8 @@ API(ImageList_Destroy) {
     ImgList *il = P(ImgList, 0);
     if (!il) return 0;
     for (int i = 0; i < il->n; i++) free(il->imgs[i]);
-    free(il->imgs); free(il);
+    free(il->imgs);
+    if (ps_bias) ps_free32(il); else free(il);
     return 1;
 }
 static int il_append_px(ImgList *il, const u32 *src, int sw, int sh, int stride, bool use_mask, u32 mask_rgb) {
@@ -1625,9 +1626,10 @@ API(ImageList_GetIcon) {
 API(ImageList_GetImageInfo) {
     ImgList *il = P(ImgList, 0); int idx = I(1); u8 *ii = P(u8, 2);
     if (!il || !ii || idx < 0 || idx >= il->n) return 0;
-    memset(ii, 0, 40);
+    size_t off = ps_bias ? 16 : 24; /* two HBITMAPs and two ints */
+    memset(ii, 0, off);
     i32 rc[4] = {0, 0, il->cx, il->cy};
-    memcpy(ii + 24, rc, 16);
+    memcpy(ii + off, rc, sizeof rc);
     return 1;
 }
 static void il_draw_at(Dst *d, ImgList *il, int idx, int x, int y) {
@@ -1692,6 +1694,9 @@ static bool ctl_ext_proc(Cpu *c, Wnd *w, u32 m, u64 wp, u64 lp, u64 *out_r) {
     bool is_rb = !strcasecmp(w->cls, "ReBarWindow32");
     if (!is_sb && !is_tb && !is_tab && !is_tv && !is_lv && !is_rb) return false;
 
+    /* LPARAM remains a DWORD across the guest subclass chain. Only
+     * convert it when the receiving control consumes it as a pointer. */
+    if (ps_bias && (is_sb || is_tb || is_tab || is_rb) && m >= 0x400) lp = ptr32((u32)lp);
     if (is_sb) {
         if (!e->ctl) { e->ctl = need(calloc(1, sizeof(SbState))); e->ctl_kind = CK_SB; SbState *s = e->ctl; s->nparts = 1; s->edges[0] = -1; s->min_h = 22; }
         SbState *s = e->ctl;
@@ -1781,7 +1786,7 @@ static bool ctl_ext_proc(Cpu *c, Wnd *w, u32 m, u64 wp, u64 lp, u64 *out_r) {
             int cnt = (int)wp; const u8 *arr = (const u8 *)lp;
             /* TBBUTTON x64 is 32 bytes: 0:iBitmap(4), 4:idCommand(4), 8:fsState(1), 9:fsStyle(1), 16:dwData(8), 24:iString(8) */
             for (int i = 0; i < cnt && arr && s->n < 128; i++) {
-                const u8 *b = arr + (size_t)i * 32;
+                const u8 *b = arr + (size_t)i * (ps_bias ? 20 : 32);
                 memcpy(&s->btns[s->n].bmp, b, 4);
                 memcpy(&s->btns[s->n].cmd, b + 4, 4);
                 s->btns[s->n].state = b[8];
@@ -1793,7 +1798,8 @@ static bool ctl_ext_proc(Cpu *c, Wnd *w, u32 m, u64 wp, u64 lp, u64 *out_r) {
         if (m == 0x0413) { /* TB_ADDBITMAP */
             const u8 *ab = (const u8 *)lp;
             if (ab) {
-                u64 hinst = 0, nid = 0; memcpy(&hinst, ab, 8); memcpy(&nid, ab + 8, 8);
+                u64 hinst = 0, nid = 0; int width = ps_bias ? 4 : 8;
+                memcpy(&hinst, ab, width); memcpy(&nid, ab + width, width);
                 u64 hbm = hinst ? load_bitmap_res(mod_of(hinst), nid, true) : nid;
                 Gdi *bm = gdi(hbm, G_BITMAP);
                 if (bm && bm->bm.px) {
@@ -1884,42 +1890,53 @@ static bool ctl_ext_proc(Cpu *c, Wnd *w, u32 m, u64 wp, u64 lp, u64 *out_r) {
         if (m == 0x1304) { *out_r = (u64)s->n; return true; } /* TCM_GETITEMCOUNT */
         if (m == 0x130B) { *out_r = (u64)s->sel; return true; } /* TCM_GETCURSEL */
         if (m == 0x130C) { int old = s->sel; s->sel = (int)wp; mark(w, true); *out_r = (u64)old; return true; } /* TCM_SETCURSEL */
-        if (m == 0x1307 || m == 0x133E) { /* TCM_INSERTITEMA / W */
-            int idx = (int)wp; const u8 *ti = (const u8 *)lp;
-            if (!ti || s->n >= 64) { *out_r = (u64)-1; return true; }
-            if (idx < 0 || idx > s->n) idx = s->n;
-            for (int i = s->n; i > idx; i--) { s->labels[i] = s->labels[i - 1]; s->lparams[i] = s->lparams[i - 1]; s->img[i] = s->img[i - 1]; }
-            u64 tp = 0; memcpy(&tp, ti + 16, 8);
-            char *t = tp ? str_in(c, m == 0x133E, tp) : "";
-            s->labels[idx] = strdup(t ? t : "");
-            memcpy(&s->img[idx], ti + 28, 4);
-            memcpy(&s->lparams[idx], ti + 32, 8);
-            s->n++; mark(w, true); *out_r = (u64)idx; return true;
-        }
-        if (m == 0x1305 || m == 0x133C) { /* TCM_GETITEMA / W */
-            int idx = (int)wp; u8 *ti = (u8 *)lp;
-            if (!ti || idx < 0 || idx >= s->n) { *out_r = 0; return true; }
-            u32 mask = 0; memcpy(&mask, ti, 4);
+        /* TCITEMA/W: three DWORDs, a text pointer, two ints and an
+         * LPARAM. Only access the fields selected by the caller. */
+        bool insert = m == 0x1307 || m == 0x133E;
+        bool get = m == 0x1305 || m == 0x133C;
+        if (insert || get || m == 0x1306 || m == 0x133D) {
+            int idx = (int)wp;
+            u8 *ti = (u8 *)lp;
+            if (insert) {
+                if (!ti || s->n >= 64) { *out_r = (u64)-1; return true; }
+                if (idx < 0 || idx > s->n) idx = s->n;
+                for (int i = s->n; i > idx; i--) {
+                    s->labels[i] = s->labels[i - 1];
+                    s->lparams[i] = s->lparams[i - 1];
+                    s->img[i] = s->img[i - 1];
+                }
+                s->labels[idx] = NULL;
+                s->lparams[idx] = 0;
+                s->img[idx] = -1;
+                s->n++;
+            } else if (!ti || idx < 0 || idx >= s->n) { *out_r = 0; return true; }
+            u32 mask;
+            memcpy(&mask, ti, 4);
+            int width = ps_bias ? 4 : 8, off = ps_bias ? 16 : 24;
             if (mask & 1) { /* TCIF_TEXT */
-                u64 tp = 0; u32 cch = 0; memcpy(&tp, ti + 16, 8); memcpy(&cch, ti + 24, 4);
-                if (tp && cch) str_cut(m == 0x133C, tp, cch, s->labels[idx] ? s->labels[idx] : "");
+                u64 tp = 0;
+                memcpy(&tp, ti + off - width, width);
+                if (ps_bias) tp = ptr32((u32)tp);
+                if (get) {
+                    i32 cch;
+                    memcpy(&cch, ti + off, 4);
+                    if (tp && cch > 0) str_cut(m == 0x133C, tp, cch, s->labels[idx] ? s->labels[idx] : "");
+                } else {
+                    char *t = tp && tp != (ps_bias ? ptr32(UINT32_MAX) : ~0ull) ? str_in(c, m >= 0x133D, tp) : "";
+                    free(s->labels[idx]);
+                    s->labels[idx] = strdup(t ? t : "");
+                }
             }
-            if (mask & 2) memcpy(ti + 28, &s->img[idx], 4); /* TCIF_IMAGE */
-            if (mask & 8) memcpy(ti + 32, &s->lparams[idx], 8); /* TCIF_PARAM */
-            *out_r = 1; return true;
-        }
-        if (m == 0x1306 || m == 0x133D) { /* TCM_SETITEMA / W */
-            int idx = (int)wp; const u8 *ti = (const u8 *)lp;
-            if (!ti || idx < 0 || idx >= s->n) { *out_r = 0; return true; }
-            u32 mask = 0; memcpy(&mask, ti, 4);
-            if (mask & 1) {
-                u64 tp = 0; memcpy(&tp, ti + 16, 8);
-                char *t = tp ? str_in(c, m == 0x133D, tp) : "";
-                free(s->labels[idx]); s->labels[idx] = strdup(t ? t : "");
+            if (get) {
+                if (mask & 2) memcpy(ti + off + 4, &s->img[idx], 4);
+                if (mask & 8) memcpy(ti + off + 8, &s->lparams[idx], width);
+            } else {
+                if (mask & 2) memcpy(&s->img[idx], ti + off + 4, 4);
+                if (mask & 8) memcpy(&s->lparams[idx], ti + off + 8, width);
+                mark(w, true);
             }
-            if (mask & 2) memcpy(&s->img[idx], ti + 28, 4);
-            if (mask & 8) memcpy(&s->lparams[idx], ti + 32, 8);
-            mark(w, true); *out_r = 1; return true;
+            *out_r = insert ? (u64)idx : 1;
+            return true;
         }
         if (m == 0x132C) { *out_r = s->n ? 1 : 0; return true; } /* TCM_GETROWCOUNT */
         if (m == 0x1329) { *out_r = (22u << 16) | 100u; return true; } /* TCM_SETITEMSIZE */
@@ -2229,8 +2246,8 @@ static bool ctl_ext_proc(Cpu *c, Wnd *w, u32 m, u64 wp, u64 lp, u64 *out_r) {
                 u32 fmask = 0; u64 ch_h = 0; u32 cy = 28;
                 memcpy(&fmask, rb + 4, 4);
                 /* REBARBANDINFOW x64: 0:cbSize, 4:fMask, 8:fStyle, 12:clrFore, 16:clrBack, 24:lpText, 32:cch, 36:iImage, 40:hwndChild, 48:cxMinChild, 52:cyMinChild, 56:cx */
-                memcpy(&ch_h, rb + 40, 8);
-                memcpy(&cy, rb + 52, 4);
+                memcpy(&ch_h, rb + (ps_bias ? 32 : 40), ps_bias ? 4 : 8);
+                memcpy(&cy, rb + (ps_bias ? 40 : 52), 4);
                 u32 fstyle = 0; memcpy(&fstyle, rb + 8, 4);
                 s->child[s->n] = (fmask & 0x10) ? ch_h : 0;
                 s->min_h[s->n] = ((fmask & 0x20) && cy >= 18 && cy < 200) ? (int)cy : 28;
@@ -2244,7 +2261,7 @@ static bool ctl_ext_proc(Cpu *c, Wnd *w, u32 m, u64 wp, u64 lp, u64 *out_r) {
             if (rb && idx >= 0 && idx < s->n) {
                 u32 fmask = 0, fstyle = 0, cy = 28; u64 ch_h = 0;
                 memcpy(&fmask, rb + 4, 4); memcpy(&fstyle, rb + 8, 4);
-                memcpy(&ch_h, rb + 40, 8); memcpy(&cy, rb + 52, 4);
+                memcpy(&ch_h, rb + (ps_bias ? 32 : 40), ps_bias ? 4 : 8); memcpy(&cy, rb + (ps_bias ? 40 : 52), 4);
                 if (fmask & 0x10) s->child[idx] = ch_h;
                 if ((fmask & 0x20) && cy >= 18 && cy < 200) s->min_h[idx] = (int)cy;
                 if (fmask & 0x01) s->hidden[idx] = (fstyle & 0x08) != 0;
@@ -2291,10 +2308,14 @@ static bool ctl_ext_proc(Cpu *c, Wnd *w, u32 m, u64 wp, u64 lp, u64 *out_r) {
             w->w = pw; w->hgt = y;
             mark(w, true);
             if (old_h != y && m != 0x0005 && w->parent) {
-                u8 nmh[24] = {0};
-                u64 id_from = w->menu & 0xffff; i32 code = -831; /* RBN_HEIGHTCHANGE */
-                memcpy(nmh, &w->h, 8); memcpy(nmh + 8, &id_from, 8); memcpy(nmh + 16, &code, 4);
-                send_msg(c, w->parent, 0x004E, id_from, (u64)nmh);
+                u64 id_from = w->menu & 0xffff;
+                u64 nmh[] = {w->h, id_from, (u32)-831}; /* RBN_HEIGHTCHANGE */
+                if (ps_bias) {
+                    u32 *hdr = need(ps_alloc32(12));
+                    for (int i = 0; i < 3; i++) hdr[i] = (u32)nmh[i];
+                    send_msg(c, w->parent, 0x004E, id_from, (u64)hdr);
+                    ps_free32(hdr);
+                } else send_msg(c, w->parent, 0x004E, id_from, (u64)nmh);
             }
         }
         return true;

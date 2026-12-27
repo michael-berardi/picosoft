@@ -1278,7 +1278,14 @@ lookup: {
         if (ps_bias) {
             u32 cleanup = 0;
             const char *name = ps_thunk_name(o->imm);
-            u64 result = name ? ps_api32(c, name, (ApiFn)o->fn, &cleanup) : ((ApiFn)o->fn)(c);
+            u64 result;
+            if (name) result = ps_api32(c, name, (ApiFn)o->fn, &cleanup);
+            else {
+                c->pop32 = 0;
+                result = ((ApiFn)o->fn)(c);
+                cleanup = c->pop32;
+                c->pop32 = 0;
+            }
             if (c->mxcsr & 0x6000) set_mxcsr(c,c->mxcsr);
             ps_drop_temps(c,c->frame->temp_floor);
             r[RAX] = (u32)result;
@@ -1973,6 +1980,33 @@ __attribute__((constructor)) static void low_addresses(void) {
  * once and commit on demand. The top MiB is reserved for API addresses. */
 static pthread_mutex_t arena_lock = PTHREAD_MUTEX_INITIALIZER;
 static u32 arena_next = 0x10000000;
+#if defined(__APPLE__) && defined(__aarch64__)
+/* Recent Darwin kernels cover even the empty tail of the shared-cache
+ * submap with an inaccessible placeholder. Before starting any guest
+ * threads, relinquish only the unused part of the MSYS/Cygwin heap
+ * window in this task. Never replace a live mapping or a host guard. */
+static void free_shared_cache_gaps(u64 lo, u64 hi, u64 budget) {
+    while (lo < hi && budget) {
+        mach_vm_address_t a = lo;
+        mach_vm_size_t n;
+        vm_region_submap_info_data_64_t info;
+        mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
+        unsigned depth = 1;
+        if (mach_vm_region_recurse(mach_task_self(), &a, &n, &depth,
+                (vm_region_recurse_info_t)&info, &count) != KERN_SUCCESS ||
+            a >= hi || a + n <= lo) break;
+        if (depth == 1 && !info.is_submap && !info.user_tag && !info.protection &&
+            !info.max_protection && !info.pages_resident) {
+            u64 start = a > lo ? ((a + PAGE - 1) & ~(PAGE - 1)) : lo;
+            u64 end = a + n < hi ? (a + n) & ~(PAGE - 1) : hi;
+            if (end > start && end - start > budget) end = start + budget;
+            if (end > start && mach_vm_deallocate(mach_task_self(), start, end - start) == KERN_SUCCESS)
+                budget -= end - start;
+        }
+        lo = a + n;
+    }
+}
+#endif
 static bool arena_init(void) {
     const u64 span = 1ull << 32;
     u64 a = (u64)mmap(NULL, span * 2, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
@@ -2547,6 +2581,7 @@ static void on_fault(Cpu *c) {
     }
     if (o && o->id == OP_THUNK) { c->rip = *(u64 *)c->r[RSP]; c->r[RSP] += 8; } /* bad pointer given to an API: reported at the call */
     else if (o) c->rip = o->rip;
+    if (c->fcode == 0xC0000005 && o && o->id != OP_THUNK && ps_grow_stack(c, c->faddr)) return;
     if (c->fcode == 0xC0000005 && ps_check_guard(c->faddr)) {
         c->fcode = 0x80000001;
     } else if (c->fcode == 0xC0000005 && c->faddr >= c->stack_map && c->faddr < c->stack_lo) {
@@ -3429,10 +3464,10 @@ static void tls_callbacks(Cpu *c, Module *m, u32 reason) {
     if (!at) return;
     for (u64 *p = (u64 *)at; *p; p++) PS_CALL(c, *p, (u64)m->base, reason, 0);
 }
-static bool attach_one(Cpu *c, Module *m, u32 reason) {
+static bool attach_one(Cpu *c, Module *m, u32 reason, u64 reserved) {
     tls_callbacks(c, m, reason);
     if (m->is_exe || !m->entry) return true;
-    return (PS_CALL(c, m->entry, (u64)m->base, reason, reason == 1 && c == ps_cpu ? 0 : 1) & 0xffffffff) != 0;
+    return (PS_CALL(c, m->entry, (u64)m->base, reason, reserved) & 0xffffffff) != 0;
 }
 /* 1 process start (new modules only), 2 thread start, 3 thread end, 0 process end */
 static void attach_from(Cpu *c, u32 reason, Module *after) {
@@ -3448,7 +3483,10 @@ static void attach_from(Cpu *c, u32 reason, Module *after) {
             if (m->attached) continue;
             m->attached = true;
         }
-        if (!attach_one(c, m, reason) && reason == 1) ps_fatal(0xC0000142, "%s did not start", m->name);
+        /* Non-NULL for static process attach and process termination, not
+         * LoadLibrary or thread notifications. */
+        u64 reserved = !after && reason <= 1 ? (u64)g_peb : 0;
+        if (!attach_one(c, m, reason, reserved) && reason == 1) ps_fatal(0xC0000142, "%s did not start", m->name);
     }
     pthread_mutex_unlock(&g_load);
 }
@@ -3509,7 +3547,13 @@ static void peb_init(void) {
     memcpy(g_peb + 0x120, &build, 2);
     memcpy(g_peb + 0x124, &plat, 4);
     v = 0x440; memcpy(pp, &v, 4); memcpy(pp + 4, &v, 4); pp[8] = 1;
-    v = 7; memcpy(pp + 0x20, &v, 8); v = 11; memcpy(pp + 0x28, &v, 8); v = 15; memcpy(pp + 0x30, &v, 8);
+    ps_std_handles(pp + 0x20);
+    char host_dir[4096], dir[4100];
+    if (getcwd(host_dir, sizeof host_dir) && ps_host_to_win(host_dir, dir, sizeof dir - 1)) {
+        size_t len = strlen(dir);
+        if (len && dir[len - 1] != '\\') strcpy(dir + len, "\\");
+        ustr(pp + 0x38, dir); /* CURDIR.DosPath includes a trailing separator */
+    }
     char exepath[1024];
     if (!ps_exe->path || !ps_host_to_win(ps_exe->path, exepath, sizeof exepath)) snprintf(exepath, sizeof exepath, "%s", ps_exe->name);
     ustr(pp + 0x60, exepath);
@@ -3554,7 +3598,15 @@ void ps_run_exe(Cpu *c) {
     ps_native_enter(c);
     ps_signals();
     ps_tls_thread(c);
+#if defined(__APPLE__) && defined(__aarch64__)
+    if (ps_exe->machine == 0x8664 && (ps_module_named("msys-2.0.dll") || ps_module_named("cygwin1.dll"))) {
+        free_shared_cache_gaps(0x800000000ull, 0xa20000000ull, 0x220000000ull);
+        /* The shared sections probe upward in 64 KiB steps. */
+        free_shared_cache_gaps(0x1a0000000ull, 0x200000000ull, 16 * PAGE);
+    }
+#endif
     ps_attach(c, 1);
+    ps_drain_apcs(c);
     u32 code = (u32)PS_CALL(c, ps_exe->entry, (u64)g_peb);
     ps_exit(code);
 }

@@ -265,7 +265,7 @@ static u64 now_ft(void) { struct timespec t; clock_gettime(CLOCK_REALTIME, &t); 
 
 #include "picosoft_cond.inc"
 /* ---- objects behind handles ---- */
-enum { T_FREE, T_FILE, T_FIND, T_EVENT, T_MUTEX, T_SEM, T_THREAD, T_PROC, T_KEY, T_TIMER, T_MAP, T_JOB, T_TOKEN, T_HASH, T_ALG, T_HTTP, T_PORT, T_SNAP, T_BKEY, T_QUEUE };
+enum { T_FREE, T_FILE, T_FIND, T_EVENT, T_MUTEX, T_SEM, T_THREAD, T_PROC, T_KEY, T_TIMER, T_MAP, T_JOB, T_TOKEN, T_HASH, T_ALG, T_HTTP, T_PORT, T_SNAP, T_BKEY, T_QUEUE, T_PIPE_DIR };
 typedef struct Obj {
     int type, refs, fd, pidfd;
     bool async, anon_pipe, reaping;
@@ -372,8 +372,8 @@ static Obj *h_get(Cpu *c, u64 h, int type) { /* retains o; caller releases with 
 }
 static const char *obj_path(Obj *o, char *buf) { /* where an open file is now; NULL when its name is gone or something else has it */
     struct stat a, b;
-    if (!o->path || fstat(o->fd, &a)) return NULL;
-    if (!lstat(o->path, &b) && a.st_ino == b.st_ino && a.st_dev == b.st_dev) return o->path;
+    if (fstat(o->fd, &a)) return NULL;
+    if (o->path && !lstat(o->path, &b) && a.st_ino == b.st_ino && a.st_dev == b.st_dev) return o->path;
 #ifdef __APPLE__
     if (fcntl(o->fd, F_GETPATH, buf) < 0) return NULL;
 #else
@@ -639,6 +639,8 @@ static bool own_path(const char *p, char *out) { /* absolute path of a name itse
 }
 static u64 open_file(Cpu *c, char *w, u32 acc, u32 disp, u32 fl) {
     if (!w) { fail(c, E_PARAM); return ~0ull; }
+    /* Do not reopen a controlling terminal or inject console diagnostics into redirected stdout. */
+    if (ps_opt.headless && (!strcasecmp(w, "CONIN$") || !strcasecmp(w, "CONOUT$") || !strcasecmp(w, "CON"))) { set_err(c, E_NOFILE); return ~0ull; }
     if (!strcasecmp(w, "CONIN$")) { int fd = open("/dev/tty", O_RDWR | O_CLOEXEC); if (fd < 0) fd = dup(0); return file_obj(fd, NULL); }
     if (!strcasecmp(w, "CONOUT$") || !strcasecmp(w, "CON")) { int fd = open("/dev/tty", O_RDWR | O_CLOEXEC); if (fd < 0) fd = dup(1); return file_obj(fd, NULL); }
     if (!strncasecmp(w, "\\\\.\\pipe\\", 9) || !strncasecmp(w, "\\\\?\\pipe\\", 9)) return pipe_open(c, w, acc, disp, fl);
@@ -696,12 +698,37 @@ static u32 dos_of(u32 s) {
 /* The native calls name a file by its folder's handle and a counted text. */
 static u32 nt_open(Cpu *c, u64 out, u32 acc, const u64 *oa, u64 *iosb, u32 disp, u32 opt) {
     static const u8 how[6] = {2, 3, 1, 4, 5, 2};
+    if (!oa || !out) return 0xc000000du;
     const u16 *us = (const u16 *)oa[2];
     if (!us || disp > 5) return 0xC000000D;
     u64 text;
     memcpy(&text, us + 4, 8);
     char *n = str_n(c, true, text, us[0] / 2), *w = n;
     struct stat st;
+    const char *pipe_path = "\\Device\\NamedPipe\\";
+    size_t prefix = strlen(pipe_path);
+    if (!n) return 0xc000000du;
+    if (!oa[1] && !strncasecmp(n, pipe_path, prefix)) {
+        if (!n[prefix]) {
+            *(u64 *)out = h_add(obj_new(T_PIPE_DIR));
+            if (iosb) { iosb[0] = 0; iosb[1] = 1; }
+            return 0;
+        }
+        n += prefix;
+    } else if (oa[1]) {
+        HOBJ d = h_get(c, oa[1], 0);
+        if (!d) return 0xC0000008;
+        if (d->type != T_PIPE_DIR) goto disk;
+    } else goto disk;
+    if (!*n || disp != 1) return 0xc000000du;
+    char *pipe = tmp(c, strlen(n) + 10);
+    sprintf(pipe, "\\\\.\\pipe\\%s", n);
+    u64 handle = pipe_open(c, pipe, acc, 3, (opt & 0x30) ? 0 : 0x40000000);
+    if (handle == ~0ull) return status_of(get_err(c));
+    *(u64 *)out = handle;
+    if (iosb) { iosb[0] = 0; iosb[1] = 1; }
+    return 0;
+disk:
     if (oa[1]) {
         HOBJ d = h_get(c, oa[1], T_FILE);
         if (!d || !d->path) return 0xC0000008;
@@ -1357,6 +1384,7 @@ API(DeviceIoControl) {
 
 /* ---- console ---- */
 static u64 g_std[3];
+void ps_std_handles(void *dest) { memcpy(dest, g_std, sizeof g_std); }
 static int std_ix(u32 n) { return n == (u32)-10 ? 0 : n == (u32)-11 ? 1 : n == (u32)-12 ? 2 : -1; }
 API(GetStdHandle) { int i = std_ix(U(0)); if (i < 0) { fail(c, E_HANDLE); return ~0ull; } return g_std[i]; }
 API(SetStdHandle) { int i = std_ix(U(0)); if (i < 0) return fail(c, E_HANDLE); g_std[i] = A(1); return 1; }
@@ -1402,7 +1430,13 @@ API(GetConsoleScreenBufferInfo) {
 }
 CONST(GetConsoleOutputCP, 65001) CONST(GetConsoleCP, 65001) CONST(SetConsoleOutputCP, 1) CONST(SetConsoleCP, 1) CONST(SetConsoleCtrlHandler, 1) CONST(SetConsoleTextAttribute, 1)
 CONST(SetConsoleCursorPosition, 1) CONST(AllocConsole, 1) CONST(AttachConsole, 1) CONST(FreeConsole, 1) CONST(GetConsoleWindow, 0) CONST(FlushConsoleInputBuffer, 1)
-API(GetNumberOfConsoleInputEvents) { struct pollfd p = {0, POLLIN, 0}; PUT(u32, 1, poll(&p, 1, 0) > 0 ? 1 : 0); return 1; }
+API(GetConsoleProcessList) {
+    if (ps_opt.headless || !isatty(0)) return fail(c, E_HANDLE);
+    if (!U(1) || !A(0)) return fail(c, E_PARAM);
+    *P(u32, 0) = (u32)getpid();
+    return 1;
+}
+API(GetNumberOfConsoleInputEvents) { HOBJ o = h_get(c, A(0), T_FILE); if (!o || !o->tty) return fail(c, E_HANDLE); struct pollfd p = {o->fd, POLLIN, 0}; PUT(u32, 1, poll(&p, 1, 0) > 0 ? 1 : 0); return 1; }
 API(ReadConsoleInputW) { /* one key press per character */
     u8 b;
     ssize_t n = read(0, &b, 1);
@@ -1420,6 +1454,9 @@ static u64 dup_handle(Cpu *c) {
     u64 h = A(1);
     HOBJ o = h_get(c, h, 0);
     if (!o) return 0;
+    /* Never create a host descriptor without a receiving handle. A leaked
+     * pipe writer keeps the reader blocked after the last child exits. */
+    if (!A(3)) return fail(c, E_PARAM);
     if (o->type == T_FILE && !o->pipe) { int fd = fcntl(o->fd, F_DUPFD_CLOEXEC, 3); if (fd < 0) return fail_errno(c); PUT(u64, 3, file_obj(fd, o->path)); }
     else if (o == &g_self_proc) PUT(u64, 3, ~0ull);
     else PUT(u64, 3, h_add(o));
@@ -1445,15 +1482,25 @@ static char **g_env, **g_cenv;
 static int g_envn;
 static void env_sync_locked(void);
 static pthread_mutex_t g_env_lock = PTHREAD_MUTEX_INITIALIZER;
-static int env_find(const char *k, size_t n) { for (int i = 0; i < g_envn; i++) if (!strncasecmp(g_env[i], k, n) && g_env[i][n] == '=') return i; return -1; }
+static int env_find(const char *k, size_t n) {
+    /* Most lookups while importing the host environment miss. Avoid a
+     * locale-aware comparison for keys with different ASCII initials. */
+    for (int i = 0; i < g_envn; i++) {
+        const char *s = g_env[i];
+        if (n && (u8)*s < 128 && (u8)*k < 128 && ((*s ^ *k) & ~32)) continue;
+        if (!strncasecmp(s, k, n) && s[n] == '=') return i;
+    }
+    return -1;
+}
 static void env_set(const char *k, const char *v) {
     pthread_mutex_lock(&g_env_lock);
     size_t n = strlen(k);
     int i = env_find(k, n);
     if (!v) { if (i >= 0) { memmove(g_env + i, g_env + i + 1, (size_t)(g_envn - i) * sizeof *g_env); g_envn--; } }
     else {
-        char *t = need(malloc(n + strlen(v) + 2));
-        sprintf(t, "%s=%s", k, v);
+        size_t size = strlen(v) + 1;
+        char *t = need(malloc(n + size + 1));
+        memcpy(t, k, n); t[n] = '='; memcpy(t + n + 1, v, size);
         if (i < 0) { g_env = need(realloc(g_env, (size_t)(g_envn + 2) * sizeof *g_env)); i = g_envn++; g_env[g_envn] = NULL; }
         g_env[i] = t; /* the old text may still be in use by the C library's getenv */
     }
@@ -1560,6 +1607,7 @@ API(CommandLineToArgvW) {
 
 /* ---- memory ---- */
 API(GetProcessHeap) { return 0x10000; }
+static u64 api_RaiseException(Cpu *c);
 #include "picosoft_heap.inc"
 API(HeapSetInformation) { return fail(c,E_UNSUP); }
 API(HeapLock) { return fail(c,E_UNSUP); }
@@ -1631,6 +1679,40 @@ static bool region_protect(Region *r, u64 lo, u64 hi, u16 prot) {
     }
     for (u64 p = lo; p < hi; p += 4096) r->commit[(p - r->base) / 4096] = prot;
     return true;
+}
+/* A guest can switch to a stack reserved with VirtualAlloc. Grow only
+ * within the reservation recorded in this thread's TEB. A mixed host
+ * page can hide several Windows guard pages before the first fault. */
+bool ps_grow_stack(Cpu *c, u64 addr) {
+    u64 base, hi, limit;
+    memcpy(&base, c->teb + 0x1478, 8);
+    memcpy(&hi, c->teb + 8, 8);
+    memcpy(&limit, c->teb + 16, 8);
+    if (base == c->stack_map || addr < base + 4096 || addr >= limit || limit > hi || (limit & 4095)) return false;
+    pthread_rwlock_wrlock(&g_rl);
+    Region *r = region_at(addr);
+    bool ok = false;
+    if (r && r->base == base && r->type == 0x20000 && hi == base + r->size && limit > base) {
+        u64 p = limit;
+        while (p > base && r->commit[(p - base)/4096 - 1] == 0x104) p -= 4096;
+        u64 lo = addr & ~4095ull;
+        /* The first touch below a mixed guard page can be one guest
+         * page beyond the guard. Then align the limit to a host page. */
+        bool hidden = lo + 4096 == p && !(p & (g_pg - 1)) && limit - p < g_pg;
+        u64 next = lo & ~(g_pg - 1);
+        bool clear = true;
+        for (u64 at = next; at < p && clear; at += 4096) clear = !r->commit[(at - base)/4096];
+        if (p < limit && (lo >= p || hidden) && clear && next > base) {
+            ok = region_protect(r, next, limit, 4);
+            if (ok) {
+                memcpy(c->teb + 16, &next, 8);
+                if (next > base + g_pg && !r->commit[(next - base)/4096 - 1])
+                    region_protect(r, next - 4096, next, 0x104);
+            }
+        }
+    }
+    pthread_rwlock_unlock(&g_rl);
+    return ok;
 }
 bool ps_check_guard(u64 addr) {
     pthread_rwlock_wrlock(&g_rl);
@@ -1865,7 +1947,7 @@ static bool apc_push_obj(Obj *t, u64 fn, int nargs, u64 a0, u64 a1, u64 a2) {
     pthread_mutex_unlock(&g_lock);
     return true;
 }
-static bool drain_apcs(Cpu *c) {
+bool ps_drain_apcs(Cpu *c) {
     Obj *t = c->thread;
     if (!t) return false;
     pthread_mutex_lock(&g_lock);
@@ -1963,7 +2045,7 @@ static u32 wait_objs_ex(Cpu *c, Obj **o, u32 n, bool all, u32 ms, bool alertable
     }
     pthread_mutex_unlock(&g_lock);
     for (u32 i = 0; i < nd; i++) obj_free(dead[i]);
-    if (r == 192) drain_apcs(c);
+    if (r == 192) ps_drain_apcs(c);
     return r;
 }
 static u32 wait_objs(Cpu *c, Obj **o, u32 n, bool all, u32 ms) { return wait_objs_ex(c, o, n, all, ms, false); }
@@ -2613,6 +2695,7 @@ static void *thread_main(void *a) {
     pthread_mutex_unlock(&g_lock);
     ps_tls_thread(c);
     ps_attach(c, 2);
+    ps_drain_apcs(c);
     u32 code = (u32)ps_call(c, o->fn, 1, &o->arg);
     thread_done(c, code);
     thread_free(c);
@@ -2675,7 +2758,7 @@ API(SleepEx) {
     u32 ms = U(0);
     bool alert = I(1) != 0;
     if (!alert) return api_Sleep(c);
-    if (drain_apcs(c)) return 192; /* WAIT_IO_COMPLETION */
+    if (ps_drain_apcs(c)) return 192; /* WAIT_IO_COMPLETION */
     if (!ms) { sched_yield(); return 0; }
     Obj *t = c->thread;
     u64 end = ms == 0xffffffffu ? ~0ull : now_ns() + (u64)ms * 1000000ull;
@@ -2688,7 +2771,7 @@ API(SleepEx) {
     }
     t->waiters--;
     pthread_mutex_unlock(&g_lock);
-    return drain_apcs(c) ? 192 : 0;
+    return ps_drain_apcs(c) ? 192 : 0;
 }
 API(SwitchToThread) { sched_yield(); return 1; }
 API(QueueUserAPC) {
@@ -2901,7 +2984,7 @@ static int start_self(const char *exe, const char *cmdline, char **e, const char
     argv[ak++] = "run";
     argv[ak++] = "--bottle-path"; argv[ak++] = ps_opt.bottle;
     if (ps_opt.gui) argv[ak++] = "--gui";
-    else if (ps_opt.headless) argv[ak++] = "--headless";
+    else if (ps_opt.headless) { argv[ak++] = "--headless"; argv[ak++] = "--mute-audio"; }
     if (ps_opt.lf) argv[ak++] = "--lf";
     if (ps_opt.backend && ps_opt.backend[0]) { argv[ak++] = "--backend"; argv[ak++] = ps_opt.backend; }
     argv[ak++] = "--cwd"; argv[ak++] = (char *)(cwd ? cwd : ".");
@@ -3036,6 +3119,22 @@ AW(CreateProcess) {
         bool ok = read(fd, mz, 2) == 2 && mz[0] == 'M' && mz[1] == 'Z';
         close(fd);
         if (!ok) return fail(c, 193);
+    }
+    /* Opaque child startup data is not a CRT descriptor list. Replaying
+     * the same image and command without that state can turn a fork into
+     * an unbounded chain of fresh processes. Fail before spawning. */
+    if (exe && si && ps_opt.cmdline && !strcmp(cmd, ps_opt.cmdline)) {
+        u16 len;
+        const void *data;
+        memcpy(&len, si + 66, 2);
+        memcpy(&data, si + 72, 8);
+        if (len && data) {
+            u32 count = 0;
+            if (len >= 4) memcpy(&count, data, 4);
+            struct stat child, self;
+            if ((count > 2048 || len != 4 + count * 9) && !stat(exe, &child) && !stat(ps_opt.exe, &self) &&
+                child.st_dev == self.st_dev && child.st_ino == self.st_ino) return fail(c, E_UNSUP);
+        }
     }
     /* Reading the environment reuses the short-lived text buffers, so these are copied first. */
     char *own[3] = {exe ? strdup(exe) : NULL, strdup(cmd), cwd ? strdup(host_path(c, cwd)) : NULL};
@@ -3220,7 +3319,7 @@ API(K32GetProcessMemoryInfo) { u64 *q = P(u64, 1); struct rusage r; getrusage(RU
 ALIAS(GetProcessMemoryInfo, K32GetProcessMemoryInfo)
 
 /* ---- modules ---- */
-static Module *mod_of(u64 h) { if (!h) return ps_exe; for (Module *m = ps_modules; m; m = m->next) if ((u64)m->base == h) return m; return NULL; }
+static Module *mod_of(u64 h) { if (!h) return ps_exe; if (ps_bias && h <= UINT32_MAX) h = ptr32(h); for (Module *m = ps_modules; m; m = m->next) if ((u64)m->base == h) return m; return NULL; }
 static char *mod_path(Cpu *c, Module *m) { if (m->path) { char t[PATH_MAX]; return win_path(c, own_path(m->path, t) ? t : m->path); } char *t = tmp(c, 100); sprintf(t, "C:\\windows\\system32\\%s", m->name); return t; }
 AW(GetModuleHandle) { char *n = str_in(c, W, A(0)); Module *m = n ? ps_module_named(n) : ps_exe; if (!m && n && ps_system_dll(n)) { char e[300]; m = ps_load_name(n, e, sizeof e); } return m ? (u64)m->base : fail(c, E_MOD); }
 AW(GetModuleHandleEx) { u32 f = U(0); Module *m; if (f & 4) m = ps_module_at(A(1)); else { char *n = str_in(c, W, A(1)); m = n ? ps_module_named(n) : ps_exe; } PUT(u64, 2, m ? (u64)m->base : 0); return m ? 1 : fail(c, E_MOD); }
@@ -3359,6 +3458,20 @@ ALIAS(DecodePointer, EncodePointer)
 API(InitializeSListHead) { memset(P(void, 0), 0, ps_bias ? 8 : 16); return 0; }
 
 /* ---- time and system ---- */
+API(QueryUnbiasedInterruptTime) {
+    if (!A(0)) return fail(c, E_PARAM);
+    struct timespec t;
+#ifdef __APPLE__
+    clock_gettime(CLOCK_UPTIME_RAW, &t);
+#else
+    clock_gettime(CLOCK_MONOTONIC, &t);
+#endif
+    *P(u64, 0) = (u64)t.tv_sec * 10000000 + (u64)t.tv_nsec / 100;
+    return 1;
+}
+ALIAS(QueryUnbiasedInterruptTimePrecise, QueryUnbiasedInterruptTime)
+API(QueryInterruptTime) { *P(u64, 0) = now_ns() / 100; return 0; }
+ALIAS(QueryInterruptTimePrecise, QueryInterruptTime)
 API(GetTickCount64) { (void)c; return now_ns() / 1000000; }
 API(GetTickCount) { (void)c; return (u32)(now_ns() / 1000000); }
 ALIAS(timeGetTime, GetTickCount) CONST(timeBeginPeriod, 0) CONST(timeEndPeriod, 0)
@@ -4384,7 +4497,15 @@ API(_stricmp) { return (u64)(i64)strcasecmp(P(char, 0), P(char, 1)); }
 API(_strnicmp) { return (u64)(i64)strncasecmp(P(char, 0), P(char, 1), A(2)); }
 ALIAS(stricmp, _stricmp) ALIAS(strcasecmp, _stricmp) ALIAS(_strcmpi, _stricmp) ALIAS(strnicmp, _strnicmp) ALIAS(strncasecmp, _strnicmp)
 API(strcpy) { strcpy(P(char, 0), P(char, 1)); return A(0); }
-API(strncpy) { strncpy(P(char, 0), P(char, 1), A(2)); return A(0); }
+API(strncpy) {
+    /* BusyBox can normalize a path in place. Do not pass overlapping
+     * buffers to the host's fortified strncpy. */
+    char *dst = P(char, 0), *src = P(char, 1);
+    size_t n = A(2), k = strnlen(src, n);
+    memmove(dst, src, k);
+    if (k < n) memset(dst + k, 0, n - k);
+    return (u64)dst;
+}
 API(strcat) { strcat(P(char, 0), P(char, 1)); return A(0); }
 API(strncat) { strncat(P(char, 0), P(char, 1), A(2)); return A(0); }
 API(strcpy_s) { u64 n = strlen(P(char, 2)) + 1; if (n > A(1)) { *P(char, 0) = 0; return 34; } memcpy(P(void, 0), P(void, 2), n); return 0; }
@@ -8156,6 +8277,11 @@ AW(RegQueryInfoKey) {
     return reg_end(0, false);
 }
 
+/* Keep infrequently used UI and shell bridges compact without changing
+ * the optimization level of the interpreter or the core I/O paths. */
+#ifdef __clang__
+#pragma clang attribute push (__attribute__((minsize)), apply_to=function)
+#endif
 /* ==== drawing ==== */
 enum { G_FREE, G_PEN, G_BRUSH, G_FONT, G_BITMAP, G_DC, G_RGN, G_ICON, G_PALETTE };
 typedef struct Wnd Wnd;
@@ -9104,6 +9230,9 @@ static u64 brush_draw(Wnd *w, Gdi *dc) { u64 b = w->cls_brush; Gdi *br = b && b 
 static u64 def_proc(Cpu *c, u64 h, u32 m, u64 wp, u64 lp, bool wide) {
     Wnd *w = wnd(h);
     if (!w) return 0;
+    /* Text pointers passed back through DefWindowProc after a PE32
+     * subclass round trip still contain an offset, not a host address. */
+    if (ps_bias && (m == 0x0C || m == 0x0D) && (lp <= UINT32_MAX || (lp >> 32) == UINT32_MAX)) lp = ptr32((u32)lp);
     switch (m) {
     case 0x81: return 1;                                                   /* NCCREATE */
     case 0x10: destroy(c, w); return 0;                                    /* CLOSE */
@@ -9603,7 +9732,15 @@ AW(DragQueryFile) {
 }
 API(DragQueryPoint) { u8 *d = P(u8, 0); i32 nc; memcpy(P(void, 1), d + 4, 8); memcpy(&nc, d + 12, 4); return !nc; }
 API(DragFinish) { return api_LocalFree(c) * 0; }
-static u64 com_call(Cpu *c, u64 o, int slot) { return PS_CALL(c, (*(u64 **)o)[slot], o); }
+static u64 com_call(Cpu *c, u64 o, int slot) {
+    /* PE32 interface pointers have been widened by the API thunk, but both
+     * the vtable pointer and its entries are still guest DWORDs. */
+    if (ps_bias) {
+        u32 *vt = (u32 *)ptr32(*(u32 *)o);
+        return PS_CALL(c, ptr32(vt[slot]), o);
+    }
+    return PS_CALL(c, (*(u64 **)o)[slot], o);
+}
 API(RegisterDragDrop) { Wnd *w = wnd(A(0)); u64 t = A(1); if (!w) return 0x80040102; if (!t) return 0x80070057; if (w->drop) return 0x80040101; w->drop = t; com_call(c, t, 1); return 0; }
 API(RevokeDragDrop) { Wnd *w = wnd(A(0)); if (!w) return 0x80040102; u64 t = w->drop; if (!t) return 0x80040100; w->drop = 0; com_call(c, t, 2); return 0; }
 API(ReleaseStgMedium) {
@@ -10067,7 +10204,7 @@ typedef struct ShellObj {
     u64 *vt; atomic_uint refs; int kind; bool save;
     u32 flags,index,count; u16 *name,*dir,*title,*ext,*filter;
     char **paths;
-    u64 *cust_vt; struct ShellObj *parent_dlg;
+    struct ShellObj *parent_dlg;
     u32 ctl_ids[32], ctl_vals[32]; int ctl_n;
 } ShellObj;
 static ShellObj *shell_obj(int kind);
@@ -10077,7 +10214,7 @@ static void shell_clear(ShellObj *s) {
 }
 static u32 shell_release(ShellObj *s) {
     u32 n = atomic_fetch_sub(&s->refs,1)-1;
-    if (!n) { if (s->parent_dlg) shell_release(s->parent_dlg); shell_clear(s); free(s->name); free(s->title); free(s->dir); free(s->ext); free(s->filter); free(s); }
+    if (!n) { if (s->parent_dlg) shell_release(s->parent_dlg); shell_clear(s); free(s->name); free(s->title); free(s->dir); free(s->ext); free(s->filter); if (ps_bias) ps_free32(s); else free(s); }
     return n;
 }
 static u64 sh_cust_vt[32];
@@ -10086,8 +10223,8 @@ static u64 shell_qi(ShellObj *s, Guid *iid, ShellObj **out) {
     *out=NULL;
     ShellObj *base = s->parent_dlg ? s->parent_dlg : s;
     if ((base->kind==CI_OPEN || base->kind==CI_SAVE) && com_is(iid,CI_CUSTOM)) {
-        ShellObj *cobj = need(calloc(1, sizeof *cobj));
-        cobj->vt = sh_cust_vt; cobj->kind = CI_CUSTOM; cobj->refs = 1; cobj->parent_dlg = base;
+        ShellObj *cobj = shell_obj(CI_CUSTOM);
+        cobj->parent_dlg = base;
         atomic_fetch_add(&base->refs, 1);
         *out = cobj; return 0;
     }
@@ -10110,7 +10247,15 @@ static u64 sh_create(Cpu *c) {
 static u64 sh_types(Cpu *c) {
     u16 **v=P(u16 *,2); size_t n=1;
     if (U(1)>4096 || !v) return 0x80070057;
-    for (u32 i=0;i<U(1)*2;i++) n+=len16(v[i])+1;
+    if (ps_bias) {
+        u32 *src = P(u32, 2);
+        v = (u16 **)tmp(c, U(1) * 2 * sizeof *v);
+        for (u32 i = 0; i < U(1) * 2; i++) v[i] = (u16 *)ptr32(src[i]);
+    }
+    for (u32 i=0;i<U(1)*2;i++) {
+        if (!v[i]) return 0x80070057;
+        n+=len16(v[i])+1;
+    }
     free(SELF->filter); u16 *at=SELF->filter=need(calloc(n,2));
     for (u32 i=0;i<U(1)*2;i++) { size_t k=len16(v[i])+1; memcpy(at,v[i],k*2); at+=k; }
     return 0;
@@ -10126,10 +10271,21 @@ static u64 sh_text(u16 **p,u16 *v) {
 static u64 sh_name(Cpu *c) { return sh_text(&SELF->name,P(u16,1)); }
 static u64 sh_title(Cpu *c) { return sh_text(&SELF->title,P(u16,1)); }
 static u64 sh_ext(Cpu *c) { return sh_text(&SELF->ext,P(u16,1)); }
-static u64 sh_get_name(Cpu *c) { PUT(u64,1,0); return sh_text(P(u16 *,1),SELF->name); }
+static u64 sh_get_name(Cpu *c) { if (!A(1)) return 0x80004003; PUT(u64,1,0); return sh_text(P(u16 *,1),SELF->name); }
 static u64 sh_folder(Cpu *c) {
     ShellObj *s=SELF; u16 *path=NULL; u64 item=A(1);
     if (!item) return 0x80070057;
+    if (ps_bias) {
+        u32 *vt = (u32 *)ptr32(*(u32 *)item), *out = need(ps_alloc32(4));
+        u32 hr = (u32)PS_CALL(c, ptr32(vt[5]), item, 0x80058000, (u64)out);
+        if (!hr && *out) {
+            u16 *p = (u16 *)ptr32(*out);
+            hr = (u32)sh_text(&s->dir, p);
+            ps_free32(p);
+        }
+        ps_free32(out);
+        return hr;
+    }
     u64 hr=PS_CALL(c,(*(u64 **)item)[5],item,0x80058000,(u64)&path);
     if (!(u32)hr) { free(s->dir); s->dir=path; }
     return hr;
@@ -10198,31 +10354,106 @@ static u64 sh_cust_add_chk(Cpu *c) {
     if (s->ctl_n < 32) { s->ctl_ids[s->ctl_n] = id; s->ctl_vals[s->ctl_n] = val; s->ctl_n++; }
     return 0;
 }
+/* Internal shell vtables are arrays of guest DWORDs on i686. Methods use
+ * stdcall, including the implicit interface argument. Each slot has its
+ * own wrapper because even two unimplemented methods can pop different
+ * argument counts. Keep the existing 64-bit implementation behind it. */
+static u32 *shell_vt32[CI_CUSTOM + 1];
+static ApiFn shell_methods32[CI_CUSTOM + 1][32];
+static const char *shell_args32(int kind, int slot) {
+    static const char *const dialog[] = {
+        "h", "ip", "i", "p", "pp", "i", "i", "p", "p", "p", "P", "P", "p", "W",
+        "p", "p", "p", "P", "pi", "p", "i", "p", "", "p", "P", "P", "pi", "P", "pphp"
+    };
+    static const char *const custom[] = {
+        "i", "ip", "ip", "i", "i", "ipi", "ip", "i", "ip", "ip", "ip", "ii", "ip", "ip",
+        "ip", "ii", "iip", "ii", "i", "iip", "iii", "ip", "ii", "ip", "", "i", "iip"
+    };
+    if (!slot) return "pP";
+    if (slot < 3) return "";
+    if (kind == CI_CUSTOM) return slot < 30 ? custom[slot - 3] : "";
+    if (kind == CI_FACTORY) return slot == 3 ? "ppP" : "i";
+    if (kind == CI_ITEM) {
+        static const char *const item[] = {"pppp", "P", "iW", "ip", "pip"};
+        return slot < 8 ? item[slot - 3] : "";
+    }
+    if (kind == CI_ARRAY) {
+        static const char *const array[] = {"pppp", "ipp", "ppp", "iip", "p", "iP", "P"};
+        return slot < 10 ? array[slot - 3] : "";
+    }
+    return dialog[slot - 3];
+}
+static __attribute__((noinline)) u64 shell_dispatch32(Cpu *c, unsigned slot) {
+    const u32 *stack = (const u32 *)ptr32((u32)c->r[RSP] + 4);
+    ShellObj *self = (ShellObj *)ptr32(stack[0]);
+    if (!self || (unsigned)self->kind > CI_CUSTOM || !shell_methods32[self->kind][slot])
+        return 0x80004003;
+    const char *sig = shell_args32(self->kind, slot);
+    u64 *saved = c->args32, args[5] = {(u64)self}, result = 0;
+    u32 *out = NULL, count = 1;
+    bool text = false;
+    for (; *sig; sig++, count++) {
+        u32 v = stack[count];
+        if (*sig == 'P' || *sig == 'W') {
+            out = (u32 *)ptr32(v);
+            if (!out) { c->pop32 = 4 * (count + strlen(sig)); return 0x80004003; }
+            args[count] = (u64)&result;
+            text = *sig == 'W';
+        } else args[count] = *sig == 'p' ? ptr32(v) : v;
+    }
+    c->args32 = args;
+    u64 hr = shell_methods32[self->kind][slot](c);
+    c->args32 = saved;
+    if (out) {
+        *out = text ? dup32((void *)result, true) : (u32)result;
+        if (text) free((void *)result);
+    }
+    c->pop32 = 4 * count;
+    return hr;
+}
+#define SHELL_SLOTS(X) X(0) X(1) X(2) X(3) X(4) X(5) X(6) X(7) X(8) X(9) X(10) X(11) X(12) X(13) X(14) X(15) \
+                       X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(24) X(25) X(26) X(27) X(28) X(29) X(30) X(31)
+#define SLOT(i) static u64 shell_slot_##i(Cpu *c) { return shell_dispatch32(c, i); }
+SHELL_SLOTS(SLOT)
+#undef SLOT
+#define SLOT(i) shell_slot_##i,
+static const ApiFn shell_slots[] = { SHELL_SLOTS(SLOT) };
+#undef SLOT
+#undef SHELL_SLOTS
 static void shell_vtables(void) {
-    sh_cust_vt[0] = ps_thunk_fn(sh_query); sh_cust_vt[1] = ps_thunk_fn(sh_add); sh_cust_vt[2] = ps_thunk_fn(sh_release);
-    for (int i = 3; i < 32; i++) sh_cust_vt[i] = ps_thunk_fn(sh_ok);
-    sh_cust_vt[8] = ps_thunk_fn(sh_cust_add_chk);   /* AddCheckButton */
-    sh_cust_vt[17] = ps_thunk_fn(sh_cust_get_chk);  /* GetCheckButtonState */
-    sh_cust_vt[18] = ps_thunk_fn(sh_cust_set_chk);  /* SetCheckButtonState */
-    sh_cust_vt[25] = ps_thunk_fn(sh_cust_get_chk);  /* GetSelectedControlItem */
-    sh_cust_vt[26] = ps_thunk_fn(sh_cust_set_chk);  /* SetSelectedControlItem */
-    const ApiFn dialog[]={sh_show,sh_types,sh_set_index,sh_index,sh_advise,sh_ok,sh_set_flags,sh_flags,sh_folder,sh_folder,sh_get_folder,sh_result,sh_name,sh_get_name,sh_title,sh_ok,sh_ok,sh_result,sh_none,sh_ext,sh_none,sh_ok,sh_ok,sh_none};
-    for (int k=CI_FACTORY;k<=CI_ARRAY;k++) {
-        u64 *v=shell_vt[k]; v[0]=ps_thunk_fn(sh_query); v[1]=ps_thunk_fn(sh_add); v[2]=ps_thunk_fn(sh_release);
-        for (int i=3;i<32;i++) v[i]=ps_thunk_fn(sh_none);
-        if (k==CI_FACTORY) { v[3]=ps_thunk_fn(sh_create); v[4]=ps_thunk_fn(sh_ok); }
-        else if (k==CI_ITEM) v[5]=ps_thunk_fn(sh_display);
-        else if (k==CI_ARRAY) { v[7]=ps_thunk_fn(sh_count); v[8]=ps_thunk_fn(sh_at); }
+    static const ApiFn dialog[]={sh_show,sh_types,sh_set_index,sh_index,sh_advise,sh_ok,sh_set_flags,sh_flags,sh_folder,sh_folder,sh_get_folder,sh_result,sh_name,sh_get_name,sh_title,sh_ok,sh_ok,sh_result,sh_none,sh_ext,sh_none,sh_ok,sh_ok,sh_none};
+    for (int k=CI_FACTORY; k<=CI_CUSTOM; k++) {
+        if (k > CI_ARRAY && k != CI_CUSTOM) continue;
+        ApiFn methods[32] = {sh_query,sh_add,sh_release};
+        for (int i=3;i<32;i++) methods[i]=sh_none;
+        if (k==CI_CUSTOM) {
+            for (int i=3;i<30;i++) methods[i]=sh_ok;
+            methods[8]=sh_cust_add_chk;
+            methods[17]=methods[24]=sh_cust_get_chk;
+            methods[18]=methods[25]=sh_cust_set_chk;
+        } else if (k==CI_FACTORY) { methods[3]=sh_create; methods[4]=sh_ok; }
+        else if (k==CI_ITEM) methods[5]=sh_display;
+        else if (k==CI_ARRAY) { methods[7]=sh_count; methods[8]=sh_at; }
         else {
-            for (int i=0;i<24;i++) v[i+3]=ps_thunk_fn(dialog[i]);
-            if (k==CI_OPEN) v[27]=v[28]=ps_thunk_fn(sh_results);
+            memcpy(methods+3, dialog, sizeof dialog);
+            if (k==CI_OPEN) methods[27]=methods[28]=sh_results;
+        }
+        if (ps_bias) {
+            memcpy(shell_methods32[k], methods, sizeof methods);
+            shell_vt32[k] = need(ps_alloc32(32 * 4));
+            for (int i=0;i<32;i++) shell_vt32[k][i]=(u32)ps_thunk_fn(shell_slots[i]);
+        } else {
+            u64 *v=k==CI_CUSTOM ? sh_cust_vt : shell_vt[k];
+            for (int i=0;i<32;i++) v[i]=ps_thunk_fn(methods[i]);
         }
     }
 }
 static ShellObj *shell_obj(int kind) {
     static pthread_once_t once=PTHREAD_ONCE_INIT;
     pthread_once(&once,shell_vtables);
-    ShellObj *s=need(calloc(1,sizeof *s)); s->vt=shell_vt[kind]; s->kind=kind; s->refs=1; return s;
+    ShellObj *s=need(ps_bias ? ps_alloc32(sizeof *s) : calloc(1,sizeof *s));
+    s->vt=ps_bias ? (u64 *)shell_vt32[kind] : kind==CI_CUSTOM ? sh_cust_vt : shell_vt[kind];
+    s->kind=kind; s->refs=1; return s;
 }
 API(SHCreateItemFromParsingName) {
     if (!A(0)) return 0x80070057;
@@ -10237,6 +10468,7 @@ static u64 com_class(Cpu *c,Guid *cls,u32 ctx,const Guid *iid,u64 *out) {
         ShellObj *f=shell_obj(CI_FACTORY); f->save=com_is(cls,CC_SAVE);
         u64 hr=shell_qi(f,(Guid *)iid,(ShellObj **)out); shell_release(f); return hr;
     }
+    if (ps_bias) return 0x80040154; /* no PE32 in-process class bridge */
     char key[128], dll[PATH_MAX]={0}; u8 *e=cls->e;
     snprintf(key,sizeof key,"HKCR\\CLSID\\{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}\\InprocServer32",cls->a,cls->b,cls->d,e[0],e[1],e[2],e[3],e[4],e[5],e[6],e[7]);
     reg_begin(false); RVal *v=reg_val_view(key,""); u32 n=sizeof dll-1;
@@ -10257,6 +10489,14 @@ API(CoCreateInstance) {
     *(u64 *)out=0;
     u64 hr=com_class(c,P(Guid,0),U(2),&com_ids[CI_FACTORY],&factory);
     if ((u32)hr || !factory) return hr ? hr : 0x80040111;
+    if (ps_bias) {
+        u64 *saved = c->args32, args[] = {factory, outer, iid, out};
+        c->args32 = args;
+        hr = sh_create(c);
+        c->args32 = saved;
+        shell_release((ShellObj *)factory);
+        return hr;
+    }
     u64 *vt=*(u64 **)factory;
     hr=PS_CALL(c,vt[3],factory,outer,iid,out);
     PS_CALL(c,vt[2],factory); return hr;
@@ -10265,6 +10505,9 @@ API(CoCreateInstance) {
 #include "picosoft_gui_ext.inc"
 #include "picosoft_win32_ext.inc"
 
+#ifdef __clang__
+#pragma clang attribute pop
+#endif
 /* ==== HTTP through the host's libcurl, loaded when first used ====
  * A request is driven by whoever waits for it: the calling thread, or for an asynchronous session a thread of the request, which
  * then calls the program's callback. Nothing is read ahead of what was asked for, so a response arrives as the server sends it. */
@@ -11054,7 +11297,7 @@ static void env_init(void) {
         if (!q || q == *e || !strncmp(*e, "PICOSOFT_", 9) || !strncmp(*e, "DYLD_", 5) || !strncmp(*e, "LD_", 3)) continue;
         char *k = need(strndup(*e, (size_t)(q - *e)));
         bool no = false;
-        for (int i = 0; skip[i] && !ps_opt.guest_env; i++) no |= !strcmp(k, skip[i]);
+        for (int i = 0; skip[i] && !ps_opt.guest_env; i++) if (!strcmp(k, skip[i])) { no = true; break; }
         if (!no) env_set(k, q + 1);
         free(k);
     }

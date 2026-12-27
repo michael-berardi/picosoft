@@ -189,7 +189,7 @@ fn run(args: &[String]) -> Result<i32, String> {
     }
     if !child { update::notice_before_run(); }
     let mut settings = json!({
-        "exe": exe, "bottle": dir, "bottle_name": r.bottle, "self": myself()?, "gui": r.gui, "headless": r.headless, "lf": r.lf,
+        "exe": exe, "bottle": dir, "bottle_name": r.bottle, "self": myself()?, "backend": r.backend, "gui": r.gui, "headless": r.headless, "lf": r.lf,
         "guest_env": std::env::var("PICOSOFT_GUEST_ENV").is_ok(), "timeout_ms": r.timeout, "args": r.args, "env": r.env,
     });
     if !r.screenshot.is_empty() { settings["screenshot"] = json!(r.screenshot); }

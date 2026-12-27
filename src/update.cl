@@ -220,7 +220,7 @@ fn check_now(seconds: u64) -> UpdateState {
 
 /// Release archive for this system, named as the release build script names it.
 pub fn asset_name(version: &str, os: &str, arch: &str) -> String {
-    let cpu = if arch == "x86_64" { "x64" } else if os == "macos" && arch == "aarch64" { "arm64" } else { arch };
+    let cpu = if arch == "x86_64" { "x64" } else if arch == "aarch64" { "arm64" } else { arch };
     format!("picosoft-{}-{}-{}.tar.gz", version, os, cpu)
 }
 
@@ -580,6 +580,7 @@ fn version_comparison() {
 fn asset_names_match_release_builds() {
     assert_eq!(asset_name("0.2.0", "macos", "aarch64"), "picosoft-0.2.0-macos-arm64.tar.gz".to_string());
     assert_eq!(asset_name("0.2.0", "linux", "x86_64"), "picosoft-0.2.0-linux-x64.tar.gz".to_string());
+    assert_eq!(asset_name("0.2.0", "linux", "aarch64"), "picosoft-0.2.0-linux-arm64.tar.gz".to_string());
 }
 
 #[test]

@@ -53,9 +53,9 @@ void ps_text_draw(PsBitmap *bm, const PsFont *f, const u16 *s, int n, int x, int
 
 bool ps_gui_available(void) { return false; }
 int ps_gui_loop(void) { return 1; }
-void ps_gui_open(u64 hwnd, int x, int y, int w, int h, const char *title) { (void)hwnd; (void)x; (void)y; (void)w; (void)h; (void)title; }
+void ps_gui_open(u64 hwnd, int x, int y, int w, int h, u32 style, const char *title) { (void)hwnd; (void)x; (void)y; (void)w; (void)h; (void)style; (void)title; }
 void ps_gui_close(u64 hwnd) { (void)hwnd; }
 void ps_gui_title(u64 hwnd, const char *title) { (void)hwnd; (void)title; }
 void ps_gui_show(u64 hwnd, bool on) { (void)hwnd; (void)on; }
 void ps_gui_blit(u64 hwnd, const u32 *px, int w, int h) { (void)hwnd; (void)px; (void)w; (void)h; }
-int ps_gui_message_box(const char *text, const char *title, u32 type) { (void)type; fprintf(stderr, "[%s] %s\n", title, text); return 1; }
+int ps_gui_message_box(const char *text, const char *title, u32 type) { (void)type; fprintf(stderr, "[%s] %s\n", title ? title : "", text ? text : ""); return 1; }

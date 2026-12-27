@@ -90,9 +90,9 @@ pub fn parse(line: &str) -> Result<Vec<Step>, String> {
             continue;
         }
         let mut digit = String::new();
-        if ch == '>' && (word == "1" || word == "2") {
+        if target == 0 && ch == '>' && (word == "1" || word == "2") {
             digit = word.clone();
-            now.raw = now.raw[..now.raw.len() - 1].to_string();
+            if !now.raw.is_empty() { now.raw = now.raw[..now.raw.len() - 1].to_string(); }
             word = String::new();
         }
         if !word.is_empty() {
@@ -681,8 +681,14 @@ impl Shell {
         if name == "if" { self.condition(s.raw.trim_start(), st); return st.next == ON; }
         if self.delays(format!("{}{}{}{}", s.raw, s.out, s.input, s.err).as_str(), st) { return false; }
         let rest: Vec<String> = s.words[1..].to_vec();
-        let files: Vec<String> = rest.iter().filter(|w| !(w.starts_with("/") && w.len() <= 3)).cloned().collect::<Vec<String>>();
-        let after = s.raw.trim_start().split_once(' ').map(|(_, r)| r.to_string()).unwrap_or(String::new());
+        let is_switch = |w: &str| {
+            let l = w.to_lowercase();
+            matches!(l.as_str(), "/s" | "/q" | "/f" | "/d" | "/b" | "/y" | "/-y" | "/p" | "/a" | "/w" | "/l" | "/v" | "/n" | "/k")
+                && !std::path::Path::new(w).exists()
+        };
+        let files: Vec<String> = rest.iter().filter(|w| !is_switch(w.as_str())).cloned().collect::<Vec<String>>();
+        let trimmed = s.raw.trim_start();
+        let after = trimmed.find(|c: char| c == ' ' || c == '\t').map(|i| trimmed[i + 1..].to_string()).unwrap_or(String::new());
         let has = |n: usize| files.len() >= n;
         let code = match name.as_str() {
             "exit" => {
@@ -735,7 +741,13 @@ impl Shell {
                 }
             }
             "mkdir" | "md" => attempt(has(1) && std::fs::create_dir_all(self.host(files[0].as_str()).as_str()).is_ok()),
-            "rmdir" | "rd" => attempt(has(1) && std::fs::remove_dir(self.host(files[0].as_str()).as_str()).is_ok()),
+            "rmdir" | "rd" => {
+                let recursive = rest.iter().any(|w| w.to_lowercase() == "/s");
+                attempt(has(1) && files.iter().all(|f| {
+                    let p = self.host(f.as_str());
+                    if recursive { std::fs::remove_dir_all(p.as_str()).is_ok() } else { std::fs::remove_dir(p.as_str()).is_ok() }
+                }))
+            }
             "del" | "erase" => attempt(has(1) && files.iter().all(|f| std::fs::remove_file(self.host(f.as_str()).as_str()).is_ok())),
             "copy" => attempt(has(2) && std::fs::copy(self.host(files[0].as_str()).as_str(), self.host(files[1].as_str()).as_str()).is_ok()),
             "move" | "ren" | "rename" => attempt(has(2) && std::fs::rename(self.host(files[0].as_str()).as_str(), self.host(files[1].as_str()).as_str()).is_ok()),
@@ -913,4 +925,14 @@ fn batch_files_join_lines_and_read_nul() {
     assert!(code == 0 && out.is_empty());
     let (code, out, _) = tried("nul2", "type NUL >OUT && echo y>>OUT\n");
     assert!(code == 0 && out == "y|");
+}
+
+#[test]
+fn rmdir_recursive_and_redir_edge() {
+    let steps = parse("echo hi > 1>foo").unwrap();
+    assert_eq!(steps.len(), 1);
+    assert_eq!(steps[0].out, "foo".to_string());
+    let (code, out, _) = tried("rmdirsq", "mkdir DIR/tree/sub\necho x>DIR/tree/sub/f.txt\nrmdir /s /q DIR/tree\nif not exist DIR/tree echo gone>OUT\n");
+    assert_eq!(code, 0);
+    assert_eq!(out, "gone|".to_string());
 }

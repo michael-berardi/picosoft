@@ -8,6 +8,7 @@ fetch() { curl --fail --silent --show-error --location --proto '=https' --proto-
 case "$(uname -s)" in Darwin) os=macos ;; Linux) os=linux ;; *) echo "install: unsupported system $(uname -s)" >&2; exit 1 ;; esac
 arch="$(uname -m)"
 [ "$arch" = x86_64 ] && arch=x64
+[ "$arch" = aarch64 ] && arch=arm64
 version="${PICOSOFT_VERSION:-}"
 [ -n "$version" ] || version="$(fetch "https://api.github.com/repos/$repo/releases/latest" | sed -n 's/.*"tag_name": *"v\{0,1\}\([0-9][0-9.]*\)".*/\1/p' | head -n 1)"
 [ -n "$version" ] || { echo "install: cannot read the latest release version" >&2; exit 1; }

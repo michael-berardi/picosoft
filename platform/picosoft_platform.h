@@ -33,7 +33,7 @@ struct Op;
 struct Block;
 /* Where a walk up the stack goes on when it reaches the start of a callback: the registers of the calling code. */
 typedef struct Link { u64 r[16]; Xmm x[10]; const u8 *ctx; } Link;
-typedef struct Frame { jmp_buf jb; u64 top; struct Frame *prev; const Link *link; } Frame;
+typedef struct Frame { jmp_buf jb; u64 top; struct Frame *prev; const Link *link; void *pool; } Frame;
 
 enum { RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI, R8, R9, R10, R11, R12, R13, R14, R15, RZERO, RGS, RFS, REA };
 
@@ -50,10 +50,10 @@ typedef struct Cpu {
     u64 rip;
     const struct Op *volatile cur;
     struct Block **tab;
-    struct Op *arena, *arena_at, *arena_end;
-    struct Block *blocks;
-    size_t block_n;
-    u32 gen, epoch;
+    void *pool;
+    u32 gen, pool_id;
+    u8 guard_off;
+    struct Cpu *next_cpu, *prev_cpu;
     Frame *frame;
     const Link *link;       /* for the next frame */
     const u8 *walk;         /* context being unwound while its handler runs */
@@ -126,14 +126,17 @@ void ps_native_enter(Cpu *c);
 
 /* ---- exceptions ---- */
 u64 ps_lookup_entry(u64 pc, u64 *base);
+bool ps_add_func_table(u64 table, u32 count, u64 base);
+bool ps_del_func_table(u64 table);
 u64 ps_virtual_unwind(u32 type, u64 base, u64 pc, u64 fe, u8 *ctx, u64 *data, u64 *frame);
 void ps_capture(Cpu *c, u8 *ctx);
 _Noreturn void ps_restore(Cpu *c, const u8 *ctx);
 _Noreturn void ps_dispatch(Cpu *c, u8 *rec, u8 *ctx);
 _Noreturn void ps_unwind_ex(Cpu *c, u64 frame, u64 ip, u8 *rec, u64 val);
 extern u64 ps_unhandled_filter;
-extern u64 ps_veh[32];
-extern int ps_veh_n;
+u64 ps_veh_add(u32 first, u64 fn);
+u32 ps_veh_remove(u64 fn);
+void ps_tls_zero_slot(u32 slot);
 
 /* ---- Win32 layer ---- */
 typedef struct Options {
@@ -141,6 +144,7 @@ typedef struct Options {
     char *bottle_name;
     char *screenshot;
     char *cmdline;                 /* exact command line given by a parent program */
+    char *backend;
     bool guest_env;                /* env is already a complete Windows environment */
     char **argv; int argc;
     char **env; int envc;
@@ -155,6 +159,7 @@ _Noreturn void ps_fatal(u32 code, const char *fmt, ...) __attribute__((format(pr
 bool ps_is_code(u64 addr);
 void ps_api_table(const ApiDef **begin, const ApiDef **end);
 bool ps_dll_path(const char *name, char *out, size_t n);
+bool ps_host_to_win(const char *host, char *out, size_t cap);
 u32 ps_utf16_to_8(const u16 *s, i64 n, char *out, u32 cap);
 u32 ps_utf8_to_16(const char *s, i64 n, u16 *out, u32 cap);
 
@@ -166,7 +171,7 @@ void ps_text_size(const PsFont *f, const u16 *s, int n, int *w, int *h, int *asc
 void ps_text_draw(PsBitmap *bm, const PsFont *f, const u16 *s, int n, int x, int y, u32 color, PsClip clip);
 bool ps_gui_available(void);
 int ps_gui_loop(void);                 /* runs on the host's main thread */
-void ps_gui_open(u64 hwnd, int x, int y, int w, int h, const char *title);
+void ps_gui_open(u64 hwnd, int x, int y, int w, int h, u32 style, const char *title);
 void ps_gui_close(u64 hwnd);
 void ps_gui_title(u64 hwnd, const char *title);
 void ps_gui_show(u64 hwnd, bool on);

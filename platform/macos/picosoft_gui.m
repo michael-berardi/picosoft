@@ -124,6 +124,7 @@ void ps_text_draw(PsBitmap *bm, const PsFont *f, const u16 *s, int n, int x, int
 @interface PsView : NSView
 @property(nonatomic) u64 hwnd;
 @property(nonatomic) CGImageRef image;
+@property(nonatomic) NSEventModifierFlags lastMods;
 @end
 @interface PsHostWindow : NSObject <NSWindowDelegate>
 @property(nonatomic, strong) NSWindow *window;
@@ -160,21 +161,45 @@ static u32 vk_of(NSEvent *e) {
     CGContextDrawImage(g, CGRectMake(0, 0, CGImageGetWidth(_image), h), _image);
 }
 - (void)mouse:(NSEvent *)e message:(u32)m wheel:(int)wheel {
-    NSPoint p = [self convertPoint:e.locationInWindow fromView:nil];
+    NSPoint p;
+    if (m == 0x20A) {
+        NSPoint sp = [self.window convertPointToScreen:e.locationInWindow];
+        CGFloat sh = NSScreen.screens.count ? NSScreen.screens[0].frame.size.height : 0;
+        p = NSMakePoint(sp.x, sh - sp.y);
+    } else {
+        p = [self convertPoint:e.locationInWindow fromView:nil];
+    }
     NSUInteger b = NSEvent.pressedMouseButtons;
-    u64 w = (b & 1 ? 1 : 0) | (b & 2 ? 2 : 0) | (e.modifierFlags & NSEventModifierFlagShift ? 4 : 0) | (e.modifierFlags & NSEventModifierFlagControl ? 8 : 0);
+    u64 w = (b & 1 ? 1 : 0) | (b & 2 ? 2 : 0) | (b & 4 ? 16 : 0) | (e.modifierFlags & NSEventModifierFlagShift ? 4 : 0) | (e.modifierFlags & NSEventModifierFlagControl ? 8 : 0);
     ps_gui_event(_hwnd, m, w | (u64)(u16)wheel << 16, (u64)(u16)(int)p.x | (u64)(u16)(int)p.y << 16);
 }
 - (void)mouseDown:(NSEvent *)e { [self mouse:e message:e.clickCount == 2 ? 0x203 : 0x201 wheel:0]; }
 - (void)mouseUp:(NSEvent *)e { [self mouse:e message:0x202 wheel:0]; }
 - (void)rightMouseDown:(NSEvent *)e { [self mouse:e message:0x204 wheel:0]; }
 - (void)rightMouseUp:(NSEvent *)e { [self mouse:e message:0x205 wheel:0]; }
+- (void)otherMouseDown:(NSEvent *)e { if (e.buttonNumber == 2) [self mouse:e message:e.clickCount == 2 ? 0x209 : 0x207 wheel:0]; }
+- (void)otherMouseUp:(NSEvent *)e { if (e.buttonNumber == 2) [self mouse:e message:0x208 wheel:0]; }
+- (void)otherMouseDragged:(NSEvent *)e { if (e.buttonNumber == 2) [self mouse:e message:0x200 wheel:0]; }
 - (void)mouseMoved:(NSEvent *)e { [self mouse:e message:0x200 wheel:0]; }
 - (void)mouseDragged:(NSEvent *)e { [self mouse:e message:0x200 wheel:0]; }
 - (void)rightMouseDragged:(NSEvent *)e { [self mouse:e message:0x200 wheel:0]; }
 - (void)scrollWheel:(NSEvent *)e {
     int d = (int)(e.scrollingDeltaY * (e.hasPreciseScrollingDeltas ? 4 : 120));
     if (d) [self mouse:e message:0x20A wheel:d > 32000 ? 32000 : d < -32000 ? -32000 : d];
+}
+- (void)flagsChanged:(NSEvent *)e {
+    NSEventModifierFlags cur = e.modifierFlags, diff = cur ^ _lastMods;
+    _lastMods = cur;
+    static const struct { NSEventModifierFlags mask; u32 vk; } map[] = {
+        {NSEventModifierFlagShift, 0x10},
+        {NSEventModifierFlagControl, 0x11},
+        {NSEventModifierFlagOption, 0x12},
+    };
+    for (size_t i = 0; i < sizeof map / sizeof *map; i++) {
+        if (!(diff & map[i].mask)) continue;
+        BOOL down = (cur & map[i].mask) != 0;
+        ps_gui_event(_hwnd, down ? 0x100 : 0x101, map[i].vk, down ? (1 | (u64)e.keyCode << 16) : (0xC0000001u | (u64)e.keyCode << 16));
+    }
 }
 - (void)keyDown:(NSEvent *)e {
     u32 v = vk_of(e);
@@ -203,90 +228,114 @@ bool ps_gui_available(void) { return true; }
 
 static PsHostWindow *host_of(u64 h) { return g_host[@(h)]; }
 
-void ps_gui_open(u64 hwnd, int x, int y, int w, int h, const char *title) {
-    NSString *t = [NSString stringWithUTF8String:title ? title : ""];
-    dispatch_async(dispatch_get_main_queue(), ^{
-        PsHostWindow *o = [PsHostWindow new];
-        NSRect r = NSMakeRect(0, 0, w > 0 ? w : 1, h > 0 ? h : 1);
-        o.window = [[NSWindow alloc] initWithContentRect:r styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable backing:NSBackingStoreBuffered defer:YES];
-        o.window.releasedWhenClosed = NO;
-        o.window.title = t ? t : @"";
-        o.view = [[PsView alloc] initWithFrame:r];
-        o.view.hwnd = hwnd;
-        o.window.contentView = o.view;
-        o.window.acceptsMouseMovedEvents = YES;
-        o.window.delegate = o;
-        if (x > 0 || y > 0) {
-            NSRect s = NSScreen.mainScreen.visibleFrame;
-            [o.window setFrameTopLeftPoint:NSMakePoint(NSMinX(s) + x, NSMaxY(s) - y)];
-        } else [o.window center];
-        g_host[@(hwnd)] = o;
-    });
+void ps_gui_open(u64 hwnd, int x, int y, int w, int h, u32 style, const char *title) {
+    @autoreleasepool {
+        NSString *t = [NSString stringWithUTF8String:title ? title : ""];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            PsHostWindow *o = [PsHostWindow new];
+            NSRect r = NSMakeRect(0, 0, w > 0 ? w : 1, h > 0 ? h : 1);
+            NSWindowStyleMask mask;
+            if ((style & 0x80000000u) && !(style & 0x00C00000u)) {
+                mask = NSWindowStyleMaskBorderless;
+            } else {
+                mask = NSWindowStyleMaskTitled;
+                if (style & 0x00080000u) mask |= NSWindowStyleMaskClosable;
+                if (style & 0x00020000u) mask |= NSWindowStyleMaskMiniaturizable;
+                if (style & 0x00040000u) mask |= NSWindowStyleMaskResizable;
+                if (!(style & 0x00CE0000u)) mask = NSWindowStyleMaskBorderless;
+            }
+            o.window = [[NSWindow alloc] initWithContentRect:r styleMask:mask backing:NSBackingStoreBuffered defer:YES];
+            o.window.releasedWhenClosed = NO;
+            o.window.title = t ? t : @"";
+            o.view = [[PsView alloc] initWithFrame:r];
+            o.view.hwnd = hwnd;
+            o.window.contentView = o.view;
+            o.window.acceptsMouseMovedEvents = YES;
+            o.window.delegate = o;
+            if (x != INT32_MIN) {
+                NSRect s = NSScreen.mainScreen.visibleFrame;
+                int py = y == INT32_MIN ? 0 : y;
+                [o.window setFrameTopLeftPoint:NSMakePoint(NSMinX(s) + x, NSMaxY(s) - py)];
+            } else [o.window center];
+            g_host[@(hwnd)] = o;
+        });
+    }
 }
 
 void ps_gui_close(u64 hwnd) {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        PsHostWindow *o = host_of(hwnd);
-        o.window.delegate = nil;
-        [o.window close];
-        [g_host removeObjectForKey:@(hwnd)];
-    });
+    @autoreleasepool {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            PsHostWindow *o = host_of(hwnd);
+            o.window.delegate = nil;
+            [o.window close];
+            [g_host removeObjectForKey:@(hwnd)];
+        });
+    }
 }
 
 void ps_gui_title(u64 hwnd, const char *title) {
-    NSString *t = [NSString stringWithUTF8String:title ? title : ""];
-    dispatch_async(dispatch_get_main_queue(), ^{ host_of(hwnd).window.title = t ? t : @""; });
+    @autoreleasepool {
+        NSString *t = [NSString stringWithUTF8String:title ? title : ""];
+        dispatch_async(dispatch_get_main_queue(), ^{ host_of(hwnd).window.title = t ? t : @""; });
+    }
 }
 
 void ps_gui_show(u64 hwnd, bool on) {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        PsHostWindow *o = host_of(hwnd);
-        if (!on) { [o.window orderOut:nil]; return; }
-        [o.window makeKeyAndOrderFront:nil];
-        [o.window makeFirstResponder:o.view];
-        [NSApp activateIgnoringOtherApps:YES];
-    });
+    @autoreleasepool {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            PsHostWindow *o = host_of(hwnd);
+            if (!on) { [o.window orderOut:nil]; return; }
+            [o.window makeKeyAndOrderFront:nil];
+            [o.window makeFirstResponder:o.view];
+            [NSApp activateIgnoringOtherApps:YES];
+        });
+    }
 }
 
 void ps_gui_blit(u64 hwnd, const u32 *px, int w, int h) {
     if (w < 1 || h < 1) return;
-    CFDataRef d = CFDataCreate(NULL, (const UInt8 *)px, (CFIndex)w * h * 4);
-    if (!d) return;
-    CGDataProviderRef p = CGDataProviderCreateWithCFData(d);
-    CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB();
-    CGImageRef im = CGImageCreate((size_t)w, (size_t)h, 8, 32, (size_t)w * 4, rgb, (CGBitmapInfo)kCGImageAlphaNoneSkipFirst | kCGBitmapByteOrder32Little, p, NULL, false, kCGRenderingIntentDefault);
-    CGColorSpaceRelease(rgb);
-    CGDataProviderRelease(p);
-    CFRelease(d);
-    dispatch_async(dispatch_get_main_queue(), ^{
-        PsView *v = host_of(hwnd).view;
-        if (!v) { CGImageRelease(im); return; }
-        CGImageRelease(v.image);
-        v.image = im;
-        v.needsDisplay = YES;
-    });
+    @autoreleasepool {
+        CFDataRef d = CFDataCreate(NULL, (const UInt8 *)px, (CFIndex)w * h * 4);
+        if (!d) return;
+        CGDataProviderRef p = CGDataProviderCreateWithCFData(d);
+        CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB();
+        CGImageRef im = CGImageCreate((size_t)w, (size_t)h, 8, 32, (size_t)w * 4, rgb, (CGBitmapInfo)kCGImageAlphaNoneSkipFirst | kCGImageByteOrder32Little, p, NULL, false, kCGRenderingIntentDefault);
+        CGColorSpaceRelease(rgb);
+        CGDataProviderRelease(p);
+        CFRelease(d);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            PsView *v = host_of(hwnd).view;
+            if (!v) { CGImageRelease(im); return; }
+            CGImageRelease(v.image);
+            v.image = im;
+            v.needsDisplay = YES;
+        });
+    }
 }
 
 int ps_gui_message_box(const char *text, const char *title, u32 type) {
-    NSString *t = [NSString stringWithUTF8String:text], *k = [NSString stringWithUTF8String:title];
-    static const struct { const char *b[3]; int r[3]; } sets[6] = {
-        {{"OK"}, {1}}, {{"OK", "Cancel"}, {1, 2}}, {{"Abort", "Retry", "Ignore"}, {3, 4, 5}},
-        {{"Yes", "No", "Cancel"}, {6, 7, 2}}, {{"Yes", "No"}, {6, 7}}, {{"Retry", "Cancel"}, {4, 2}},
-    };
-    u32 set = (type & 15) < 6 ? type & 15 : 0;
-    __block int got = 1;
-    void (^ask)(void) = ^{
-        NSAlert *a = [NSAlert new];
-        a.messageText = k ? k : @"";
-        a.informativeText = t ? t : @"";
-        a.alertStyle = (type & 0xF0) == 0x10 ? NSAlertStyleCritical : NSAlertStyleInformational;
-        for (int i = 0; i < 3 && sets[set].b[i]; i++) [a addButtonWithTitle:[NSString stringWithUTF8String:sets[set].b[i]]];
-        [NSApp activateIgnoringOtherApps:YES];
-        NSInteger i = [a runModal] - NSAlertFirstButtonReturn;
-        got = i >= 0 && i < 3 && sets[set].b[i] ? sets[set].r[i] : 1;
-    };
-    if ([NSThread isMainThread]) ask(); else dispatch_sync(dispatch_get_main_queue(), ask);
-    return got;
+    @autoreleasepool {
+        NSString *t = [NSString stringWithUTF8String:text ? text : ""];
+        NSString *k = [NSString stringWithUTF8String:title ? title : ""];
+        static const struct { const char *b[3]; int r[3]; } sets[6] = {
+            {{"OK"}, {1}}, {{"OK", "Cancel"}, {1, 2}}, {{"Abort", "Retry", "Ignore"}, {3, 4, 5}},
+            {{"Yes", "No", "Cancel"}, {6, 7, 2}}, {{"Yes", "No"}, {6, 7}}, {{"Retry", "Cancel"}, {4, 2}},
+        };
+        u32 set = (type & 15) < 6 ? type & 15 : 0;
+        __block int got = 1;
+        void (^ask)(void) = ^{
+            NSAlert *a = [NSAlert new];
+            a.messageText = k ? k : @"";
+            a.informativeText = t ? t : @"";
+            a.alertStyle = (type & 0xF0) == 0x10 ? NSAlertStyleCritical : NSAlertStyleInformational;
+            for (int i = 0; i < 3 && sets[set].b[i]; i++) [a addButtonWithTitle:[NSString stringWithUTF8String:sets[set].b[i]]];
+            [NSApp activateIgnoringOtherApps:YES];
+            NSInteger i = [a runModal] - NSAlertFirstButtonReturn;
+            got = i >= 0 && i < 3 && sets[set].b[i] ? sets[set].r[i] : 1;
+        };
+        if ([NSThread isMainThread]) ask(); else dispatch_sync(dispatch_get_main_queue(), ask);
+        return got;
+    }
 }
 
 int ps_gui_loop(void) {

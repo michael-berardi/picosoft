@@ -310,10 +310,20 @@ API(CertAddStoreToCollection) {
 }
 API(CertGetEnhancedKeyUsage) {
     WinCertContext *ctx = P(WinCertContext, 0);
-    u32 *len = P(u32, 3);
-    if (!ctx || !len) return fail(c, E_PARAM);
-    *len = 0;
-    return fail(c, 0x80092004u); /* CRYPT_E_NOT_FOUND => no EKU restriction, valid for all uses */
+    u32 flags = U(1);
+    u8 *out = P(u8, 2);
+    u32 *pcb = P(u32, 3);
+    if (!ctx || !pcb) return fail(c, E_PARAM);
+    /* EXT_ONLY (2) or PROP_ONLY (4) returns FALSE + CRYPT_E_NOT_FOUND when absent (used by CPython _ssl). */
+    if (flags & (2u | 4u)) { *pcb = 0; return fail(c, 0x80092004u); }
+    /* flags == 0 with no EKU restriction returns TRUE + cUsageIdentifier = 0 + CRYPT_E_NOT_FOUND (used by curl). */
+    u32 need_sz = ps_bias ? 8u : 16u;
+    if (!out) { *pcb = need_sz; set_err(c, 0x80092004u); return 1; }
+    if (*pcb < need_sz) { *pcb = need_sz; return fail(c, E_MORE); }
+    memset(out, 0, need_sz);
+    *pcb = need_sz;
+    set_err(c, 0x80092004u);
+    return 1;
 }
 API(CertEnumCRLsInStore) {
     if (!A(0)) return fail(c, E_HANDLE);

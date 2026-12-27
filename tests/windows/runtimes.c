@@ -345,7 +345,13 @@ int main(void) {
         if (cc) {
             DWORD sz = 0;
             BOOL ok = CertGetEnhancedKeyUsage(cc, 0, NULL, &sz);
-            CHECK(!ok && GetLastError() == (DWORD)CRYPT_E_NOT_FOUND, "CertGetEnhancedKeyUsage CRYPT_E_NOT_FOUND");
+            CHECK(ok && sz == sizeof(CERT_ENHKEY_USAGE) && GetLastError() == (DWORD)CRYPT_E_NOT_FOUND, "CertGetEnhancedKeyUsage flags=0 size");
+            CERT_ENHKEY_USAGE eku = {0};
+            ok = CertGetEnhancedKeyUsage(cc, 0, &eku, &sz);
+            CHECK(ok && eku.cUsageIdentifier == 0 && GetLastError() == (DWORD)CRYPT_E_NOT_FOUND, "CertGetEnhancedKeyUsage flags=0 empty");
+            sz = 99;
+            ok = CertGetEnhancedKeyUsage(cc, CERT_FIND_EXT_ONLY_ENHKEY_USAGE_FLAG, NULL, &sz);
+            CHECK(!ok && sz == 0 && GetLastError() == (DWORD)CRYPT_E_NOT_FOUND, "CertGetEnhancedKeyUsage EXT_ONLY CRYPT_E_NOT_FOUND");
             CertFreeCertificateContext(cc);
         }
         CHECK(CertEnumCRLsInStore(col, NULL) == NULL && GetLastError() == (DWORD)CRYPT_E_NOT_FOUND, "CertEnumCRLsInStore");

@@ -262,7 +262,8 @@ static u64 now_ft(void) { struct timespec t; clock_gettime(CLOCK_REALTIME, &t); 
 enum { T_FREE, T_FILE, T_FIND, T_EVENT, T_MUTEX, T_SEM, T_THREAD, T_PROC, T_KEY, T_TIMER, T_MAP, T_JOB, T_TOKEN, T_HASH, T_ALG, T_HTTP, T_PORT, T_SNAP, T_BKEY };
 typedef struct Obj {
     int type, refs, fd, pidfd;
-    bool async, anon_pipe;
+    bool async, anon_pipe, reaping;
+    u32 killing;
     char *path;                 /* files: host path; keys: registry path */
     bool dir, append, tty, signaled, manual, sock, del, inherit;
     i32 count, max;
@@ -2491,7 +2492,7 @@ API(TerminateProcess) {
     if (!o) return 0;
     if (o == &g_self_proc) ps_exit(U(1));
     pthread_mutex_lock(&g_lock);
-    u32 e = o->signaled ? E_ACCESS : kill(o->pid,SIGKILL) ? err_of(errno) : 0;
+    u32 e = o->signaled || o->reaping ? E_ACCESS : kill(o->pid,SIGKILL) ? err_of(errno) : 0;
     if (!e) { o->max=1; o->count=I(1); }
     pthread_mutex_unlock(&g_lock);
     return e ? fail(c,e) : 1;
@@ -2547,6 +2548,14 @@ static u32 proc_end(pid_t pid, int from) { /* waits for a program that we starte
 }
 static void *proc_wait(void *a) {
     Obj *o = a;
+    /* Wait without reaping first. Keep the pid reserved while a job
+     * snapshot is walking this process outside the handle lock. */
+    siginfo_t si = {0};
+    while (waitid(P_PID,o->pid,&si,WEXITED|WNOWAIT) && errno == EINTR) {}
+    pthread_mutex_lock(&g_lock);
+    o->reaping = true;
+    while (o->killing) pthread_cond_wait(&g_cond,&g_lock);
+    pthread_mutex_unlock(&g_lock);
     u32 code = proc_end(o->pid, o->fd);
     pthread_mutex_lock(&g_lock);
     if (o->max) code = (u32)o->count;
@@ -2785,6 +2794,19 @@ API(SetInformationJobObject) {
 API(QueryInformationJobObject) {
     HOBJ j = h_get(c, A(0), T_JOB);
     if (!j) return 0;
+    if (U(1) == 3) { /* JobObjectBasicProcessIdList */
+        if (!A(2) || U(3)<8) return fail(c,24);
+        u32 cap = (U(3)-8)/8, n = 0;
+        pthread_mutex_lock(&g_lock);
+        for (Obj *p=g_children; p; p=p->next) if (p->job == j) {
+            if (n < cap) P(u64,2)[1+n] = p->pid;
+            n++;
+        }
+        pthread_mutex_unlock(&g_lock);
+        P(u32,2)[0] = n; P(u32,2)[1] = n < cap ? n : cap;
+        PUT(u32,4,8+8*n);
+        return n <= cap ? 1 : fail(c,234);
+    }
     u32 n = U(1) == 9 ? 144 : U(1) == 2 ? 64 : 0;
     if (!n || !A(2) || U(3) < n) return fail(c, E_PARAM);
     memset(P(void,2), 0, n); P(u32,2)[4] = j->max; PUT(u32,4,n); return 1;
@@ -2816,11 +2838,25 @@ static void kill_tree(pid_t pid) { /* a job ends with everything that its progra
     kill(pid, SIGKILL);
     for (int i = 0; i < n && i < 256; i++) kill_tree(kids[i]);
 }
+/* Called and returned with g_lock held. The reaper owns a reference
+ * until killing drops to zero. No /proc or process-tree I/O under g_lock. */
 static void job_end(Obj *j, u32 code) {
-    for (Obj *p = g_children; p; p = p->next) if (p->job == j && !p->signaled) {
+    size_t cap = 0, n = 0;
+    for (Obj *p = g_children; p; p = p->next) cap++;
+    if (!cap) return;
+    Obj **list = need(calloc(cap,sizeof *list));
+    for (Obj *p = g_children; p; p = p->next) {
+        if (!p->job || (j ? p->job != j : !(p->job->max & 0x2000)) || p->reaping) continue;
         p->max = 1; p->count = code;
-        kill_tree(p->pid);
+        p->killing++;
+        list[n++] = p;
     }
+    pthread_mutex_unlock(&g_lock);
+    for (size_t i=0; i<n; i++) kill_tree(list[i]->pid);
+    pthread_mutex_lock(&g_lock);
+    for (size_t i=0; i<n; i++) list[i]->killing--;
+    pthread_cond_broadcast(&g_cond);
+    free(list);
 }
 API(TerminateJobObject) {
     HOBJ j = h_get(c, A(0), T_JOB);
@@ -10318,7 +10354,7 @@ _Noreturn void ps_exit(u32 code) {
     if (g_tio_set) tcsetattr(0, TCSANOW, &g_tio);
     fflush(stderr);
     if (!pthread_mutex_trylock(&g_lock)) {
-        for (Obj *p = g_children; p; p = p->next) if (p->job && (p->job->max & 0x2000)) kill_tree(p->pid);
+        job_end(NULL,0xC000013A);
         pthread_mutex_unlock(&g_lock);
     }
     ipc_end();

@@ -34,7 +34,7 @@ Unreleased. **20 fixed, 29 left.** Each numbered row tracks one finding or relat
 25. Left — Replaced the 32-slot temporary ring with API-scoped scratch lists and per-callback fault cleanup. Nested callback regression exercises 96 environment queries. Escaping results and asynchronous consumers still need lifetime review.
 26. Fixed — macOS copy no longer unlinks before validating; IsWow64Process writes its output.
 27. Left — 4 KiB private commit/protection tracking, VirtualQuery coalescing, range validation, zero-on-recommit and per-page execute checks. Mixed host pages use union permissions; individual data access restrictions, guard flags and image protection changes remain inexact.
-28. Left — job references, kill-on-close and membership implemented; job termination still traverses children under lock. No nested accounting.
+28. Left — Job termination and kill-on-close snapshot children under lock and walk trees outside it; reaping waits for snapshot users. Added basic process ID list queries. Nested jobs and accounting remain unsupported.
 29. Fixed — affinity shift bounds, dynamic timezone initialization, TLS reuse and TLS/FLS bitmap locking.
 30. Left — suspended process startup and primary-thread waiting improved; full inherited handles, launch option forwarding, APCs, alternate users and ConPTY need more work.
 31. Fixed — socket readiness filtered by direction, completion associations synchronized, timed overlapped result waiting, SO_LINGER and larger select sets handled.

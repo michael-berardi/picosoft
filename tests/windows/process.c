@@ -100,6 +100,10 @@ int main(int argc, char **argv) {
     ULONGLONG t = GetTickCount64();
     sprintf(l, "cmd /c \"\"%s\" wait\"", me);
     CHECK(start(NULL, l, NULL, 1500) == 1 && !strcmp(got, "waits\r\n") && GetTickCount64() - t < 15000);
+    DWORD bytes = 0;
+    struct { DWORD assigned, active; ULONG_PTR ids[2]; } members;
+    CHECK(QueryInformationJobObject(job, JobObjectBasicProcessIdList, &members, sizeof members, &bytes));
+    CHECK(!members.assigned && !members.active);
     puts("all checks passed");
     return 0;
 }

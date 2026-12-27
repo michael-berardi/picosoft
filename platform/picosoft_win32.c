@@ -58,6 +58,7 @@
 #include <mach/mach_init.h>
 #include <malloc/malloc.h>
 #include <sys/clonefile.h>
+#include <sys/event.h>
 #if __has_include(<os/os_sync_wait_on_address.h>)
 #include <os/os_sync_wait_on_address.h>
 #endif
@@ -70,6 +71,7 @@ extern const ApiDef api_end[] __asm("section$end$__DATA$__psapi");
 #include <malloc.h>
 #include <sys/random.h>
 #include <sys/syscall.h>
+#include <sys/epoll.h>
 #include <linux/futex.h>
 #define SECT __attribute__((used, section("psapi")))
 extern const ApiDef __start_psapi[], __stop_psapi[];
@@ -250,7 +252,8 @@ static u64 now_ft(void) { struct timespec t; clock_gettime(CLOCK_REALTIME, &t); 
 /* ---- objects behind handles ---- */
 enum { T_FREE, T_FILE, T_FIND, T_EVENT, T_MUTEX, T_SEM, T_THREAD, T_PROC, T_KEY, T_TIMER, T_MAP, T_JOB, T_TOKEN, T_HASH, T_ALG, T_HTTP, T_PORT, T_SNAP, T_BKEY };
 typedef struct Obj {
-    int type, refs, fd;
+    int type, refs, fd, pidfd;
+    bool async, anon_pipe;
     char *path;                 /* files: host path; keys: registry path */
     bool dir, append, tty, signaled, manual, sock, del, inherit;
     i32 count, max;
@@ -360,7 +363,10 @@ static const char *obj_path(Obj *o, char *buf) { /* where an open file is now; N
 #endif
     return !lstat(buf, &b) && a.st_ino == b.st_ino && a.st_dev == b.st_dev ? buf : NULL;
 }
+static void file_detach(Obj *o);
+static u64 file_async(Cpu *c, Obj *o, bool write_op);
 static void obj_free(Obj *o) {
+    if (o->type==T_FILE && !o->pipe && o->fd>2) file_detach(o);
     if (o->pipe) pipe_free(o);
     if (o->shared) shared_free(o);
     if (o->type == T_FILE && o->fd > 2) {
@@ -649,6 +655,7 @@ static u64 open_file(Cpu *c, char *w, u32 acc, u32 disp, u32 fl) {
     char abs[PATH_MAX];
     u64 h = file_obj(fd, (link ? own_path(p, abs) : realpath(p, abs) != NULL) ? abs : p);
     Obj *o = h_raw(h);
+    o->async = !!(fl & 0x40000000);
     o->append = f & O_APPEND;
     o->del = fl & 0x04000000;
     set_err(c, there && (disp == 2 || disp == 4) ? E_AEXISTS : 0);
@@ -795,6 +802,7 @@ API(WriteFile) {
     HOBJ o = h_get(c, A(0), 0);
     int fd = o ? o->fd : -1;
     if (!o || (o->type != T_FILE)) return fail(c, E_HANDLE);
+    if (ov && (o->async || o->anon_pipe)) return file_async(c,o,true);
     if (o->pipe) return pipe_io(c, A(0), true, A(1), n, A(3), ov);
     if (ov && !o->tty) {
         u64 off = ((u64 *)ov)[2];
@@ -814,6 +822,7 @@ API(ReadFile) {
     PUT(u32, 3, 0);
     HOBJ o = h_get(c, A(0), T_FILE);
     if (!o) return 0;
+    if (ov && (o->async || o->anon_pipe)) return file_async(c,o,false);
     if (o->pipe) return pipe_io(c, A(0), false, A(1), U(2), A(3), ov);
     ssize_t k;
     struct stat st;
@@ -1298,7 +1307,9 @@ API(ReadConsoleInputW) { /* one key press per character */
     return 1;
 }
 API(PeekNamedPipe) { HOBJ o = h_get(c, A(0), T_FILE); int n = 0; if (o && o->pipe) return pipe_peek(c, A(0), A(1), U(2), A(3), A(4), A(5)); if (!o || ioctl(o->fd, FIONREAD, &n)) return fail(c, E_HANDLE); struct pollfd p = {o->fd, POLLIN, 0}; if (!n && poll(&p, 1, 0) > 0 && (p.revents & POLLHUP)) return fail(c, E_PIPE); PUT(u32, 3, 0); PUT(u32, 4, n); PUT(u32, 5, 0); return 1; }
-API(CreatePipe) { int f[2]; if (pipe(f)) return fail_errno(c); fcntl(f[0], F_SETFD, FD_CLOEXEC); fcntl(f[1], F_SETFD, FD_CLOEXEC); *P(u64, 0) = file_obj(f[0], NULL); *P(u64, 1) = file_obj(f[1], NULL); return 1; }
+API(CreatePipe) { int f[2]; if (pipe(f)) return fail_errno(c); fcntl(f[0], F_SETFD, FD_CLOEXEC); fcntl(f[1], F_SETFD, FD_CLOEXEC); u64 a=file_obj(f[0],NULL),b=file_obj(f[1],NULL);
+    pthread_mutex_lock(&g_lock); h_raw(a)->anon_pipe=h_raw(b)->anon_pipe=true; pthread_mutex_unlock(&g_lock);
+    *P(u64,0)=a; *P(u64,1)=b; return 1; }
 static u64 dup_handle(Cpu *c) {
     u64 h = A(1);
     HOBJ o = h_get(c, h, 0);
@@ -2497,6 +2508,7 @@ static void *proc_wait(void *a) {
     if (last) obj_free(o);
     return NULL;
 }
+#include "picosoft_wait.inc"
 /* Starts another PicoSoft for the program, or for a line of cmd.exe when exe is NULL. from: gets the pipe with its exit code. Returns an errno. */
 static int start_self(const char *exe, const char *cmdline, char **e, const char *cwd, const int fds[3], pid_t *pid, int *from, int gate) {
     int told[2];
@@ -2567,13 +2579,11 @@ static Obj *spawn(Cpu *c, const char *exe, const char *cmdline, char **env, cons
     if (primary) { primary->refs = 2; primary->exit = 259; primary->id = (u32)pid + 1; }
     pthread_mutex_lock(&g_lock);
     o->next = g_children; g_children = o;
-    pthread_t t;
-    if (pthread_create(&t, NULL, proc_wait, o)) {
+    if (!watch_child(o)) {
         g_children = o->next; pthread_mutex_unlock(&g_lock);
         kill(pid, SIGKILL); proc_end(pid, from); if (gate[1] >= 0) close(gate[1]); obj_free(o); set_err(c, E_MEM); return NULL;
     }
     pthread_mutex_unlock(&g_lock);
-    pthread_detach(t);
     return o;
 }
 static char *exe_search(Cpu *c, const char *name) { /* host path of a program, or NULL */
@@ -4676,7 +4686,7 @@ static void port_free(void *vp) {
     free(p);
 }
 typedef struct WBuf { u32 n, pad; u64 p; } WBuf;
-enum { OV_RECV, OV_SEND, OV_ACCEPT, OV_CONNECT, OV_PIPE_READ, OV_PIPE_WRITE, OV_PIPE_CONNECT };
+enum { OV_RECV, OV_SEND, OV_ACCEPT, OV_CONNECT, OV_PIPE_READ, OV_PIPE_WRITE, OV_PIPE_CONNECT, OV_ANON_READ, OV_ANON_WRITE };
 typedef struct Pend {
     int kind, fd, flags, other;     /* other: the socket that AcceptEx fills, or the flags to restore after ConnectEx */
     u64 ov, addr, addrn;            /* where the sender's address goes, or AcceptEx' buffer and sizes */
@@ -4730,6 +4740,19 @@ static bool pend_step(Pend *p, u32 *err) {
     if (p->pipe) return pipe_step(p, err);
     *err = 0;
     ssize_t r;
+    if (p->kind == OV_ANON_READ || p->kind == OV_ANON_WRITE) {
+        bool wr=p->kind==OV_ANON_WRITE;
+        if (p->bn==p->done) return true;
+        struct pollfd q={p->fd,wr?POLLOUT:POLLIN,0};
+        if (poll(&q,1,0)<=0) return false;
+        int fl=fcntl(p->fd,F_GETFL);
+        if (fl<0 || fcntl(p->fd,F_SETFL,fl|O_NONBLOCK)<0) {*err=err_of(errno); return true;}
+        r=wr?write(p->fd,(void *)(p->addr+p->done),p->bn-p->done):read(p->fd,(void *)p->addr,p->bn);
+        int e=errno; fcntl(p->fd,F_SETFL,fl);
+        if(r<0 && (e==EAGAIN || e==EINTR)) return false;
+        if(r<=0){*err=r==0||e==EPIPE?E_PIPE:err_of(e);return true;}
+        p->done+=r;return !wr || p->done==p->bn;
+    }
     if (p->kind == OV_RECV || p->kind == OV_SEND) {
         for (;;) {
             struct iovec v[16];
@@ -4791,7 +4814,7 @@ static void *pend_main(void *u) {
         q = need(realloc(q, n * sizeof *q));
         q[0] = (struct pollfd){g_wake[0], POLLIN, 0};
         nfds_t i = 1;
-        for (Pend *p = g_pend; p; p = p->next) q[i++] = (struct pollfd){p->fd, p->kind == OV_SEND || p->kind == OV_CONNECT || p->kind == OV_PIPE_WRITE ? POLLOUT : POLLIN, 0};
+        for (Pend *p = g_pend; p; p = p->next) q[i++] = (struct pollfd){p->fd, p->kind == OV_SEND || p->kind == OV_CONNECT || p->kind == OV_PIPE_WRITE || p->kind == OV_ANON_WRITE ? POLLOUT : POLLIN, 0};
         pthread_mutex_unlock(&g_pm);
         if (poll(q, n, -1) < 0 && errno != EINTR) usleep(1000);
         if (q[0].revents) { char b[64]; while (read(g_wake[0], b, sizeof b) == sizeof b) {} }
@@ -4800,7 +4823,7 @@ static void *pend_main(void *u) {
             Pend *k = *p;
             u32 err;
             bool ready_ = false;
-            short want = (k->kind == OV_SEND || k->kind == OV_CONNECT || k->kind == OV_PIPE_WRITE) ? POLLOUT : POLLIN;
+            short want = (k->kind == OV_SEND || k->kind == OV_CONNECT || k->kind == OV_PIPE_WRITE || k->kind == OV_ANON_WRITE) ? POLLOUT : POLLIN;
             for (i = 1; i < n; i++) if (q[i].fd == k->fd && (q[i].events & want) && (q[i].revents & (want | POLLERR | POLLHUP | POLLNVAL))) { ready_ = true; break; }
             if (k->pipe) for (Pend *e = g_pend; ready_ && e != k; e = e->next) if (e->pipe == k->pipe && e->kind == k->kind) ready_ = false; /* one after the other */
             if (!ready_ || !pend_step(k, &err)) { p = &k->next; continue; }
@@ -4950,7 +4973,7 @@ static u64 ov_result(Cpu *c, u64 ov, u64 n, u32 ms, bool timed_err) {
         while ((u32)__atomic_load_n(st, __ATOMIC_ACQUIRE) == PENDING) {
             u64 t = now_ns();
             if (end != ~0ull && t >= end) { pthread_mutex_unlock(&g_lock); return fail(c, timed_err ? 258 : 996); }
-            u64 left = end == ~0ull ? 50000000ull : (end - t < 50000000ull ? end - t : 50000000ull);
+            u64 left = end == ~0ull ? end : end-t;
             cond_wait_ns(&g_cond, &g_lock, left ? left : 1);
         }
         pthread_mutex_unlock(&g_lock);
@@ -4962,9 +4985,10 @@ static u64 ov_result(Cpu *c, u64 ov, u64 n, u32 ms, bool timed_err) {
 API(GetOverlappedResult) { return ov_result(c, A(1), A(2), I(3) ? 0xffffffffu : 0u, false); }
 API(GetOverlappedResultEx) { return ov_result(c, A(1), A(2), U(3), true); }
 API(WSAGetOverlappedResult) { PUT(u32, 4, 0); return ov_result(c, A(1), A(2), I(3) ? 0xffffffffu : 0u, false); }
-static int io_fd(u64 h) { pthread_mutex_lock(&g_lock); Obj *o = is_sock(h) ? NULL : h_raw(h); int fd = o ? o->pipe ? o->fd : -1 : sock_fd(h); pthread_mutex_unlock(&g_lock); return fd; }
-API(CancelIoEx) { int fd = io_fd(A(0)); return fd >= 0 && pend_cancel(fd, A(1)) ? 1 : fail(c, E_NOTFOUND); }
-API(CancelIo) { int fd = io_fd(A(0)); if (fd >= 0) pend_cancel(fd, 0); return 1; }
+#include "picosoft_fileio.inc"
+static int io_fd(u64 h) { pthread_mutex_lock(&g_lock); Obj *o = is_sock(h) ? NULL : h_raw(h); int fd = o ? o->type==T_FILE ? o->fd : -1 : sock_fd(h); pthread_mutex_unlock(&g_lock); return fd; }
+API(CancelIoEx) { int fd = io_fd(A(0)); return fd >= 0 && (pend_cancel(fd, A(1)) || disk_cancel(fd,A(1),false)) ? 1 : fail(c, E_NOTFOUND); }
+API(CancelIo) { int fd = io_fd(A(0)); if (fd >= 0) { pend_cancel(fd,0); disk_cancel(fd,0,false); } return 1; }
 API(closesocket) { int fd = S(0); if (fd < 0) { errno = ENOTSOCK; RETS(-1); } pend_cancel(fd, 0); if (fd < 65536) { pthread_mutex_lock(&g_ties_mu); memset(&g_ties[fd], 0, sizeof *g_ties); pthread_mutex_unlock(&g_ties_mu); } RETS(close(fd)); }
 API(CreateIoCompletionPort) {
     HOBJ o = NULL;

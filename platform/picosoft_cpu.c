@@ -1,9 +1,8 @@
 /* PicoSoft guest CPU: x86-64 decoder and threaded interpreter, PE loader, exception
  * unwinding, and direct execution of ARM64 images on ARM64 hosts.
  *
- * Guest addresses are host addresses. Each thread decodes code into its own blocks of
- * operations, so running code takes no locks. x86 guest code is only ever read as data:
- * no memory is made executable for it. */
+ * PE32 uses biased addresses. Decoded blocks are shared. Guest x86 code is read as data;
+ * only the optional translator emits host instructions into a dedicated code cache. */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -50,7 +49,15 @@ static atomic_uint g_gen = 1;
 static u64 g_thunk_n;
 static const ApiDef *g_api, *g_api_end;
 
-typedef struct Block { u64 rip; struct Block *next; struct Op *ops; } Block;
+typedef void (*LoopFn)(Cpu *, const atomic_uint *, u32);
+typedef struct Block {
+    u64 rip; struct Block *next; struct Op *ops;
+#if defined(__aarch64__)
+    struct Op *last;
+    _Atomic(LoopFn) loop;
+    atomic_uint hits;
+#endif
+} Block;
 typedef struct Op {
     const void *h;
     i64 disp;
@@ -975,7 +982,7 @@ static void f_trap(Cpu *c, const Op *o) { fault(c, o, (u32)o->imm); }
     X(MOVX_RR) X(MOVX_RM) X(MOVX_MR) X(MOVQX_RM) X(MOVQX_MR) X(MOVDX_RM) X(MOVDX_MR) \
     FPS(X, FADD) FPS(X, FMUL) FPS(X, FSUB) FPS(X, FDIV) X(PXOR_RR) \
     X(SSE_RR) X(SSE_RM16) X(SSE_RM8) X(SSE_RM4) X(SSE_RM2) X(SSE_IMM) \
-    X(EA32) X(FN) X(NOP) X(THUNK) X(HOSTRET)
+    X(HOT) X(EA32) X(FN) X(NOP) X(THUNK) X(HOSTRET)
 #define ENUM(n) OP_##n,
 enum { OPLIST(ENUM) OP_COUNT };
 #undef ENUM
@@ -986,6 +993,8 @@ static ApiFn ps_thunk_target(u64 addr);
 #define HASH(rip) (((rip) ^ (rip) >> 15) & (TABN - 1))
 #define L1N 2048
 #define L1HASH(rip) (((rip) ^ (rip) >> 11) & (L1N - 1))
+
+#include "picosoft_jit.inc"
 
 /* Runs guest code from c->rip until it returns to the host. */
 static __attribute__((noinline)) void interp(Cpu *c) {
@@ -1155,6 +1164,13 @@ lookup: {
     L(SSE_RR): ((SseFn)o->fn)(&x[o->reg], &x[o->rm], (u32)o->imm, c); NEXT;
     SSEM(16) SSEM(8) SSEM(4) SSEM(2)
     L(SSE_IMM): { Xmm t; t.q[0] = o->imm; t.q[1] = 0; ((SseFn)o->fn)(&x[o->rm], &t, (u32)o->imm, c); NEXT; }
+    L(HOT):
+#if defined(__aarch64__)
+        o = hot_loop(c, (Block *)(void *)(o-1));
+        goto *g_labels[o->id];
+#else
+        __builtin_unreachable();
+#endif
     L(EA32): r[REA] = (u32)(r[o->base] + (r[o->idx] << o->scale) + (u64)o->disp); NEXT;
     L(FN): ((OpFn)o->fn)(c, o); NEXT;
     L(NOP): NEXT;
@@ -1680,6 +1696,12 @@ static Block *find(Cpu *c, u64 rip) {
             if (end) break;
         }
     }
+#if defined(__aarch64__)
+    if (jit_enabled && !ps_bias && o-first>1 && o[-1].tgt==rip && o[-1].id>=OP_CJRR4_0 && o[-1].id<=OP_CJRI8_15) {
+        b->last=o-1;
+        first->h=g_labels[OP_HOT];
+    }
+#endif
     pool->at = o;
     b->next = *head;
     *head = b;
@@ -1762,6 +1784,10 @@ static void thunks_init(void) {
     for (u32 i = 0; i < n; i++) g_sorted[i] = &g_api[i];
     qsort(g_sorted, n, sizeof *g_sorted, by_name);
     g_thunk_n = API_AT + n + MISSING_MAX;
+#if defined(__aarch64__)
+    const char *jit=getenv("PICOSOFT_JIT");
+    jit_enabled=!jit || strcmp(jit,"0");
+#endif
     interp(NULL);
 }
 

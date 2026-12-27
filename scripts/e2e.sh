@@ -42,6 +42,7 @@ walk=-mcrtdll=ucrt; [ "$(uname -s)" = Darwin ] && walk=-DHEAPWALK # glibc cannot
 "$CC" -O2 -Wall "$W/shell.c" -o "$T/w/shell.exe"
 "$CC" -O2 -Wall "$W/gui.c" -o "$T/w/gui.exe" -lole32 -lshell32 -lshlwapi -luuid
 "$CC" -O2 -Wall -static "$W/process.c" -o "$T/w/process.exe"
+"$CC" -O2 -Wall "$W/loop.c" -o "$T/w/loop.exe"
 "$CC" -O2 -Wall "$W/vectors.c" -o "$T/w/vectors.exe"
 "$CXX" -O2 -msse4.2 -static "$W/cpu.cpp" -o "$T/w/cpu.exe"
 "$CXX" -O0 -msse4.2 -static "$W/cpu.cpp" -o "$T/w/cpu_o0.exe"
@@ -97,7 +98,10 @@ cp "$W/batch.cmd" "$T/batch/"
 printf '%s\n' sum=6 fields=3+6 'nested=hello world' item=a item=b dir=folder1 shifted=last > "$T/expected"
 diff -u "$T/expected" "$T/output"
 echo "ok   batch.cmd"
-"$PS" test --timeout 20000 "$T/w"
+for cpu in cpu cpu_o0 vectors loop; do
+  PICOSOFT_JIT=0 "$PS" test --timeout 20000 "$T/w/$cpu.exe"
+done
+PICOSOFT_JIT=1 "$PS" test --timeout 20000 "$T/w"
 
 code=0
 "$PS" run --headless --screenshot "$T/shot.png" "$T/gui/window.exe" || code=$?

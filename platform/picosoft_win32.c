@@ -574,7 +574,7 @@ bool ps_dll_path(const char *name, char *out, size_t n) {
 }
 bool ps_system_dll(const char *name) {
     static const char *const k[] = {"kernel32", "kernelbase", "ntdll", "msvcrt", "ucrtbase", "user32", "gdi32", "advapi32", "shell32", "shlwapi", "ole32", "oleaut32", "comdlg32", "comctl32", "dwmapi", "version",
-        "ws2_32", "wsock32", "bcrypt", "bcryptprimitives", "winhttp", "uxtheme", "userenv", "psapi", "winmm", "secur32", "imm32", "shcore", "rpcrt4", "mswsock", "wer", "iphlpapi", "dbghelp", "crypt32", "ucrtbased", NULL};
+        "ws2_32", "wsock32", "bcrypt", "bcryptprimitives", "winhttp", "uxtheme", "userenv", "psapi", "winmm", "secur32", "imm32", "shcore", "rpcrt4", "mswsock", "wer", "iphlpapi", "dbghelp", "crypt32", "ucrtbased", "normaliz", "wldap32", NULL};
     char b[64];
     snprintf(b, sizeof b, "%s", name);
     char *dot = strrchr(b, '.');

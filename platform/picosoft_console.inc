@@ -1254,3 +1254,519 @@ static char *crt_fds_env_build(void) {
     if (pos == 17) { free(env); return NULL; }
     return env;
 }
+
+/* ---- normaliz.dll: RFC 3492 IDN Punycode ---- */
+static u32 puny_adapt(u32 delta, u32 npoints, bool first) {
+    delta = first ? delta / 700 : delta / 2;
+    delta += delta / npoints;
+    u32 k = 0;
+    while (delta > 455) { delta /= 35; k += 36; }
+    return k + (36 * delta) / (delta + 38);
+}
+static char puny_digit(u32 v) { return v < 26 ? (char)('a' + v) : (char)('0' + (v - 26)); }
+static int puny_val(u32 ch) {
+    if (ch >= 'a' && ch <= 'z') return (int)(ch - 'a');
+    if (ch >= 'A' && ch <= 'Z') return (int)(ch - 'A');
+    if (ch >= '0' && ch <= '9') return (int)(ch - '0' + 26);
+    return -1;
+}
+static bool puny_encode_label(const u32 *in, size_t n, char *out, size_t cap, size_t *out_n) {
+    bool all_ascii = true;
+    for (size_t i = 0; i < n; i++) if (in[i] >= 0x80) { all_ascii = false; break; }
+    if (all_ascii) {
+        if (n > cap) return false;
+        for (size_t i = 0; i < n; i++) out[i] = (char)in[i];
+        *out_n = n;
+        return true;
+    }
+    size_t pos = 0;
+    if (pos + 4 > cap) return false;
+    memcpy(out, "xn--", 4); pos = 4;
+    size_t b = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (in[i] < 0x80) {
+            if (pos >= cap) return false;
+            out[pos++] = (char)in[i];
+            b++;
+        }
+    }
+    if (b > 0) { if (pos >= cap) return false; out[pos++] = '-'; }
+    size_t h = b;
+    u32 m_n = 128, delta = 0, bias = 72;
+    while (h < n) {
+        u32 m = 0x10FFFFu;
+        for (size_t i = 0; i < n; i++) if (in[i] >= m_n && in[i] < m) m = in[i];
+        if (m - m_n > (0xFFFFFFFFu - delta) / (u32)(h + 1)) return false;
+        delta += (m - m_n) * (u32)(h + 1);
+        m_n = m;
+        for (size_t i = 0; i < n; i++) {
+            if (in[i] < m_n) { if (++delta == 0) return false; }
+            else if (in[i] == m_n) {
+                u32 q = delta;
+                for (u32 k = 36;; k += 36) {
+                    u32 t = k <= bias ? 1 : k >= bias + 26 ? 26 : k - bias;
+                    if (q < t) break;
+                    if (pos >= cap) return false;
+                    out[pos++] = puny_digit(t + (q - t) % (36 - t));
+                    q = (q - t) / (36 - t);
+                }
+                if (pos >= cap) return false;
+                out[pos++] = puny_digit(q);
+                bias = puny_adapt(delta, (u32)(h + 1), h == b);
+                delta = 0;
+                h++;
+            }
+        }
+        delta++; m_n++;
+    }
+    *out_n = pos;
+    return true;
+}
+static bool puny_decode_label(const u32 *in, size_t n, u32 *out, size_t cap, size_t *out_n) {
+    if (n < 4 || low(in[0]) != 'x' || low(in[1]) != 'n' || in[2] != '-' || in[3] != '-') {
+        if (n > cap) return false;
+        memcpy(out, in, n * sizeof(u32));
+        *out_n = n;
+        return true;
+    }
+    const u32 *s = in + 4;
+    size_t slen = n - 4, delim = 0, pos = 0;
+    for (size_t i = 0; i < slen; i++) if (s[i] == '-') delim = i;
+    if (delim > 0) {
+        if (delim > cap) return false;
+        for (size_t i = 0; i < delim; i++) { if (s[i] >= 0x80) return false; out[pos++] = s[i]; }
+    }
+    size_t idx = delim ? delim + 1 : 0;
+    u32 cp = 128, i_acc = 0, bias = 72;
+    while (idx < slen) {
+        u32 oldi = i_acc, w = 1;
+        for (u32 k = 36;; k += 36) {
+            if (idx >= slen) return false;
+            int d = puny_val(s[idx++]);
+            if (d < 0) return false;
+            if ((u32)d > (0xFFFFFFFFu - i_acc) / w) return false;
+            i_acc += (u32)d * w;
+            u32 t = k <= bias ? 1 : k >= bias + 26 ? 26 : k - bias;
+            if ((u32)d < t) break;
+            if (w > 0xFFFFFFFFu / (36 - t)) return false;
+            w *= (36 - t);
+        }
+        bias = puny_adapt(i_acc - oldi, (u32)(pos + 1), oldi == 0);
+        cp += i_acc / (u32)(pos + 1);
+        i_acc %= (u32)(pos + 1);
+        if (pos >= cap || cp > 0x10FFFFu) return false;
+        memmove(out + i_acc + 1, out + i_acc, (pos - i_acc) * sizeof(u32));
+        out[i_acc++] = cp;
+        pos++;
+    }
+    *out_n = pos;
+    return true;
+}
+static size_t u16_to_cps(const u16 *s, i32 len, u32 *cps, size_t cap, bool *has_nul) {
+    size_t n = 0;
+    *has_nul = false;
+    for (i32 i = 0; len < 0 || i < len; i++) {
+        u16 ch = s[i];
+        if (len < 0 && !ch) { *has_nul = true; break; }
+        u32 cp = ch;
+        if (ch >= 0xD800 && ch < 0xDC00 && (len < 0 || i + 1 < len) && s[i + 1] >= 0xDC00 && s[i + 1] < 0xE000) {
+            cp = 0x10000u + (((u32)ch - 0xD800u) << 10) + ((u32)s[++i] - 0xDC00u);
+        }
+        if (n < cap) cps[n] = cp;
+        n++;
+    }
+    return n;
+}
+API(IdnToAscii) {
+    const u16 *src = P(u16, 1);
+    i32 srclen = I(2), cap = I(4);
+    u16 *dst = P(u16, 3);
+    if (!src || (srclen < -1) || cap < 0) return fail(c, E_PARAM);
+    u32 cps[512];
+    bool has_nul = false;
+    size_t n = u16_to_cps(src, srclen, cps, 512, &has_nul);
+    if (n > 512) return fail(c, E_PARAM);
+    char out[1024];
+    size_t opos = 0, start = 0;
+    for (size_t i = 0; i <= n; i++) {
+        bool sep = (i == n) || cps[i] == '.' || cps[i] == 0x3002 || cps[i] == 0xFF0E || cps[i] == 0xFF61;
+        if (!sep) continue;
+        size_t llen = 0;
+        if (i > start) {
+            u32 lower_lbl[256];
+            size_t cnt = i - start;
+            if (cnt > 256) return fail(c, E_PARAM);
+            for (size_t j = 0; j < cnt; j++) lower_lbl[j] = low(cps[start + j]);
+            if (!puny_encode_label(lower_lbl, cnt, out + opos, sizeof out - opos - 2, &llen)) return fail(c, E_NAME);
+            opos += llen;
+        }
+        if (i < n) out[opos++] = '.';
+        start = i + 1;
+    }
+    size_t total = opos + (has_nul ? 1 : 0);
+    if (cap == 0) return total;
+    if (!dst || (size_t)cap < total) return fail(c, E_BUF);
+    for (size_t i = 0; i < opos; i++) dst[i] = (u16)(u8)out[i];
+    if (has_nul) dst[opos] = 0;
+    return total;
+}
+API(IdnToUnicode) {
+    const u16 *src = P(u16, 1);
+    i32 srclen = I(2), cap = I(4);
+    u16 *dst = P(u16, 3);
+    if (!src || (srclen < -1) || cap < 0) return fail(c, E_PARAM);
+    u32 cps[512];
+    bool has_nul = false;
+    size_t n = u16_to_cps(src, srclen, cps, 512, &has_nul);
+    if (n > 512) return fail(c, E_PARAM);
+    u32 out[1024];
+    size_t opos = 0, start = 0;
+    for (size_t i = 0; i <= n; i++) {
+        bool sep = (i == n) || cps[i] == '.';
+        if (!sep) continue;
+        size_t llen = 0;
+        if (i > start) {
+            if (!puny_decode_label(cps + start, i - start, out + opos, 1024 - opos - 2, &llen)) return fail(c, E_NAME);
+            opos += llen;
+        }
+        if (i < n) out[opos++] = '.';
+        start = i + 1;
+    }
+    u16 u16out[2048];
+    size_t ulen = 0;
+    for (size_t i = 0; i < opos; i++) {
+        if (out[i] < 0x10000u) u16out[ulen++] = (u16)out[i];
+        else { u32 v = out[i] - 0x10000u; u16out[ulen++] = (u16)(0xD800u + (v >> 10)); u16out[ulen++] = (u16)(0xDC00u + (v & 0x3FFu)); }
+    }
+    if (has_nul) u16out[ulen++] = 0;
+    if (cap == 0) return ulen;
+    if (!dst || (size_t)cap < ulen) return fail(c, E_BUF);
+    memcpy(dst, u16out, ulen * 2);
+    return ulen;
+}
+
+/* ---- secur32.dll InitSecurityInterfaceA / W ---- */
+static u64 g_sec_tbl_a[28], g_sec_tbl_w[28];
+static pthread_once_t g_sec_tbl_once = PTHREAD_ONCE_INIT;
+static void sec_tbl_init(void) {
+    g_sec_tbl_a[0] = 1; /* SECURITY_SUPPORT_PROVIDER_INTERFACE_VERSION */
+    g_sec_tbl_a[1] = ps_thunk("EnumerateSecurityPackagesA");
+    g_sec_tbl_a[3] = ps_thunk("AcquireCredentialsHandleA");
+    g_sec_tbl_a[4] = ps_thunk("FreeCredentialsHandle");
+    g_sec_tbl_a[6] = ps_thunk("InitializeSecurityContextA");
+    g_sec_tbl_a[7] = ps_thunk("AcceptSecurityContext");
+    g_sec_tbl_a[9] = ps_thunk("DeleteSecurityContext");
+    g_sec_tbl_a[10] = ps_thunk("ApplyControlToken");
+    g_sec_tbl_a[11] = ps_thunk("QueryContextAttributesA");
+    g_sec_tbl_a[16] = ps_thunk("FreeContextBuffer");
+    g_sec_tbl_a[17] = ps_thunk("QuerySecurityPackageInfoA");
+    g_sec_tbl_a[25] = ps_thunk("EncryptMessage");
+    g_sec_tbl_a[26] = ps_thunk("DecryptMessage");
+    memcpy(g_sec_tbl_w, g_sec_tbl_a, sizeof g_sec_tbl_w);
+    g_sec_tbl_w[1] = ps_thunk("EnumerateSecurityPackagesW");
+    g_sec_tbl_w[3] = ps_thunk("AcquireCredentialsHandleW");
+    g_sec_tbl_w[6] = ps_thunk("InitializeSecurityContextW");
+    g_sec_tbl_w[11] = ps_thunk("QueryContextAttributesW");
+    g_sec_tbl_w[17] = ps_thunk("QuerySecurityPackageInfoW");
+}
+API(InitSecurityInterfaceA) { (void)c; pthread_once(&g_sec_tbl_once, sec_tbl_init); return (u64)g_sec_tbl_a; }
+API(InitSecurityInterfaceW) { (void)c; pthread_once(&g_sec_tbl_once, sec_tbl_init); return (u64)g_sec_tbl_w; }
+
+/* ---- crypt32.dll CertGetEnhancedKeyUsage / CertGetIntendedKeyUsage ---- */
+API(CertGetEnhancedKeyUsage) {
+    WinCertContext *ctx = P(WinCertContext, 0);
+    u8 *out = P(u8, 2);
+    u32 *pcb = P(u32, 3);
+    if (!ctx || !pcb) return fail(c, E_PARAM);
+    /* No EKU restriction => Windows returns TRUE with cUsageIdentifier = 0 and GetLastError() = CRYPT_E_NOT_FOUND */
+    u32 need_sz = 16; /* sizeof(CERT_ENHKEY_USAGE) on x64 */
+    if (!out) { *pcb = need_sz; set_err(c, 0x80092004u); return 1; }
+    if (*pcb < need_sz) { *pcb = need_sz; return fail(c, E_MORE); }
+    memset(out, 0, need_sz);
+    *pcb = need_sz;
+    set_err(c, 0x80092004u); /* CRYPT_E_NOT_FOUND: valid for all uses */
+    return 1;
+}
+API(CertGetIntendedKeyUsage) {
+    WinCertContext *ctx = P(WinCertContext, 1);
+    u8 *out = P(u8, 2);
+    u32 cb = U(3);
+    if (!ctx || !out || !cb) return fail(c, E_PARAM);
+    memset(out, 0, cb);
+    set_err(c, 0);
+    return 0; /* no key usage extension => valid for all uses (GetLastError == 0) */
+}
+
+/* ---- WS2_32 WSAEventSelect / WSAEnumNetworkEvents / WSAAddressToString / gethostbyaddr / GetHostNameW ---- */
+typedef struct EvSel { int fd; Obj *ev; u32 mask; } EvSel;
+static pthread_mutex_t g_evsel_mu = PTHREAD_MUTEX_INITIALIZER;
+static EvSel g_evsel[128];
+static int g_evsel_wake[2] = {-1, -1};
+static bool g_evsel_started;
+
+static short evsel_poll_events(u32 mask) {
+    short ev = 0;
+    if (mask & (1u | 8u | 32u)) ev |= POLLIN;   /* FD_READ | FD_ACCEPT | FD_CLOSE */
+    if (mask & (2u | 16u)) ev |= POLLOUT;       /* FD_WRITE | FD_CONNECT */
+    if (mask & 4u) ev |= POLLPRI;               /* FD_OOB */
+    return ev;
+}
+static void *evsel_thread(void *arg) {
+    (void)arg;
+    for (;;) {
+        struct pollfd pf[129];
+        Obj *evs[129];
+        int n = 1;
+        pf[0] = (struct pollfd){g_evsel_wake[0], POLLIN, 0};
+        evs[0] = NULL;
+        pthread_mutex_lock(&g_evsel_mu);
+        for (int i = 0; i < 128; i++) {
+            if (g_evsel[i].fd >= 0 && g_evsel[i].ev && !g_evsel[i].ev->signaled) {
+                pf[n] = (struct pollfd){g_evsel[i].fd, evsel_poll_events(g_evsel[i].mask), 0};
+                evs[n] = g_evsel[i].ev;
+                evs[n]->refs++;
+                n++;
+            }
+        }
+        pthread_mutex_unlock(&g_evsel_mu);
+        int r = poll(pf, (nfds_t)n, 50);
+        if (r > 0) {
+            if (pf[0].revents & POLLIN) { char b[64]; (void)!read(g_evsel_wake[0], b, sizeof b); }
+            for (int i = 1; i < n; i++) {
+                if (pf[i].revents & (POLLIN | POLLOUT | POLLPRI | POLLHUP | POLLERR))
+                    signal_obj(evs[i], true);
+                if (pf[i].revents & POLLNVAL) {
+                    pthread_mutex_lock(&g_evsel_mu);
+                    for (int k = 0; k < 128; k++) if (g_evsel[k].fd == pf[i].fd) { Obj *old = g_evsel[k].ev; g_evsel[k].fd = -1; g_evsel[k].ev = NULL; g_evsel[k].mask = 0; if (old) obj_drop(old); }
+                    pthread_mutex_unlock(&g_evsel_mu);
+                }
+            }
+        }
+        for (int i = 1; i < n; i++) obj_drop(evs[i]);
+    }
+    return NULL;
+}
+API(WSAEventSelect) {
+    int fd = sock_fd(A(0));
+    if (fd < 0) { set_err(c, 10038); return (u64)(i64)-1; }
+    u64 ev_h = A(1);
+    u32 mask = U(2);
+    Obj *ev = NULL;
+    if (ev_h && mask) {
+        ev = h_get(c, ev_h, T_EVENT);
+        if (!ev) { set_err(c, 10022); return (u64)(i64)-1; }
+        int fl = fcntl(fd, F_GETFL);
+        if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    }
+    pthread_mutex_lock(&g_evsel_mu);
+    if (!g_evsel_started) {
+        for (int i = 0; i < 128; i++) g_evsel[i].fd = -1;
+        if (!pipe(g_evsel_wake)) {
+            fcntl(g_evsel_wake[0], F_SETFD, FD_CLOEXEC); fcntl(g_evsel_wake[1], F_SETFD, FD_CLOEXEC);
+            fcntl(g_evsel_wake[0], F_SETFL, O_NONBLOCK); fcntl(g_evsel_wake[1], F_SETFL, O_NONBLOCK);
+            pthread_t th;
+            if (!pthread_create(&th, NULL, evsel_thread, NULL)) { pthread_detach(th); g_evsel_started = true; }
+        }
+    }
+    int slot = -1;
+    for (int i = 0; i < 128; i++) {
+        if (g_evsel[i].fd == fd) { slot = i; break; }
+        if (slot < 0 && g_evsel[i].fd < 0) slot = i;
+    }
+    if (slot >= 0) {
+        Obj *old = g_evsel[slot].ev;
+        if (ev && mask) {
+            ev->refs++;
+            g_evsel[slot] = (EvSel){fd, ev, mask};
+        } else {
+            g_evsel[slot] = (EvSel){-1, NULL, 0};
+        }
+        if (old) obj_drop(old);
+    }
+    pthread_mutex_unlock(&g_evsel_mu);
+    if (ev && mask) {
+        struct pollfd pf = {fd, evsel_poll_events(mask), 0};
+        if (poll(&pf, 1, 0) > 0 && (pf.revents & (POLLIN | POLLOUT | POLLPRI | POLLHUP | POLLERR)))
+            signal_obj(ev, true);
+        if (g_evsel_wake[1] >= 0) (void)!write(g_evsel_wake[1], "x", 1);
+    }
+    if (ev) obj_drop(ev);
+    return 0;
+}
+API(WSAEnumNetworkEvents) {
+    int fd = sock_fd(A(0));
+    u64 ev_h = A(1);
+    u8 *out = P(u8, 2);
+    if (fd < 0) { set_err(c, 10038); return (u64)(i64)-1; }
+    if (!out) { set_err(c, 10014); return (u64)(i64)-1; }
+    if (ev_h) { HOBJ ev = h_get(c, ev_h, T_EVENT); if (ev) signal_obj(ev, false); }
+    u32 mask = 0x3Fu;
+    pthread_mutex_lock(&g_evsel_mu);
+    for (int i = 0; i < 128; i++) if (g_evsel[i].fd == fd) { mask = g_evsel[i].mask; break; }
+    pthread_mutex_unlock(&g_evsel_mu);
+    memset(out, 0, 44);
+    struct pollfd pf = {fd, (short)(POLLIN | POLLOUT | POLLPRI), 0};
+    i32 evs = 0;
+    i32 errs[10] = {0};
+    int soerr = 0;
+    socklen_t sl = sizeof soerr;
+    getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &sl);
+    i32 werr = soerr ? (i32)wsa_of(soerr) : 0;
+    if (poll(&pf, 1, 0) > 0) {
+        if (pf.revents & POLLIN) {
+            u8 b;
+            ssize_t pk = recv(fd, &b, 1, MSG_PEEK | MSG_DONTWAIT);
+            if (pk == 0) {
+                if (mask & 32u) { evs |= 32; errs[5] = werr; }
+            } else {
+                if (mask & 1u) { evs |= 1; errs[0] = werr; }
+                if (mask & 8u) { evs |= 8; errs[3] = werr; }
+            }
+        }
+        if (pf.revents & POLLOUT) {
+            if (mask & 2u) { evs |= 2; errs[1] = werr; }
+            if (mask & 16u) { evs |= 16; errs[4] = werr; }
+        }
+        if (pf.revents & POLLPRI) {
+            if (mask & 4u) { evs |= 4; errs[2] = werr; }
+        }
+        if (pf.revents & (POLLHUP | POLLERR)) {
+            if (mask & 32u) { evs |= 32; errs[5] = werr; }
+            if (werr && (mask & 16u)) { evs |= 16; errs[4] = werr; }
+        }
+    }
+    memcpy(out, &evs, 4);
+    memcpy(out + 4, errs, 40);
+    if (g_evsel_wake[1] >= 0) (void)!write(g_evsel_wake[1], "x", 1);
+    return 0;
+}
+AW(WSAAddressToString) {
+    const u8 *sa = P(u8, 0);
+    u32 *plen = P(u32, 4);
+    if (!sa || !plen) { set_err(c, 10014); return (u64)(i64)-1; }
+    u16 af = *(const u16 *)sa;
+    char buf[128] = "";
+    if (af == 2) {
+        u16 port = ntohs(*(const u16 *)(sa + 2));
+        char ip[64];
+        inet_ntop(AF_INET, sa + 4, ip, sizeof ip);
+        if (port) snprintf(buf, sizeof buf, "%s:%u", ip, port);
+        else snprintf(buf, sizeof buf, "%s", ip);
+    } else if (af == 23) {
+        u16 port = ntohs(*(const u16 *)(sa + 2));
+        char ip[64];
+        inet_ntop(AF_INET6, sa + 8, ip, sizeof ip);
+        if (port) snprintf(buf, sizeof buf, "[%s]:%u", ip, port);
+        else snprintf(buf, sizeof buf, "%s", ip);
+    } else { set_err(c, 10047); return (u64)(i64)-1; }
+    u32 need_u = str_units(W, buf);
+    if (!A(3) || *plen < need_u) { *plen = need_u; set_err(c, 10014); return (u64)(i64)-1; }
+    str_out(W, A(3), *plen, buf);
+    *plen = need_u;
+    return 0;
+}
+API(gethostbyaddr) {
+    struct hostent *h = gethostbyaddr(P(void, 0), I(1), af_host(U(2)));
+    if (!h) { set_err(c, 11001); return 0; }
+    return (u64)h;
+}
+API(GetHostNameW) {
+    char b[256];
+    if (gethostname(b, sizeof b)) { set_err(c, 10022); return (u64)(i64)-1; }
+    u32 n = str_units(true, b);
+    if (!A(0) || U(1) < n) { set_err(c, 10014); return (u64)(i64)-1; }
+    str_out(true, A(0), U(1), b);
+    return 0;
+}
+
+/* ---- iphlpapi if_nametoindex ---- */
+API(if_nametoindex) { return A(0) ? (u64)if_nametoindex(P(char, 0)) : 0; }
+
+/* ---- CRT _findfirst / _findnext / _findclose / _byteswap / freopen_s / _getch ---- */
+static void crt_find_fill(const char *dir, const char *name, u8 *out, bool w, bool sz64) {
+    char full[PATH_MAX];
+    snprintf(full, sizeof full, "%s/%s", dir, name);
+    struct stat st = {0};
+    lstat(full, &st);
+    u32 attr = 0;
+    if (S_ISDIR(st.st_mode)) attr |= 0x10;
+    if (!(st.st_mode & 0222)) attr |= 0x01;
+    i64 cr = BTIM(&st).tv_sec, ac = ATIM(&st).tv_sec, wr = MTIM(&st).tv_sec;
+    memset(out, 0, sz64 ? (w ? 560 : 304) : (w ? 560 : 296));
+    memcpy(out, &attr, 4);
+    memcpy(out + 8, &cr, 8);
+    memcpy(out + 16, &ac, 8);
+    memcpy(out + 24, &wr, 8);
+    if (sz64) {
+        i64 sz = S_ISDIR(st.st_mode) ? 0 : (i64)st.st_size;
+        memcpy(out + 32, &sz, 8);
+        str_cut(w, (u64)(out + 40), 260, name);
+    } else {
+        u32 sz = S_ISDIR(st.st_mode) ? 0 : (u32)st.st_size;
+        memcpy(out + 32, &sz, 4);
+        str_cut(w, (u64)(out + 36), 260, name);
+    }
+}
+static bool crt_find_step(Obj *o, u8 *out, bool w, bool sz64) {
+    for (struct dirent *e; (e = readdir(o->d));) {
+        if (!glob(o->mask, e->d_name)) continue;
+        crt_find_fill(o->path, e->d_name, out, w, sz64);
+        return true;
+    }
+    return false;
+}
+static u64 crt_find_first(Cpu *c, bool w, bool sz64) {
+    char *pat = str_in(c, w, A(0));
+    u8 *out = P(u8, 1);
+    if (!pat || !out) { set_errno(c, EINVAL); return (u64)(i64)-1; }
+    char *h = host_path(c, pat);
+    char *s = strrchr(h, '/');
+    char *dir = s ? (s == h ? strdup("/") : strndup(h, (size_t)(s - h))) : strdup(".");
+    char *mask = strdup(s ? s + 1 : h);
+    Obj *o = obj_new(T_FIND);
+    o->mask = mask;
+    o->path = dir;
+    o->d = opendir(dir);
+    if (!o->d || !crt_find_step(o, out, w, sz64)) {
+        obj_free(o);
+        set_errno(c, ENOENT);
+        return (u64)(i64)-1;
+    }
+    return h_add(o);
+}
+static u64 crt_find_next(Cpu *c, bool w, bool sz64) {
+    HOBJ o = h_get(c, A(0), T_FIND);
+    if (!o || !A(1)) { set_errno(c, EINVAL); return (u64)(i64)-1; }
+    if (!crt_find_step(o, P(u8, 1), w, sz64)) { set_errno(c, ENOENT); return (u64)(i64)-1; }
+    return 0;
+}
+API(_findfirst64i32) { return crt_find_first(c, false, false); }
+API(_findnext64i32) { return crt_find_next(c, false, false); }
+API(_findfirst64) { return crt_find_first(c, false, true); }
+API(_findnext64) { return crt_find_next(c, false, true); }
+API(_wfindfirst64i32) { return crt_find_first(c, true, false); }
+API(_wfindnext64i32) { return crt_find_next(c, true, false); }
+API(_wfindfirst64) { return crt_find_first(c, true, true); }
+API(_wfindnext64) { return crt_find_next(c, true, true); }
+ALIAS(_findfirst, _findfirst64i32) ALIAS(_findnext, _findnext64i32)
+ALIAS(_wfindfirst, _wfindfirst64i32) ALIAS(_wfindnext, _wfindnext64i32)
+API(_findclose) { return h_close(A(0)) ? 0 : (set_errno(c, ENOENT), (u64)(i64)-1); }
+
+API(_byteswap_ushort) { u16 x = (u16)U(0); return (u16)((x >> 8) | (x << 8)); }
+
+API(freopen_s) {
+    u64 *out = P(u64, 0);
+    if (!out || !A(1) || !A(2) || !A(3)) { set_errno(c, EINVAL); return 22; }
+    u64 r = f_reopen(c, str_in(c, false, A(1)), str_in(c, false, A(2)), gf(A(3)));
+    *out = r;
+    return r ? 0 : (u32)(*c_errno(c) ? *c_errno(c) : 22);
+}
+API(_wfreopen_s) {
+    u64 *out = P(u64, 0);
+    if (!out || !A(1) || !A(2) || !A(3)) { set_errno(c, EINVAL); return 22; }
+    u64 r = f_reopen(c, str_in(c, true, A(1)), str_in(c, true, A(2)), gf(A(3)));
+    *out = r;
+    return r ? 0 : (u32)(*c_errno(c) ? *c_errno(c) : 22);
+}
+API(_getch) { u8 ch = 0; ssize_t k = read(host_fd(0) >= 0 ? host_fd(0) : 0, &ch, 1); return k == 1 ? (u64)ch : (u64)(i64)-1; }
+API(_getche) { u8 ch = 0; ssize_t k = read(host_fd(0) >= 0 ? host_fd(0) : 0, &ch, 1); if (k == 1) { (void)!write(1, &ch, 1); return (u64)ch; } return (u64)(i64)-1; }

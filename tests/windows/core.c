@@ -92,6 +92,19 @@ static int floating(void) {
     return memcmp(out,bcd,sizeof bcd) ? 15 : 0;
 }
 
+static int heaps(void) {
+    HANDLE a = HeapCreate(0, 0, 0), b = HeapCreate(0, 0, 0);
+    if (!a || !b || a == b) return 16;
+    BYTE *v = HeapAlloc(a, HEAP_ZERO_MEMORY, 5);
+    if (!v || v[4] || HeapFree(b,0,v) || HeapValidate(b,0,v) || HeapSize(b,0,v) != (SIZE_T)-1) return 17;
+    v[4] = 77;
+    v = HeapReAlloc(a,HEAP_ZERO_MEMORY,v,42);
+    if (!v || v[4] != 77 || v[5] || v[41] || HeapSize(a,0,v) < 42) return 18;
+    if (!HeapDestroy(a) || HeapDestroy(a) || HeapAlloc(a,0,1) || HeapDestroy(GetProcessHeap())) return 19;
+    v = HeapAlloc(b,0,32);
+    return v && HeapFree(b,0,v) && !HeapFree(b,0,v) && HeapDestroy(b) ? 0 : 20;
+}
+
 int main(void) {
     int rc = api_fault();
     if (rc) return rc;
@@ -102,6 +115,8 @@ int main(void) {
     rc = strings();
     if (rc) return rc;
     rc = floating();
+    if (rc) return rc;
+    rc = heaps();
     if (rc) return rc;
     return 0;
 }

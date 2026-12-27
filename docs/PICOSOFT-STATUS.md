@@ -1,6 +1,6 @@
 # PicoSoft compatibility audit disposition
 
-Unreleased. **19 fixed, 30 left.** Each numbered row tracks one finding or related group from the full audit, including earlier fixes. **Left** includes partial work and unverified claims; it does not mean no progress. Counts are groups, not APIs. Roadmap and performance recommendations refer back to the same rows rather than counting a finding twice.
+Unreleased. **20 fixed, 29 left.** Each numbered row tracks one finding or related group from the full audit, including earlier fixes. **Left** includes partial work and unverified claims; it does not mean no progress. Counts are groups, not APIs. Roadmap and performance recommendations refer back to the same rows rather than counting a finding twice.
 
 ## CPU, faults and loader
 
@@ -30,7 +30,7 @@ Unreleased. **19 fixed, 30 left.** Each numbered row tracks one finding or relat
 ## Core, I/O and runtime
 
 23. Fixed — h_get retains references; duplicate-close, mapping FD/truncation, completion port and final wait reference cleanup addressed.
-24. Left — stream mutex attributes destroyed and stream locks reused in a bounded table; private HeapDestroy remains a stub without per-heap ownership.
+24. Fixed — Private HeapCreate heaps own their allocations, validate membership, enforce size limits and release all blocks on destroy. Explicit heap locking, compaction, executable heap options and process-heap validation are unsupported.
 25. Left — wide getenv cache and owned path/query strings reduce temporary lifetime hazards; 32-slot temporary ring still requires a full lifetime review including environment expansion, temporary paths, search, format and version results.
 26. Fixed — macOS copy no longer unlinks before validating; IsWow64Process writes its output.
 27. Left — region locking, executable protection and decommit bounds improved; per-page state and sub-host-page protection still inexact.

@@ -1445,10 +1445,17 @@ API(CommandLineToArgvW) {
 
 /* ---- memory ---- */
 API(GetProcessHeap) { return 0x10000; }
-CONST(HeapCreate, 0x20000) CONST(HeapDestroy, 1) CONST(HeapSetInformation, 1) CONST(HeapValidate, 1) CONST(HeapLock, 1) CONST(HeapUnlock, 1) CONST(HeapCompact, 0x100000)
+#include "picosoft_heap.inc"
+API(HeapSetInformation) { return fail(c,E_UNSUP); }
+API(HeapLock) { return fail(c,E_UNSUP); }
+API(HeapUnlock) { return fail(c,E_UNSUP); }
+API(HeapCompact) { return fail(c,E_UNSUP); }
 static void *zalloc(u64 n, bool zero) { if (n > 1ull << 46) return NULL; return zero ? calloc(1, n ? n : 1) : malloc(n ? n : 1); }
-API(HeapAlloc) { void *p = zalloc(A(2), U(1) & 8); return p ? (u64)p : fail(c, E_MEM); }
+API(HeapAlloc) {
+    if (A(0) != 0x10000) return heap_op(c, HEAP_NEW);
+    void *p = zalloc(A(2), U(1) & 8); return p ? (u64)p : fail(c, E_MEM); }
 API(HeapReAlloc) {
+    if (A(0) != 0x10000) return heap_op(c, HEAP_RESIZE);
     u64 n = A(3), old = block_size(P(void, 2));
     if (U(1) & 16) return n <= old ? A(2) : 0;
     u8 *p = realloc(P(void, 2), n ? n : 1);
@@ -1456,8 +1463,12 @@ API(HeapReAlloc) {
     if ((U(1) & 8) && n > old) memset(p + old, 0, n - old);
     return (u64)p;
 }
-API(HeapFree) { free(P(void, 2)); return 1; }
-API(HeapSize) { return block_size(P(void, 2)); }
+API(HeapFree) {
+    if (A(0) != 0x10000) return heap_op(c, HEAP_DELETE);
+    free(P(void, 2)); return 1; }
+API(HeapSize) {
+    if (A(0) != 0x10000) return heap_op(c, HEAP_SIZE);
+    return block_size(P(void, 2)); }
 API(LocalAlloc) { return (u64)zalloc(A(1), U(0) & 0x40); }
 API(LocalReAlloc) { return (u64)realloc(P(void, 0), A(1) ? A(1) : 1); }
 API(LocalFree) { free(P(void, 0)); return 0; }

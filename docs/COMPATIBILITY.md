@@ -36,3 +36,5 @@ Wall-clock medians in ms, including startup and shutdown, one warmup then seven 
 Release executable: 1,531,384 → 1,598,664 bytes (+4.4%). Results are mixed; this build is not a demonstrated across-the-board speedup or a size reduction.
 
 Candidate: `98c795f`. macOS: 28 unit checks, strict verification (0 unproved), 29 directory programs plus standalone ARM64, TLS, JIT-off, screenshot and CLI checks passed. Debian 13 ARM64 through Linack: 28 unit checks and all Linux script checks passed, including 28 directory programs and separate Go ARM64. Standalone LLVM ARM64 fixture skipped on Linux (COFF tools unavailable).
+
+`d100393` (macOS arm64, headless, checksummed official x64 builds): SQLite 3.55.0 create/insert/reopen/query/integrity, Plink 0.85 `-V` and BusyBox FRP-6354 `sha256sum` passed; BusyBox grep/sh, 7za 26.06, ripgrep 16.0.0, Python 3.13.9, Node 22.14.0, curl 8.24.0_4, MinGit 2.56.1.2 and Notepad++ 8.9.9.1 portable and NSIS failed. Both suites passed (34 unit each; 29 macOS/28 Debian ARM64 directory guests plus separate Go ARM64 on Debian). No demonstrated loop or Go x64 speedup.

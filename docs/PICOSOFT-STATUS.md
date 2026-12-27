@@ -1,6 +1,6 @@
 # PicoSoft compatibility audit disposition
 
-Unreleased. **21 fixed, 28 left.** Each numbered row tracks one finding or related group from the full audit, including earlier fixes. **Left** includes partial work and unverified claims; it does not mean no progress. Counts are groups, not APIs. Roadmap and performance recommendations refer back to the same rows rather than counting a finding twice.
+Unreleased. **22 fixed, 27 left.** Each numbered row tracks one finding or related group from the full audit, including earlier fixes. **Left** includes partial work and unverified claims; it does not mean no progress. Counts are groups, not APIs. Roadmap and performance recommendations refer back to the same rows rather than counting a finding twice.
 
 ## CPU, faults and loader
 
@@ -55,8 +55,8 @@ Unreleased. **21 fixed, 28 left.** Each numbered row tracks one finding or relat
 43. Left — classic open/save and COM file pickers and in-process activation implemented. No general color/font dialogs, Linux portal, custom hooks or out-of-process COM.
 44. Left — partial shell, OLE, controls, helper APIs and software graphics only. No complete automation/storage, rich editing, accessibility, printing, setup, DPI/monitor support, GDI+, live Linux desktop/fonts/clipboard, audio, accelerated graphics or GPU APIs.
 45. Fixed — Linux aarch64 asset lookup, redirection token handling and recursive command switches.
-46. Left — pipes, blocks, loops, delayed expansion and branch forms improved. Full case-insensitive substitution, tab/quoting semantics, advanced for modes, comparisons, input and wildcard parity need more tests.
-47. Left — extended DOS headers, case-insensitive Unix executable search, header and zero-fill RVAs and nested version record bounds require CLI/inspector changes.
+46. Left — Added case-insensitive substitution, IF comparisons, SET /P, FOR /F ranges and remainder, FOR /R without directory-link traversal and loop path modifiers. Complex quoting, DOS wildcard semantics and full Windows parity remain unverified.
+47. Fixed — Seek past extended DOS stubs, resolve mixed-case program components, read header and zero-filled RVAs and bound nested version records. Regression tests cover truncated inputs, overlay bytes and mixed-case lookups.
 48. Left — MSI database, cabinet extraction, custom actions, services and driver environment require new subsystems; no general installer compatibility.
 49. Left — host frameworks and dynamic libraries keep the binary small; startup export prehash and further cache optimization deferred pending representative measurements.
 

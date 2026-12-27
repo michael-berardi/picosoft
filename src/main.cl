@@ -10,7 +10,6 @@ mod registry;
 mod update;
 
 use serde_json::{json, Value};
-use std::io::Read;
 use std::process::{Command, Stdio};
 
 extern "C" {
@@ -138,22 +137,11 @@ fn locate(name: &str, drive: &str, search: bool) -> Result<String, String> {
         }
     }
     for t in &tries {
-        if is_file(t.as_str()) { return paths::absolute(update::resolve_exe(t.as_str()).as_str()); }
+        if let Some(file) = paths::program_file(t.as_str()) { return paths::absolute(update::resolve_exe(file.as_str()).as_str()); }
     }
     if std::path::Path::new(host.as_str()).is_dir() { return Err(format!("{} is a folder, not a program", name)); }
     if search { return Err(format!("'{}' is not recognized as an internal or external command, operable program or batch file.", name)); }
     Err(format!("there is no program {}", name))
-}
-
-fn head(path: &str) -> Result<Vec<u8>, String> {
-    let mut b: Vec<u8> = vec![0u8; 4096];
-    match std::fs::File::open(path) {
-        Ok(mut f) => match f.read(&mut b) {
-            Ok(n) => { b.truncate(n); Ok(b) }
-            Err(e) => Err(format!("cannot read {}: {}", path, e)),
-        },
-        Err(e) => Err(format!("cannot open {}: {}", path, e)),
-    }
 }
 
 fn myself() -> Result<String, String> {
@@ -175,7 +163,7 @@ fn run(args: &[String]) -> Result<i32, String> {
         let to = paths::to_host(r.cwd.as_str(), bottle::drive_c(dir.as_str()).as_str())?;
         if let Err(e) = std::env::set_current_dir(to.as_str()) { return Err(format!("cannot start in {}: {}", r.cwd, e)); }
     }
-    let machine = pe::machine_of(&head(exe.as_str())?).map_err(|e| format!("{}: {}", exe, e))?;
+    let machine = pe::machine_of(exe.as_str()).map_err(|e| format!("{}: {}", exe, e))?;
     if r.backend == "linack" || (r.backend == "auto" && !native_runs(machine)) {
         if r.backend == "auto" {
             if let Some(why) = linack_bridge::missing() {
@@ -445,4 +433,24 @@ fn run_options() {
     assert!(parse_run(&v("--what a.exe")).is_err());
     assert!(parse_run(&v("-e A a.exe")).is_err());
     assert!(parse_run(&v("--gui")).is_err());
+}
+
+#[test]
+fn locates_mixed_case_program_with_large_dos_stub() {
+    let dir = format!("{}/ps-lookup-{}", std::env::temp_dir().to_string_lossy(), std::process::id());
+    std::fs::create_dir_all(format!("{}/Tools", dir).as_str()).unwrap();
+    let file = format!("{}/Tools/Thing.EXE", dir);
+    let mut b = pe::sample();
+    b[60] = 0;
+    b[61] = 32;
+    let mut data = vec![0u8; 8198];
+    for i in 0..64 { data[i] = b[i]; }
+    for i in 0..6 { data[8192+i] = b[128+i]; }
+    std::fs::write(file.as_str(), &data).unwrap();
+    let found = locate("C:\\tools\\thing", dir.as_str(), false).unwrap();
+    assert_eq!(pe::machine_of(found.as_str()).unwrap(), pe::X64);
+    data.truncate(8197);
+    std::fs::write(file.as_str(), &data).unwrap();
+    assert!(pe::machine_of(file.as_str()).is_err());
+    std::fs::remove_dir_all(dir.as_str()).unwrap();
 }

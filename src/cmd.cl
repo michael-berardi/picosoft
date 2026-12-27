@@ -464,7 +464,7 @@ impl Shell {
         for f in &folders {
             for end in ["", ".com", ".exe", ".bat", ".cmd"].iter() {
                 let at = format!("{}{}{}", f, host, end);
-                if std::path::Path::new(at.as_str()).is_file() { return Some(at); }
+                if let Some(found) = crate::paths::program_file(at.as_str()) { return Some(found); }
             }
         }
         None

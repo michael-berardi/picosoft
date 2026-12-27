@@ -53,3 +53,24 @@ fn translates_both_ways() {
     assert_eq!(to_windows("/b/drive_cx", c), "Z:\\b\\drive_cx".to_string());
     assert_eq!(to_windows("/b/drive_c", c), "C:\\".to_string());
 }
+
+/// Resolve a program name component by component on case-sensitive volumes.
+/// Prefer exact names, then use a stable choice if two names fold alike.
+pub fn program_file(path: &str) -> Option<String> {
+    if std::path::Path::new(path).is_file() { return Some(path.to_string()); }
+    if path.is_empty() || path.ends_with('/') { return None; }
+    let mut dir = if path.starts_with('/') { "/".to_string() } else { ".".to_string() };
+    for part in path.split('/') {
+        if part.is_empty() { continue; }
+        let prefix = format!("{}/", dir.trim_end_matches('/'));
+        let exact = format!("{}{}", prefix, part);
+        if std::path::Path::new(exact.as_str()).exists() { dir = exact; continue; }
+        let wanted = part.to_lowercase();
+        let entries = std::fs::read_dir(dir.as_str()).ok()?;
+        let mut found: Vec<String> = entries.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n.to_lowercase() == wanted).collect::<Vec<String>>();
+        if found.is_empty() { return None; }
+        found.sort();
+        dir = format!("{}{}", prefix, found[0]);
+    }
+    if std::path::Path::new(dir.as_str()).is_file() { Some(dir) } else { None }
+}

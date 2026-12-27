@@ -2,6 +2,7 @@
 // Every offset in the file is untrusted, so each read is checked against the file's size.
 
 use serde_json::{json, Value};
+use std::io::{Read, Seek, SeekFrom};
 
 pub const X86: u64 = 0x14c;
 pub const X64: u64 = 0x8664;
@@ -124,21 +125,39 @@ struct Reader {
     data: Vec<u8>,
     sections: Vec<Section>,
     wide: bool,
+    headers: u64,
 }
 
 impl Reader {
-    fn at(&self, rva: u64) -> Result<u64, String> {
+    // (file offset, file bytes remaining, mapped bytes remaining). A virtual
+    // tail reads as zero, never as bytes from the next section or overlay.
+    fn span(&self, rva: u64) -> Result<(u64, u64, u64), String> {
+        if rva < self.headers { return Ok((rva, self.headers - rva, self.headers - rva)); }
         for s in &self.sections {
-            if rva <= 0xffffffff && rva >= s.address && rva - s.address < s.file_size {
+            let extent = s.size.max(s.file_size);
+            if rva <= 0xffffffff && rva >= s.address && rva - s.address < extent {
                 let raw = s.file_offset as i64;
                 let inside = (rva - s.address) as i64;
-                if raw >= 0 && raw <= 4294967295 && inside >= 0 && inside <= 4294967295 { return Ok(to_file(raw, inside) as u64); }
+                if raw >= 0 && raw <= 4294967295 && inside >= 0 && inside <= 4294967295 {
+                    let used = inside as u64;
+                    let left = if used < s.file_size { s.file_size - used } else { 0 };
+                    return Ok((to_file(raw, inside) as u64, left, extent - used));
+                }
             }
         }
         Err(format!("the file is damaged: address 0x{:x} is in no section", rva))
     }
-    fn u32(&self, rva: u64) -> Result<u64, String> { number(&self.data, self.at(rva)?, 4) }
-    fn text(&self, rva: u64) -> Result<String, String> { text(&self.data, self.at(rva)?, 4096) }
+
+    fn field(&self, rva: u64, width: u64) -> Result<u64, String> {
+        let (at, stored, mapped) = self.span(rva)?;
+        if width > mapped { return Err("a PE field crosses a section boundary".to_string()); }
+        number(&self.data, at, width.min(stored))
+    }
+    fn u32(&self, rva: u64) -> Result<u64, String> { self.field(rva, 4) }
+    fn text(&self, rva: u64) -> Result<String, String> {
+        let (at, stored, _) = self.span(rva)?;
+        text(&self.data, at, stored.min(4096))
+    }
 
     fn imports(&self, dir: u64) -> Result<Vec<Import>, String> {
         let mut out: Vec<Import> = Vec::new();
@@ -152,7 +171,7 @@ impl Reader {
             let mut t = if named != 0 { named } else { first };
             let mut functions: Vec<String> = Vec::new();
             while functions.len() < MAX_NAMES {
-                let v = number(&self.data, self.at(t)?, step)?;
+                let v = self.field(t, step)?;
                 if v == 0 { break; }
                 let ordinal = if self.wide { v >> 63 == 1 } else { v >> 31 == 1 };
                 functions.push(if ordinal { format!("#{}", v & 0xffff) } else { self.text((v & 0x7fffffff) + 2)? });
@@ -188,12 +207,15 @@ impl Reader {
         Ok(n)
     }
 
-    /// The first resource of a type, as a file offset and size.
-    fn resource(&self, root: u64, kind: u64) -> Result<Option<(u64, u64)>, String> {
-        let base = self.at(root)?;
+    /// The first resource of a type, as a file offset and stored size.
+    fn resource(&self, root: u64, size: u64, kind: u64) -> Result<Option<(u64, u64)>, String> {
+        let (base, stored, _) = self.span(root)?;
+        let end = base + size.min(stored);
         let mut dir = base;
         for level in 0..3 {
+            if dir + 16 > end { return Err("short resource directory".to_string()); }
             let count = number(&self.data, dir + 12, 2)? + number(&self.data, dir + 14, 2)?;
+            if dir + 16 + count * 8 > end { return Err("short resource table".to_string()); }
             let mut next: Option<u64> = None;
             for i in 0..count {
                 let e = dir + 16 + 8 * i;
@@ -207,7 +229,11 @@ impl Reader {
                 continue;
             }
             let leaf = base + v;
-            return Ok(Some((self.at(number(&self.data, leaf, 4)?)?, number(&self.data, leaf + 4, 4)?)));
+            if leaf + 16 > end { return Err("short resource entry".to_string()); }
+            let (at, raw, extent) = self.span(number(&self.data, leaf, 4)?)?;
+            let bytes = number(&self.data, leaf + 4, 4)?;
+            if bytes > extent { return Err("resource extends beyond its section".to_string()); }
+            return Ok(Some((at, bytes.min(raw))));
         }
         Ok(None)
     }
@@ -217,19 +243,23 @@ impl Reader {
         let mut p = at;
         while p + 6 <= end && depth < 5 {
             let len = number(&self.data, p, 2)?;
-            if len < 6 { break; }
+            if len < 6 || p + len > end { return Err("invalid version record length".to_string()); }
             let value_len = number(&self.data, p + 2, 2)?;
             let is_text = number(&self.data, p + 4, 2)? == 1;
-            let (name, after) = wide(&self.data, p + 6, 256)?;
+            let (name, after) = wide(&self.data, p + 6, (len - 6) / 2)?;
+            if after == p + 6 || number(&self.data, after - 2, 2)? != 0 {
+                return Err("unterminated version record name".to_string());
+            }
             let value = p + padded(after - p);
+            let bytes = if is_text { value_len * 2 } else { value_len };
+            if bytes > 0 && value + bytes > p + len { return Err("short version record value".to_string()); }
             if depth == 3 && is_text {
                 if value_len > 0 {
-                    let (v, _) = wide(&self.data, value, 1024)?;
+                    let (v, _) = wide(&self.data, value, value_len)?;
                     out.insert(name, v);
                 }
             } else {
-                let skip = if depth == 0 { value_len } else { 0 };
-                self.version(p + padded(value - p + skip), p + len, depth + 1, out)?;
+                self.version(p + padded(value - p + bytes), p + len, depth + 1, out)?;
             }
             p += padded(len);
         }
@@ -256,21 +286,32 @@ fn subsystem_name(s: u64) -> String {
     }
 }
 
-/// Offset of the COFF header, once the file proves to be a Windows program.
-fn coff(b: &Vec<u8>) -> Result<u64, String> {
+fn pe_offset(b: &Vec<u8>) -> Result<u64, String> {
     if b.len() < 64 || b[0] != 77 || b[1] != 90 {
         return Err("not a Windows program (it does not start with MZ)".to_string());
     }
-    let pe = number(b, 60, 4)?;
+    number(b, 60, 4)
+}
+
+fn coff(b: &Vec<u8>) -> Result<u64, String> {
+    let pe = pe_offset(b)?;
     if number(b, pe, 4)? != 0x4550 {
         return Err("not a Windows program (it has no PE header)".to_string());
     }
     Ok(pe + 4)
 }
 
-/// The processor a program is for, from the first bytes of its file.
-pub fn machine_of(head: &Vec<u8>) -> Result<u64, String> {
-    number(head, coff(head)?, 2)
+/// Read just the DOS header and the signature/machine, even for large DOS stubs.
+pub fn machine_of(path: &str) -> Result<u64, String> {
+    let mut f = std::fs::File::open(path).map_err(|e| format!("cannot open file: {}", e))?;
+    let mut head: Vec<u8> = vec![0u8; 64];
+    f.read_exact(&mut head).map_err(|e| format!("cannot read DOS header: {}", e))?;
+    let offset = pe_offset(&head)?;
+    f.seek(SeekFrom::Start(offset)).map_err(|e| format!("cannot seek to PE header: {}", e))?;
+    let mut pe: Vec<u8> = vec![0u8; 6];
+    f.read_exact(&mut pe).map_err(|e| format!("cannot read PE header: {}", e))?;
+    if number(&pe, 0, 4)? != 0x4550 { return Err("not a Windows program (it has no PE header)".to_string()); }
+    number(&pe, 4, 2)
 }
 
 pub fn parse(data: Vec<u8>) -> Result<Image, String> {
@@ -301,7 +342,11 @@ pub fn parse(data: Vec<u8>) -> Result<Image, String> {
         sections.push(Section { name: text(&data, s, 8)?, address: number(&data, s + 12, 4)?, size: number(&data, s + 8, 4)?, file_offset: offset, file_size: size, flags: flags });
     }
     let dirs = o + if wide64 { 112 } else { 96 };
+    if dirs > o + optional { return Err("short PE optional header".to_string()); }
     let dir_count = number(&data, dirs - 4, 4)?;
+    if dirs + 8 * dir_count > o + optional { return Err("short PE directory table".to_string()); }
+    let headers = number(&data, o + 60, 4)?;
+    if headers > data.len() as u64 { return Err("short PE headers".to_string()); }
     let mut dir: Vec<(u64, u64)> = Vec::new();
     for i in 0..16u64 {
         dir.push(if i < dir_count { (number(&data, dirs + 8 * i, 4)?, number(&data, dirs + 8 * i + 4, 4)?) } else { (0, 0) });
@@ -326,17 +371,17 @@ pub fn parse(data: Vec<u8>) -> Result<Image, String> {
         version: Map::new(),
         manifest: String::new(),
     };
-    let r = Reader { data: data, sections: sections, wide: wide64 };
+    let r = Reader { data: data, sections: sections, wide: wide64, headers: headers };
     if dir[1].0 != 0 { image.imports = r.imports(dir[1].0)?; }
     if dir[0].0 != 0 { image.exports = r.exports(dir[0].0)?; }
     if dir[5].0 != 0 { image.relocations = r.relocations(dir[5].0, dir[5].1)?; }
     if dir[2].0 != 0 {
-        if let Some((at, size)) = r.resource(dir[2].0, 16)? {
+        if let Some((at, size)) = r.resource(dir[2].0, dir[2].1, 16)? {
             let mut found: Map<String, String> = Map::new();
             r.version(at, at + size, 0, &mut found)?;
             image.version = found;
         }
-        if let Some((at, size)) = r.resource(dir[2].0, 24)? {
+        if let Some((at, size)) = r.resource(dir[2].0, dir[2].1, 24)? {
             image.manifest = text(&r.data, at, size)?;
         }
     }
@@ -367,6 +412,7 @@ pub fn sample() -> Vec<u8> {
     put(&mut b, 168, 4, 0x1000);
     put(&mut b, 176, 8, 0x140000000);
     put(&mut b, 208, 4, 0x2000);
+    put(&mut b, 212, 4, 512);
     put(&mut b, 220, 2, 3);
     put(&mut b, 260, 4, 16);
     put(&mut b, 392, 5, 0x747865742e);
@@ -415,4 +461,38 @@ fn refuses_damaged_files() {
         b[at] = 255;
         let _ = parse(b);
     }
+}
+
+#[test]
+fn reads_header_and_zero_filled_rvas() {
+    let mut b = sample();
+    // Export directory in unused DOS stub space, with a name in .text.
+    b[264] = 64;
+    b[88] = 1;
+    b[96] = 112;
+    b[113] = 16;
+    b[512] = 65;
+    assert_eq!(parse(b.clone()).unwrap().exports[0], "A".to_string());
+    // A field straddling the raw end must not consume overlay bytes.
+    b[401] = 4;
+    b.push(255);
+    let sections = parse(b.clone()).unwrap().sections;
+    let reader = Reader { data: b, sections: sections, wide: true, headers: 512 };
+    assert_eq!(reader.u32(0x11ff).unwrap(), 0);
+    assert_eq!(reader.u32(0x1200).unwrap(), 0);
+    assert!(reader.u32(0x1410).is_err());
+}
+
+#[test]
+fn version_records_stay_in_their_parent() {
+    let mut r = Reader { data: vec![10u8,0,1,0,1,0,0,0,65,0,66,0,0,0], sections: Vec::new(), wide: true, headers: 0 };
+    let mut values: Map<String, String> = Map::new();
+    r.version(0, 10, 3, &mut values).unwrap();
+    assert_eq!(values[""], "A".to_string());
+    assert!(r.version(0, 9, 3, &mut values).is_err());
+    r.data[2] = 2;
+    assert!(r.version(0, 14, 3, &mut values).is_err());
+    r.data[2] = 0;
+    r.data[6] = 65;
+    assert!(r.version(0, 14, 3, &mut values).is_err());
 }

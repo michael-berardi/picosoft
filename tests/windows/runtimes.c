@@ -245,7 +245,10 @@ int main(void) {
         DWORD br = 0;
         CHECK(WSAIoctl(s, SIO_GET_EXTENSION_FUNCTION_POINTER, &guid_tf, sizeof guid_tf, &pTF, sizeof pTF, &br, NULL, NULL) == 0 && pTF != NULL, "WSAID_TRANSMITFILE");
         /* shutdown on never-connected socket must still fail with WSAENOTCONN */
-        CHECK(shutdown(s, SD_BOTH) == SOCKET_ERROR && WSAGetLastError() == WSAENOTCONN, "shutdown unconnected -> WSAENOTCONN");
+        SOCKET s_unconn = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        CHECK(s_unconn != INVALID_SOCKET, "socket unconnected");
+        CHECK(shutdown(s_unconn, SD_BOTH) == SOCKET_ERROR && WSAGetLastError() == WSAENOTCONN, "shutdown unconnected -> WSAENOTCONN");
+        closesocket(s_unconn);
 
         /* WSAStringToAddressW + WSAAddressToStringW */
         struct sockaddr_in sa;

@@ -147,6 +147,8 @@ u64 ps_data_export(const char *name);   /* variables exported by the C library, 
 u64 ps_missing_name(const Cpu *c);       /* name of the unimplemented function being called */
 const char *ps_thunk_name(u64 addr);
 extern char ps_not_found[128];        /* the last function that GetProcAddress did not find */
+extern _Thread_local u64 ps_vm_fail_addr, ps_vm_fail_size;
+extern _Thread_local char ps_vm_fail_mod[64];
 void ps_run_exe(Cpu *c);
 void ps_native_enter(Cpu *c);
 

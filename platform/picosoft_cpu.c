@@ -2897,6 +2897,13 @@ _Noreturn void ps_dispatch(Cpu *c, u8 *rec, u8 *ctx) {
     u64 info[5];
     memcpy(info, rec + 24, sizeof info);
     if (!CTXPC(ctx) && ps_not_found[0]) ps_fatal(code, "the program called a function that does not exist; the last one it looked for in vain was %s", ps_not_found);
+    if (code == 0xC0000005 && info[2] < 0x10000 && ps_vm_fail_addr) {
+        Module *fm = ps_module_at(CTXPC(ctx));
+        if (!ps_vm_fail_mod[0] || (fm && !strcmp(fm->name, ps_vm_fail_mod)))
+            ps_fatal(code, "fixed-address VirtualAlloc(0x%llx, %llu MiB) in %s was refused by the host virtual memory layout (unmappable address range on this OS)",
+                     (unsigned long long)ps_vm_fail_addr, (unsigned long long)(ps_vm_fail_size >> 20),
+                     fm ? fm->name : (ps_vm_fail_mod[0] ? ps_vm_fail_mod : "program"));
+    }
     if (code == 0xC0000005 && info[1] <= 1)
         ps_fatal(code, "unhandled exception 0x%08X at %s: cannot %s address 0x%llx", code, where(CTXPC(ctx), b, sizeof b), info[1] ? "write" : "read", (unsigned long long)info[2]);
     ps_fatal(code, "unhandled exception 0x%08X at %s", code, where(CTXPC(ctx), b, sizeof b));

@@ -1674,17 +1674,31 @@ API(VirtualAlloc) {
                 else { munmap(p, n); p = MAP_FAILED; }
             }
         }
-        if (p == MAP_FAILED) return fail(c, 487);
+        if (p == MAP_FAILED) {
+            ps_vm_fail_addr = a; ps_vm_fail_size = n; ps_vm_fail_mod[0] = 0;
+            if (!c->native && !ps_bias && c->r[RSP]) { Module *cm = ps_module_at(*(u64 *)c->r[RSP]); if (cm) snprintf(ps_vm_fail_mod, sizeof ps_vm_fail_mod, "%s", cm->name); }
+            return fail(c, 487);
+        }
 #elif defined(MAP_FIXED_NOREPLACE)
         p = mmap((void *)a, n, pr, mflags | MAP_FIXED_NOREPLACE, -1, 0);
         if (p == MAP_FAILED && (pr & (PROT_WRITE | PROT_EXEC)) == (PROT_WRITE | PROT_EXEC))
             p = mmap((void *)a, n, PROT_READ | PROT_WRITE, mflags | MAP_FIXED_NOREPLACE, -1, 0);
-        if (p == MAP_FAILED) return fail(c, errno == EEXIST ? 487 : E_MEM);
+        if (p == MAP_FAILED) {
+            ps_vm_fail_addr = a; ps_vm_fail_size = n; ps_vm_fail_mod[0] = 0;
+            if (!c->native && !ps_bias && c->r[RSP]) { Module *cm = ps_module_at(*(u64 *)c->r[RSP]); if (cm) snprintf(ps_vm_fail_mod, sizeof ps_vm_fail_mod, "%s", cm->name); }
+            return fail(c, errno == EEXIST ? 487 : E_MEM);
+        }
 #else
         p = mmap((void *)a, n, pr, mflags, -1, 0);
         if (p == MAP_FAILED) return fail(c, E_MEM);
-        if ((u64)p != a) { munmap(p, n); return fail(c, 487); }
+        if ((u64)p != a) {
+            munmap(p, n);
+            ps_vm_fail_addr = a; ps_vm_fail_size = n; ps_vm_fail_mod[0] = 0;
+            if (!c->native && !ps_bias && c->r[RSP]) { Module *cm = ps_module_at(*(u64 *)c->r[RSP]); if (cm) snprintf(ps_vm_fail_mod, sizeof ps_vm_fail_mod, "%s", cm->name); }
+            return fail(c, 487);
+        }
 #endif
+        if (a == ps_vm_fail_addr) { ps_vm_fail_addr = 0; ps_vm_fail_size = 0; ps_vm_fail_mod[0] = 0; }
     } else {
         p = mmap(NULL, n + 65536, pr, mflags, -1, 0);
         if (p == MAP_FAILED && (pr & (PROT_WRITE | PROT_EXEC)) == (PROT_WRITE | PROT_EXEC)) {
@@ -3215,6 +3229,8 @@ AW(LoadLibraryEx) { return load_dll(c, str_in(c, W, A(0))); }
 API(FreeLibrary) { Module *m = mod_of(A(0)); if (!m) return fail(c, E_MOD); ps_unload(m); return 1; }
 CONST(DisableThreadLibraryCalls, 1) CONST(SetDllDirectoryW, 1) CONST(SetDllDirectoryA, 1) CONST(SetDefaultDllDirectories, 1) CONST(AddDllDirectory, 1)
 char ps_not_found[128];
+_Thread_local u64 ps_vm_fail_addr, ps_vm_fail_size;
+_Thread_local char ps_vm_fail_mod[64];
 API(GetProcAddress) { Module *m = mod_of(A(0)); if (!m) return fail(c, E_MOD); u64 v = A(1) < 65536 ? ps_proc(m, NULL, U(1)) : ps_proc(m, P(char, 1), 0); if (!v && A(1) >= 65536) snprintf(ps_not_found, sizeof ps_not_found, "%s from %s", P(char, 1), m->name); return v ? v : fail(c, E_PROC); }
 API(RtlGetCurrentPeb) { u64 p; memcpy(&p, c->teb + 0x60, 8); return p; }
 

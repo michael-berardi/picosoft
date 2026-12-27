@@ -118,6 +118,19 @@ static int texts(void) {
     return EnumSystemLocalesW(check_locale,LCID_INSTALLED) && locale_ok ? 0 : 21;
 }
 
+static int regions(void) {
+    BYTE *p = VirtualAlloc(NULL,65536,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
+    MEMORY_BASIC_INFORMATION mi;
+    DWORD old;
+    if (!p || !VirtualProtect(p+4095,2,PAGE_READONLY,&old) || old != PAGE_READWRITE) return 22;
+    if (!VirtualQuery(p,&mi,sizeof mi) || mi.RegionSize != 8192 || mi.Protect != PAGE_READONLY || mi.AllocationProtect != PAGE_READWRITE) return 23;
+    if (!VirtualQuery(p+8192,&mi,sizeof mi) || mi.Protect != PAGE_READWRITE) return 24;
+    p[8192]=71; p[12288]=90;
+    if (!VirtualFree(p+8200,1,MEM_DECOMMIT) || VirtualProtect(p+4096,8192,PAGE_READWRITE,&old)) return 25;
+    if (!VirtualAlloc(p+8192,4096,MEM_COMMIT,PAGE_READWRITE) || p[8192] || p[12288]!=90) return 26;
+    return VirtualFree(p,0,MEM_RELEASE) ? 0 : 27;
+}
+
 int main(void) {
     int rc = api_fault();
     if (rc) return rc;
@@ -132,6 +145,8 @@ int main(void) {
     rc = heaps();
     if (rc) return rc;
     rc = texts();
+    if (rc) return rc;
+    rc = regions();
     if (rc) return rc;
     return 0;
 }

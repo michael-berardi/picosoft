@@ -1189,14 +1189,14 @@ AW(OpenFileMapping) {
     const char *name = str_in(c, W, A(2));
     return !name || !*name ? fail(c, E_PARAM) : mapping_named(c, name, 0, U(0), false, NULL);
 }
-typedef struct Region { struct Region *next; u64 base, size; u32 prot, type; u8 *commit; Obj *mapping; } Region; /* commit: a byte per 4 KB */
+typedef struct Region { struct Region *next; u64 base, size; u32 prot, type; u8 *commit; Obj *mapping; } Region; /* commit: base protection per 4 KB, zero if reserved */
 static Region *g_regions;
 static pthread_rwlock_t g_rl = PTHREAD_RWLOCK_INITIALIZER;
 static void region_add(u64 b, u64 n, u32 prot, u32 type, bool commit_all, Obj *mapping) {
     Region *r = need(calloc(1, sizeof *r));
     r->mapping = mapping;
     r->base = b; r->size = n; r->prot = prot; r->type = type; r->commit = need(calloc(n / 4096 + 1, 1));
-    if (commit_all) memset(r->commit, 1, n / 4096);
+    if (commit_all) memset(r->commit, prot, n / 4096);
     pthread_rwlock_wrlock(&g_rl);
     r->next = g_regions; g_regions = r;
     pthread_rwlock_unlock(&g_rl);
@@ -1502,6 +1502,27 @@ static void protect(u64 a, u64 n, int prot) { /* whole host pages only; a shared
     if (hi > lo && mprotect((void *)lo, hi - lo, prot) && (prot & (PROT_WRITE | PROT_EXEC)) == (PROT_WRITE | PROT_EXEC))
         mprotect((void *)lo, hi - lo, PROT_READ | PROT_WRITE);
 }
+/* macOS may group four guest pages into one hardware page. Apply the
+ * union of their permissions; instruction fetch still checks each page. */
+static bool region_protect(Region *r, u64 lo, u64 hi, u8 prot) {
+    u64 page = lo & ~(g_pg-1);
+    while (page < hi) {
+        int perms = 0;
+        u64 end = page+g_pg;
+        if (page >= lo && end <= hi) {
+            end = hi & ~(g_pg-1);
+            if (prot) perms = prot_of(prot);
+        } else for (u64 p=page; p<end; p+=4096) {
+            u8 value = p >= lo && p < hi ? prot : r->commit[(p-r->base)/4096];
+            if (value) perms |= prot_of(value);
+        }
+        if (!ps_cpu->native) perms &= ~PROT_EXEC;
+        if (mprotect((void *)page,end-page,perms)) return false;
+        page = end;
+    }
+    memset(r->commit+(lo-r->base)/4096,prot,(hi-lo)/4096);
+    return true;
+}
 API(VirtualAlloc) {
     u64 a = A(0), n = A(1);
     u32 t = U(2), prot = U(3);
@@ -1512,17 +1533,16 @@ API(VirtualAlloc) {
         if (!r) { pthread_rwlock_unlock(&g_rl); return fail(c, 487); }
         u64 lo = a & ~4095ull, hi = (a + n + 4095) & ~4095ull;
         if (hi < lo || hi > r->base + r->size) { pthread_rwlock_unlock(&g_rl); return fail(c, 487); }
-        protect(lo, hi - lo, PROT_READ | PROT_WRITE);
-        memset(r->commit + (lo - r->base) / 4096, 1, (hi - lo) / 4096);
-        r->prot = prot;
-        if (prot_of(prot) != (PROT_READ | PROT_WRITE)) protect(lo, hi - lo, prot_of(prot));
+        bool ok = region_protect(r,lo,hi,prot);
         pthread_rwlock_unlock(&g_rl);
-        if (prot & 0xf0) ps_code_changed();
+        if (!ok) return fail_errno(c);
+        ps_code_changed();
         return lo;
     }
     n = (n + (a & 0xffff) + 65535) & ~65535ull;
     a &= ~0xffffull;
     int pr = t & 0x1000 ? prot_of(prot) : PROT_NONE;
+    if (!c->native) pr &= ~PROT_EXEC;
     int mflags = MAP_PRIVATE | MAP_ANON | MAP_NORESERVE;
     u8 *p = mmap((void *)a, n + (a ? 0 : 65536), pr, mflags, -1, 0);
     if (p == MAP_FAILED && (pr & (PROT_WRITE | PROT_EXEC)) == (PROT_WRITE | PROT_EXEC)) {
@@ -1551,11 +1571,19 @@ API(VirtualFree) {
     if (!r) { pthread_rwlock_unlock(&g_rl); return fail(c, 487); }
     if (!n) { a = r->base; n = r->size; }
     if (a < r->base || n > r->base + r->size - a) { pthread_rwlock_unlock(&g_rl); return fail(c, 487); }
-    u64 lo4 = (a - r->base) / 4096, hi4 = (a - r->base + n + 4095) / 4096, max4 = r->size / 4096;
-    if (hi4 > max4) hi4 = max4;
-    if (hi4 > lo4) memset(r->commit + lo4, 0, hi4 - lo4);
-    u64 lo = (a + g_pg - 1) & ~(g_pg - 1), hi = (a + n) & ~(g_pg - 1);
-    bool fail_map = hi > lo && mmap((void *)lo, hi - lo, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_FIXED | MAP_NORESERVE, -1, 0) == MAP_FAILED;
+    u64 lo = a & ~4095ull, hi = (a+n+4095) & ~4095ull;
+    u64 full = (lo+g_pg-1) & ~(g_pg-1), last = hi & ~(g_pg-1);
+    bool fail_map = last > full && mmap((void *)full, last-full, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_FIXED | MAP_NORESERVE, -1, 0) == MAP_FAILED;
+    /* Zero partial host pages without discarding committed neighbours. */
+    for (u64 p=lo; p<hi && !fail_map;) {
+        if (p == full && p < last) { p = last; continue; }
+        if (r->commit[(p-r->base)/4096]) {
+            if (mprotect((void *)(p & ~(g_pg-1)),g_pg,PROT_READ|PROT_WRITE)) fail_map = true;
+            else memset((void *)p,0,4096);
+        }
+        p += 4096;
+    }
+    if (!fail_map) fail_map = !region_protect(r,lo,hi,0);
     pthread_rwlock_unlock(&g_rl);
     return fail_map ? fail_errno(c) : 1;
 }
@@ -1563,15 +1591,19 @@ API(VirtualProtect) {
     u64 a = A(0), n = A(1);
     pthread_rwlock_wrlock(&g_rl);
     Region *r = region_at(a);
-    u32 old = r ? r->prot : 0x40;
+    u32 old = 0x40;
+    if (!n || a+n < a || !A(3) || !(U(2)&255)) { pthread_rwlock_unlock(&g_rl); return fail(c,E_PARAM); }
     if (r) {
-        r->prot = U(2);
-        protect(a, n, prot_of(U(2)));
+        if (n > r->base+r->size-a) { pthread_rwlock_unlock(&g_rl); return fail(c,487); }
+        u64 lo = a & ~4095ull, hi = (a+n+4095) & ~4095ull;
+        old = r->commit[(lo-r->base)/4096];
+        if (memchr(r->commit+(lo-r->base)/4096,0,(hi-lo)/4096)) { pthread_rwlock_unlock(&g_rl); return fail(c,487); }
+        if (!region_protect(r,lo,hi,U(2))) { pthread_rwlock_unlock(&g_rl); return fail_errno(c); }
     }
     pthread_rwlock_unlock(&g_rl);
     if (!r) {
         Module *m = ps_module_at(a);
-        if (!m) return fail(c, 487);
+        if (!m || n > (u64)m->base+m->size-a) return fail(c, 487);
         protect(a, n, prot_of(U(2)));
     }
     ps_code_changed();
@@ -1597,7 +1629,7 @@ API(VirtualQuery) {
     else if (r) {
         u64 i = (a - r->base) / 4096, k = i, n = r->size / 4096;
         while (k < n && r->commit[k] == r->commit[i]) k++;
-        q[1] = r->base; w[4] = r->prot; q[3] = (k - i) * 4096; w[8] = r->commit[i] ? 0x1000 : 0x2000; w[9] = r->commit[i] ? r->prot : 0; w[10] = r->type;
+        q[1] = r->base; w[4] = r->prot; q[3] = (k - i) * 4096; w[8] = r->commit[i] ? 0x1000 : 0x2000; w[9] = r->commit[i]; w[10] = r->type;
     } else { q[3] = 4096; w[8] = 0x10000; w[9] = 1; }
     pthread_rwlock_unlock(&g_rl);
     return 48;
@@ -1614,7 +1646,7 @@ u64 ps_code_end(u64 a) {
     }
     pthread_rwlock_rdlock(&g_rl);
     Region *r = region_at(a);
-    bool ok = r && (r->prot & 0xf0) && r->commit[(a - r->base) / 4096];
+    bool ok = r && (r->commit[(a - r->base) / 4096] & 0xf0);
     pthread_rwlock_unlock(&g_rl);
     return ok ? (a | 4095) + 1 : a;
 }

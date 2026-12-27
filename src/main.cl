@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// PicoSoft: runs 64-bit Windows programs on macOS and Linux.
+// PicoSoft: runs Windows programs on macOS and Linux.
 
 mod bottle;
 mod cmd;
@@ -27,7 +27,7 @@ extern "C" {
     fn ps_gui_present() -> i64;
 }
 
-const HELP: &str = "PicoSoft runs 64-bit Windows programs on macOS and Linux.
+const HELP: &str = "PicoSoft runs Windows programs on macOS and Linux.
 
   picosoft run [options] <app.exe> [arguments]
       --bottle <name>        use this bottle (default: default)
@@ -122,7 +122,8 @@ fn is_file(p: &str) -> bool { std::path::Path::new(p).is_file() }
 
 /// The program's file on this computer, with links resolved so that its libraries are found beside it.
 fn locate(name: &str, drive: &str, search: bool) -> Result<String, String> {
-    let host = if is_file(name) { name.to_string() } else { paths::to_host(name, drive)? };
+    if is_file(name) { return paths::absolute(update::resolve_exe(name).as_str()); }
+    let host = paths::to_host(name, drive)?;
     let mut tries: Vec<String> = vec![host.clone(), format!("{}.exe", host)];
     if search || !name.contains("/") && !name.contains("\\") {
         tries.push(format!("{}/windows/system32/{}", drive, host));

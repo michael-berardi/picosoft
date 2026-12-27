@@ -876,17 +876,31 @@ API(WinVerifyTrust) {
         0x8c, 0xc2, 0x00, 0xc0, 0x4f, 0xc2, 0x95, 0xee
     };
     const u8 *action = P(u8, 1);
-    WinTrustData *wtd = P(WinTrustData, 2);
-    if (!action || !wtd || wtd->cb < 48) return 0x80070057u; /* E_INVALIDARG */
+    WinTrustData *wtd = P(WinTrustData, 2), wide = {0};
+    WinTrustFileInfo file = {0};
+    u32 *data32 = ps_bias ? P(u32, 2) : NULL;
+    if (!action || !wtd || wtd->cb < (ps_bias ? 36u : 64u)) return 0x80070057u; /* E_INVALIDARG */
+    if (data32) {
+        wide.union_choice = data32[5];
+        wide.union_ptr = ptr32(data32[6]);
+        wide.state_action = data32[7];
+        wtd = &wide;
+    }
     if (memcmp(action, guid_generic_v2, 16) != 0) return 0x800B0002u; /* TRUST_E_ACTIONUNKNOWN */
 
     if (wtd->state_action == 2) { /* WTD_STATEACTION_CLOSE */
-        wtd->state_data = 0;
+        if (data32) data32[8] = 0; else wtd->state_data = 0;
         return 0;
     }
     if (wtd->union_choice != 1 || !wtd->union_ptr) return 0x800B0003u; /* TRUST_E_SUBJECT_FORM_UNKNOWN */
     const WinTrustFileInfo *fi = (const WinTrustFileInfo *)wtd->union_ptr;
-    if (fi->cb < 16) return 0x80070057u;
+    if (fi->cb < (ps_bias ? 16u : 24u)) return 0x80070057u;
+    if (data32) {
+        const u32 *fi32 = (const u32 *)wtd->union_ptr;
+        file.path_w = ptr32(fi32[1]);
+        file.hfile = fi32[2] == UINT32_MAX ? ~0ull : fi32[2];
+        fi = &file;
+    }
 
     /* Read target file bytes */
     u8 *img = NULL; size_t img_len = 0;
@@ -920,7 +934,9 @@ API(WinVerifyTrust) {
     }
     u32 status = authenticode_verify_pkcs7(img, img_len, p7, p7_len, 0);
     free(img);
-    if (wtd->state_action == 1) wtd->state_data = 1;
+    if (wtd->state_action == 1) {
+        if (data32) data32[8] = 1; else wtd->state_data = 1;
+    }
     return status;
 }
 

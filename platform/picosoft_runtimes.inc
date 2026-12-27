@@ -274,7 +274,7 @@ AW(WSAAddressToString) {
     socklen_t l = sa_in(A(0), I(1), &ss);
     u64 out = A(3);
     u32 *lenp = P(u32, 4);
-    if (!l || !lenp) { set_err(c, 10014); return 0xffffffffu; }
+    if (!l || !lenp || l > (u32)I(1)) { set_err(c, 10014); return 0xffffffffu; }
     char buf[128] = "";
     if (ss.ss_family == AF_INET) {
         struct sockaddr_in *sin = (struct sockaddr_in *)&ss;
@@ -284,8 +284,12 @@ AW(WSAAddressToString) {
         else snprintf(buf, sizeof buf, "%s", ip);
     } else if (ss.ss_family == AF_INET6) {
         struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)&ss;
-        char ip[INET6_ADDRSTRLEN];
+        char ip[INET6_ADDRSTRLEN + 12];
         if (!inet_ntop(AF_INET6, &sin6->sin6_addr, ip, sizeof ip)) { set_err(c, 10022); return 0xffffffffu; }
+        if (sin6->sin6_scope_id) {
+            size_t n = strlen(ip);
+            snprintf(ip + n, sizeof ip - n, "%%%u", (unsigned)sin6->sin6_scope_id);
+        }
         if (sin6->sin6_port) snprintf(buf, sizeof buf, "[%s]:%u", ip, (unsigned)ntohs(sin6->sin6_port));
         else snprintf(buf, sizeof buf, "%s", ip);
     } else { set_err(c, 10047); return 0xffffffffu; }
@@ -308,21 +312,71 @@ API(CertAddStoreToCollection) {
     pthread_mutex_unlock(&sib->mu);
     return 1;
 }
+/* Access the EKU extension in the signed certificate. A missing extension
+ * means unrestricted usage, not an empty allowlist. No property overrides
+ * are stored. Reject malformed EKUs rather than reporting unrestricted use. */
+static bool cert_eku(WinCertContext *ctx, Der *usage) {
+    Der top = {ctx->encoded, ctx->len}, cert, tbs, seq, ext, field;
+    u8 tag;
+    if (!der_read(&top, &tag, &cert, NULL) || tag != 0x30 ||
+        !der_read(&cert, &tag, &tbs, NULL) || tag != 0x30) return false;
+    while (tbs.n) {
+        if (!der_read(&tbs, &tag, &field, NULL)) return false;
+        if (tag != 0xa3) continue;
+        if (!der_read(&field, &tag, &seq, NULL) || tag != 0x30 || field.n) return false;
+        while (seq.n) {
+            if (!der_read(&seq, &tag, &ext, NULL) || tag != 0x30 ||
+                !der_read(&ext, &tag, &field, NULL) || tag != 6) return false;
+            if (field.n != 3 || memcmp(field.p, "\x55\x1d\x25", 3)) continue; /* 2.5.29.37 */
+            if (ext.n && *ext.p == 1 && !der_read(&ext, &tag, &field, NULL)) return false;
+            if (usage->p || !der_read(&ext, &tag, &field, NULL) || tag != 4 || ext.n ||
+                !der_read(&field, &tag, usage, NULL) || tag != 0x30 || field.n || !usage->n) return false;
+        }
+    }
+    return true;
+}
 API(CertGetEnhancedKeyUsage) {
     WinCertContext *ctx = P(WinCertContext, 0);
-    u32 flags = U(1);
+    u32 flags = U(1), *pcb = P(u32, 3);
     u8 *out = P(u8, 2);
-    u32 *pcb = P(u32, 3);
-    if (!ctx || !pcb) return fail(c, E_PARAM);
-    /* EXT_ONLY (2) or PROP_ONLY (4) returns FALSE + CRYPT_E_NOT_FOUND when absent (used by CPython _ssl). */
-    if (flags & (2u | 4u)) { *pcb = 0; return fail(c, 0x80092004u); }
-    /* flags == 0 with no EKU restriction returns TRUE + cUsageIdentifier = 0 + CRYPT_E_NOT_FOUND (used by curl). */
-    u32 need_sz = ps_bias ? 8u : 16u;
-    if (!out) { *pcb = need_sz; set_err(c, 0x80092004u); return 1; }
-    if (*pcb < need_sz) { *pcb = need_sz; return fail(c, E_MORE); }
-    memset(out, 0, need_sz);
-    *pcb = need_sz;
-    set_err(c, 0x80092004u);
+    if (!ctx || !pcb || (flags & 6) == 6) return fail(c, E_PARAM);
+    Der usage = {0};
+    if (!(flags & 4) && !cert_eku(ctx, &usage)) return fail(c, 0x8009310bu);
+    if (!usage.p && (flags & 6)) { *pcb = 0; return fail(c, 0x80092004u); }
+    size_t stride = ps_bias ? 4 : 8, bytes = 2 * stride;
+    Der list = usage, oid;
+    u8 tag;
+    u32 count = 0;
+    char text[256];
+    while (list.n) {
+        if (!der_read(&list, &tag, &oid, NULL) || tag != 6 || !oid.n || oid.n > 64 ||
+            oid.p[0] >= 128 || (oid.p[oid.n - 1] & 128)) return fail(c, 0x8009310bu);
+        der_oid_to_str(oid.p, oid.n, text, sizeof text);
+        bytes += stride + strlen(text) + 1;
+        count++;
+    }
+    if (bytes > UINT32_MAX) return fail(c, E_MEM);
+    if (out && *pcb < bytes) { *pcb = (u32)bytes; return fail(c, E_MORE); }
+    *pcb = (u32)bytes;
+    if (out) {
+        u8 *array = out + 2 * stride;
+        char *p = (char *)(array + count * stride);
+        u64 ptr = count ? (u64)array : 0;
+        memset(out, 0, 2 * stride);
+        memcpy(out, &count, 4);
+        memcpy(out + stride, &ptr, stride);
+        while (usage.n) {
+            if (!der_read(&usage, &tag, &oid, NULL)) return fail(c, 0x8009310bu);
+            ptr = (u64)p;
+            memcpy(array, &ptr, stride);
+            array += stride;
+            der_oid_to_str(oid.p, oid.n, text, sizeof text);
+            size_t len = strlen(text) + 1;
+            memcpy(p, text, len);
+            p += len;
+        }
+    }
+    set_err(c, count ? 0 : 0x80092004u); /* CRYPT_E_NOT_FOUND */
     return 1;
 }
 API(CertEnumCRLsInStore) {

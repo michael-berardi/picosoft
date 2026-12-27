@@ -33,10 +33,26 @@ static long long start(const char *app, const char *line, const char *cwd, DWORD
 static void put(const char *name, const char *text) { FILE *f = fopen(name, "wb"); fputs(text, f); fclose(f); }
 int main(int argc, char **argv) {
     char l[2048], at[MAX_PATH];
+    if (argc == 3 && !strcmp(argv[1], "-c"))
+        return strcmp(argv[0], "alias") || strcmp(argv[2], "one two") || wcscmp(GetCommandLineW(), L"alias -c \"one two\"");
     if (argc > 1 && !strcmp(argv[1], "code")) ExitProcess(strtoul(argv[2], NULL, 0));
     if (argc > 1 && !strcmp(argv[1], "wait")) { puts("waits"); fflush(stdout); Sleep(30000); return 0; }
     if (argc > 1) { for (int i = 1; i < argc; i++) printf("[%s]", argv[i]); return 0; }
     GetModuleFileNameA(NULL, me, sizeof me);
+
+    /* Multi-call executables dispatch on the command line's argv[0]. */
+    WCHAR module[MAX_PATH], args[] = L"alias -c \"one two\"";
+    STARTUPINFOW si = {.cb = sizeof si};
+    PROCESS_INFORMATION pi;
+    DWORD result;
+    CHECK(GetModuleFileNameW(NULL, module, MAX_PATH));
+    CHECK(CreateProcessW(module, args, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi));
+    CHECK(WaitForSingleObject(pi.hProcess, 5000) == WAIT_OBJECT_0);
+    CHECK(GetExitCodeProcess(pi.hProcess, &result) && result == 0);
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    CHECK(CopyFileA(me, "ps_explicit.exe", FALSE));
+    CHECK(start("ps_explicit", "alias -c \"one two\"", NULL, 0) == -ERROR_FILE_NOT_FOUND);
+    CHECK(DeleteFileA("ps_explicit.exe"));
 
     static const DWORD codes[] = {0, 1, 255, 256, 259, 0x12345678, 0xffffffff};
     for (int i = 0; i < 7; i++) {

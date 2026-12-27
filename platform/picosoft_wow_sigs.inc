@@ -1,1857 +1,1903 @@
-/* Generated PE32 (i686) ABI signature table covering all Win64/CRT APIs.
- * Sorted by ASCII byte order for binary search. Verified against i686 import libraries.
- * Format: { name, args, ret, cc }
+/* PE32 (i686) ABI signature table.
+ * Sorted by ASCII byte order for binary search.
+ * Format: SIG(name, args, ret, cc)
  * args: i=u32 s=i32 q=u64 p=ptr h=handle c=callback f=f32 d=f64
  *       o=OVERLAPPED* I=IO_STATUS_BLOCK* O=OBJECT_ATTRIBUTES* U=UNICODE_STRING*
  *       S=SECURITY_ATTRIBUTES* V=SYSTEM_INFO* T=STARTUPINFO* K=PROCESS_INFORMATION*
  *       C=CRITICAL_SECTION* G=MSG* F=FILE* H=PHANDLE/PSIZE_T P=ptr* A=HANDLE[]
  * ret:  i=u32 q=u64(EDX:EAX) p=ptr s=cstr w=wstr f=f32(ST0) d=f64(ST0) F=FILE*
  */
-static const Import32 imports32[] = {
-    {"AcceptEx", "hhpiiipo", 'i', 0},
-    {"AcceptSecurityContext", "pppiipppp", 'i', 0},
-    {"AccessCheck", "phippppp", 'i', 0},
-    {"AcquireCredentialsHandleA", "ppippippp", 'i', 0},
-    {"AcquireCredentialsHandleW", "ppippippp", 'i', 0},
-    {"AcquireSRWLockExclusive", "p", 'i', 0},
-    {"AcquireSRWLockShared", "p", 'i', 0},
-    {"AddClipboardFormatListener", "h", 'i', 0},
-    {"AddDllDirectory", "p", 'i', 0},
-    {"AddFontMemResourceEx", "pipp", 'i', 0},
-    {"AddFontResourceW", "p", 'i', 0},
-    {"AddVectoredContinueHandler", "ic", 'p', 0},
-    {"AddVectoredExceptionHandler", "ic", 'p', 0},
-    {"AdjustTokenPrivileges", "hipipp", 'i', 0},
-    {"AdjustWindowRect", "pii", 'i', 0},
-    {"AdjustWindowRectEx", "piii", 'i', 0},
-    {"AdjustWindowRectExForDpi", "piiii", 'i', 0},
-    {"AllocConsole", "", 'i', 0},
-    {"AllocateAndInitializeSid", "piiiiiiiiiP", 'i', 0},
-    {"AlphaBlend", "hsssshssssi", 'i', 0},
-    {"AppendMenuA", "hiip", 'i', 0},
-    {"AppendMenuW", "hiip", 'i', 0},
-    {"ApplyControlToken", "pp", 'i', 0},
-    {"AreFileApisANSI", "", 'i', 0},
-    {"AssignProcessToJobObject", "hh", 'i', 0},
-    {"AttachConsole", "i", 'i', 0},
-    {"BCryptCloseAlgorithmProvider", "hi", 'i', 0},
-    {"BCryptCreateHash", "hHpipii", 'i', 0},
-    {"BCryptDecrypt", "hpippipipi", 'i', 0},
-    {"BCryptDeriveKeyPBKDF2", "hpipiqpii", 'i', 0},
-    {"BCryptDestroyHash", "h", 'i', 0},
-    {"BCryptDestroyKey", "h", 'i', 0},
-    {"BCryptDuplicateHash", "hHpii", 'i', 0},
-    {"BCryptEncrypt", "hpippipipi", 'i', 0},
-    {"BCryptFinishHash", "hpii", 'i', 0},
-    {"BCryptGenRandom", "hpii", 'i', 0},
-    {"BCryptGenerateSymmetricKey", "hHpipii", 'i', 0},
-    {"BCryptGetProperty", "ippipi", 'i', 0},
-    {"BCryptHash", "hpipipi", 'i', 0},
-    {"BCryptHashData", "hpii", 'i', 0},
-    {"BCryptOpenAlgorithmProvider", "Hppi", 'i', 0},
-    {"BCryptSetProperty", "ippii", 'i', 0},
-    {"Beep", "ii", 'i', 0},
-    {"BeginDeferWindowPos", "s", 'i', 0},
-    {"BeginPaint", "hp", 'i', 0},
-    {"BitBlt", "hsssshssi", 'i', 0},
-    {"BringWindowToTop", "h", 'i', 0},
-    {"CallNamedPipeA", "ppipipi", 'i', 0},
-    {"CallNamedPipeW", "ppipipi", 'i', 0},
-    {"CallWindowProcA", "chiis", 'i', 0},
-    {"CallWindowProcW", "chiis", 'i', 0},
-    {"CancelIo", "h", 'i', 0},
-    {"CancelIoEx", "ho", 'i', 0},
-    {"CancelWaitableTimer", "h", 'i', 0},
-    {"CaptureStackBackTrace", "iipp", 'i', 0},
-    {"CertAddCertificateContextToStore", "hpip", 'i', 0},
-    {"CertAddEncodedCertificateToStore", "hipiip", 'i', 0},
-    {"CertCloseStore", "hi", 'i', 0},
-    {"CertCreateCertificateContext", "ipi", 'i', 0},
-    {"CertDuplicateCertificateContext", "p", 'i', 0},
-    {"CertEnumCertificatesInStore", "hp", 'i', 0},
-    {"CertFindCertificateInStore", "hiiipp", 'i', 0},
-    {"CertFreeCertificateChain", "p", 'i', 0},
-    {"CertFreeCertificateContext", "p", 'i', 0},
-    {"CertGetCertificateChain", "hpphpipp", 'i', 0},
-    {"CertGetCertificateContextProperty", "pipp", 'i', 0},
-    {"CertGetNameStringA", "piippi", 'i', 0},
-    {"CertGetNameStringW", "piippi", 'i', 0},
-    {"CertOpenStore", "piiip", 'i', 0},
-    {"CertOpenSystemStoreA", "ip", 'i', 0},
-    {"CertOpenSystemStoreW", "ip", 'i', 0},
-    {"CertVerifyCertificateChainPolicy", "pppp", 'i', 0},
-    {"CharLowerA", "p", 'p', 0},
-    {"CharLowerW", "p", 'p', 0},
-    {"CharNextA", "p", 'p', 0},
-    {"CharNextW", "p", 'p', 0},
-    {"CharPrevA", "pp", 'p', 0},
-    {"CharPrevExA", "ippi", 'p', 0},
-    {"CharPrevW", "pp", 'p', 0},
-    {"CharUpperA", "p", 'p', 0},
-    {"CharUpperW", "p", 'p', 0},
-    {"CheckMenuItem", "hii", 'i', 0},
-    {"CheckMenuRadioItem", "hiiii", 'i', 0},
-    {"CheckTokenMembership", "hpp", 'i', 0},
-    {"ChooseColorW", "p", 'i', 0},
-    {"ChooseFontW", "p", 'i', 0},
-    {"ClientToScreen", "hp", 'i', 0},
-    {"ClipCursor", "p", 'i', 0},
-    {"CloseClipboard", "", 'i', 0},
-    {"CloseHandle", "h", 'i', 0},
-    {"CloseThemeData", "h", 'i', 0},
-    {"CoCreateGuid", "p", 'i', 0},
-    {"CoCreateInstance", "ppipP", 'i', 0},
-    {"CoGetClassObject", "pippP", 'i', 0},
-    {"CoInitialize", "p", 'i', 0},
-    {"CoInitializeEx", "pi", 'i', 0},
-    {"CoInitializeSecurity", "psppiipip", 'i', 0},
-    {"CoTaskMemAlloc", "i", 'p', 0},
-    {"CoTaskMemFree", "p", 'i', 0},
-    {"CoTaskMemRealloc", "pi", 'p', 0},
-    {"CoUninitialize", "", 'i', 0},
-    {"CommDlgExtendedError", "", 'i', 0},
-    {"CommandLineToArgvW", "pp", 'p', 0},
-    {"CompareFileTime", "pp", 'i', 0},
-    {"CompareStringA", "iipsps", 'i', 0},
-    {"CompareStringEx", "pipspspps", 'i', 0},
-    {"CompareStringOrdinal", "pspsi", 'i', 0},
-    {"CompareStringW", "iipsps", 'i', 0},
-    {"ConnectEx", "hpipipo", 'i', 0},
-    {"ConnectNamedPipe", "ho", 'i', 0},
-    {"ConvertSidToStringSidA", "pP", 'i', 0},
-    {"ConvertSidToStringSidW", "pP", 'i', 0},
-    {"ConvertStringSecurityDescriptorToSecurityDescriptorA", "piPp", 'i', 0},
-    {"ConvertStringSecurityDescriptorToSecurityDescriptorW", "piPp", 'i', 0},
-    {"ConvertStringSidToSidA", "pP", 'i', 0},
-    {"ConvertStringSidToSidW", "pP", 'i', 0},
-    {"CopyAcceleratorTableW", "hps", 'i', 0},
-    {"CopyFileA", "ppi", 'i', 0},
-    {"CopyFileExA", "ppcppi", 'i', 0},
-    {"CopyFileExW", "ppcppi", 'i', 0},
-    {"CopyFileW", "ppi", 'i', 0},
-    {"CopyRect", "pp", 'i', 0},
-    {"CopySid", "ipp", 'i', 0},
-    {"CreateAcceleratorTableA", "ps", 'i', 0},
-    {"CreateAcceleratorTableW", "ps", 'i', 0},
-    {"CreateBitmap", "ssiip", 'i', 0},
-    {"CreateBrushIndirect", "p", 'i', 0},
-    {"CreateCaret", "hhss", 'i', 0},
-    {"CreateCompatibleBitmap", "hss", 'i', 0},
-    {"CreateCompatibleDC", "h", 'i', 0},
-    {"CreateDCA", "pppp", 'i', 0},
-    {"CreateDCW", "pppp", 'i', 0},
-    {"CreateDIBSection", "hpiPhi", 'i', 0},
-    {"CreateDirectoryA", "pS", 'i', 0},
-    {"CreateDirectoryW", "pS", 'i', 0},
-    {"CreateEventA", "Siip", 'i', 0},
-    {"CreateEventExA", "Spii", 'i', 0},
-    {"CreateEventExW", "Spii", 'i', 0},
-    {"CreateEventW", "Siip", 'i', 0},
-    {"CreateFileA", "piiSiih", 'i', 0},
-    {"CreateFileMappingA", "hSiiip", 'i', 0},
-    {"CreateFileMappingW", "hSiiip", 'i', 0},
-    {"CreateFileW", "piiSiih", 'i', 0},
-    {"CreateFontA", "sssssiiiiiiiip", 'i', 0},
-    {"CreateFontIndirectA", "p", 'i', 0},
-    {"CreateFontIndirectW", "p", 'i', 0},
-    {"CreateFontW", "sssssiiiiiiiip", 'i', 0},
-    {"CreateHardLinkA", "ppS", 'i', 0},
-    {"CreateHardLinkW", "ppS", 'i', 0},
-    {"CreateHatchBrush", "si", 'i', 0},
-    {"CreateIconFromResourceEx", "piiissi", 'i', 0},
-    {"CreateIconIndirect", "p", 'i', 0},
-    {"CreateIoCompletionPort", "hhii", 'i', 0},
-    {"CreateJobObjectA", "Sp", 'i', 0},
-    {"CreateJobObjectW", "Sp", 'i', 0},
-    {"CreateMenu", "", 'i', 0},
-    {"CreateMutexA", "Sip", 'i', 0},
-    {"CreateMutexExA", "Spii", 'i', 0},
-    {"CreateMutexExW", "Spii", 'i', 0},
-    {"CreateMutexW", "Sip", 'i', 0},
-    {"CreateNamedPipeA", "piiiiiiS", 'i', 0},
-    {"CreateNamedPipeW", "piiiiiiS", 'i', 0},
-    {"CreatePatternBrush", "h", 'i', 0},
-    {"CreatePen", "ssi", 'i', 0},
-    {"CreatePipe", "HHSi", 'i', 0},
-    {"CreatePopupMenu", "", 'i', 0},
-    {"CreateProcessA", "ppSSiippTK", 'i', 0},
-    {"CreateProcessW", "ppSSiippTK", 'i', 0},
-    {"CreateRectRgn", "ssss", 'i', 0},
-    {"CreateRectRgnIndirect", "p", 'i', 0},
-    {"CreateSemaphoreA", "Sssp", 'i', 0},
-    {"CreateSemaphoreExA", "Ssspii", 'i', 0},
-    {"CreateSemaphoreExW", "Ssspii", 'i', 0},
-    {"CreateSemaphoreW", "Sssp", 'i', 0},
-    {"CreateSolidBrush", "i", 'i', 0},
-    {"CreateSymbolicLinkA", "ppi", 'i', 0},
-    {"CreateSymbolicLinkW", "ppi", 'i', 0},
-    {"CreateThread", "Sicpip", 'i', 0},
-    {"CreateToolhelp32Snapshot", "ii", 'i', 0},
-    {"CreateWaitableTimerA", "Sip", 'i', 0},
-    {"CreateWaitableTimerExA", "Spii", 'i', 0},
-    {"CreateWaitableTimerExW", "Spii", 'i', 0},
-    {"CreateWaitableTimerW", "Sip", 'i', 0},
-    {"CreateWellKnownSid", "ippp", 'i', 0},
-    {"CreateWindowExA", "ippisssshhhp", 'i', 0},
-    {"CreateWindowExW", "ippisssshhhp", 'i', 0},
-    {"CryptAcquireContextA", "Hppii", 'i', 0},
-    {"CryptAcquireContextW", "Hppii", 'i', 0},
-    {"CryptDecodeObjectEx", "ippiippp", 'i', 0},
-    {"CryptGenRandom", "hip", 'i', 0},
-    {"CryptQueryObject", "ipiiipppppP", 'i', 0},
-    {"CryptReleaseContext", "hi", 'i', 0},
-    {"CryptStringToBinaryA", "piipppp", 'i', 0},
-    {"CryptStringToBinaryW", "piipppp", 'i', 0},
-    {"DebugBreak", "", 'i', 0},
-    {"DecodePointer", "p", 'p', 0},
-    {"DecryptMessage", "ppip", 'i', 0},
-    {"DefDlgProcA", "hiis", 'i', 0},
-    {"DefDlgProcW", "hiis", 'i', 0},
-    {"DefWindowProcA", "hiis", 'i', 0},
-    {"DefWindowProcW", "hiis", 'i', 0},
-    {"DeferWindowPos", "hhhssssi", 'i', 0},
-    {"DeleteCriticalSection", "C", 'i', 0},
-    {"DeleteDC", "h", 'i', 0},
-    {"DeleteFileA", "p", 'i', 0},
-    {"DeleteFileW", "p", 'i', 0},
-    {"DeleteMenu", "hii", 'i', 0},
-    {"DeleteObject", "h", 'i', 0},
-    {"DeleteProcThreadAttributeList", "p", 'i', 0},
-    {"DeleteSecurityContext", "p", 'i', 0},
-    {"DestroyAcceleratorTable", "h", 'i', 0},
-    {"DestroyCaret", "", 'i', 0},
-    {"DestroyCursor", "h", 'i', 0},
-    {"DestroyIcon", "h", 'i', 0},
-    {"DestroyMenu", "h", 'i', 0},
-    {"DestroyWindow", "h", 'i', 0},
-    {"DeviceIoControl", "hipipipo", 'i', 0},
-    {"DisableThreadLibraryCalls", "h", 'i', 0},
-    {"DisconnectEx", "hoii", 'i', 0},
-    {"DisconnectNamedPipe", "h", 'i', 0},
-    {"DispatchMessageA", "G", 'i', 0},
-    {"DispatchMessageW", "G", 'i', 0},
-    {"DosDateTimeToFileTime", "iip", 'i', 0},
-    {"DragAcceptFiles", "hi", 'i', 0},
-    {"DragFinish", "h", 'i', 0},
-    {"DragQueryFileA", "hipi", 'i', 0},
-    {"DragQueryFileW", "hipi", 'i', 0},
-    {"DragQueryPoint", "hp", 'i', 0},
-    {"DrawEdge", "hpii", 'i', 0},
-    {"DrawFocusRect", "hp", 'i', 0},
-    {"DrawFrameControl", "hpii", 'i', 0},
-    {"DrawIcon", "hssh", 'i', 0},
-    {"DrawIconEx", "hsshssihi", 'i', 0},
-    {"DrawMenuBar", "h", 'i', 0},
-    {"DrawTextA", "hpspi", 'i', 0},
-    {"DrawTextExA", "hpspip", 'i', 0},
-    {"DrawTextExW", "hpspip", 'i', 0},
-    {"DrawTextW", "hpspi", 'i', 0},
-    {"DuplicateHandle", "hhhHiii", 'i', 0},
-    {"DuplicateToken", "hiH", 'i', 0},
-    {"DwmExtendFrameIntoClientArea", "hp", 'i', 0},
-    {"DwmIsCompositionEnabled", "p", 'i', 0},
-    {"DwmSetWindowAttribute", "hipi", 'i', 0},
-    {"Ellipse", "hssss", 'i', 0},
-    {"EmptyClipboard", "", 'i', 0},
-    {"EnableMenuItem", "hii", 'i', 0},
-    {"EnableNonClientDpiScaling", "h", 'i', 0},
-    {"EnableWindow", "hi", 'i', 0},
-    {"EncodePointer", "p", 'p', 0},
-    {"EncryptMessage", "pipi", 'i', 0},
-    {"EndDeferWindowPos", "h", 'i', 0},
-    {"EndPaint", "hp", 'i', 0},
-    {"EnterCriticalSection", "C", 'i', 0},
-    {"EnumChildWindows", "hcs", 'i', 0},
-    {"EnumClipboardFormats", "i", 'i', 0},
-    {"EnumDisplayMonitors", "hpcs", 'i', 0},
-    {"EnumDisplaySettingsA", "pip", 'i', 0},
-    {"EnumDisplaySettingsW", "pip", 'i', 0},
-    {"EnumFontFamiliesExW", "hpcsi", 'i', 0},
-    {"EnumSystemLocalesW", "ii", 'i', 0},
-    {"EnumWindows", "cs", 'i', 0},
-    {"EnumerateSecurityPackagesA", "pp", 'i', 0},
-    {"EnumerateSecurityPackagesW", "pp", 'i', 0},
-    {"EqualRect", "pp", 'i', 0},
-    {"EqualSid", "pp", 'i', 0},
-    {"ExitProcess", "i", 'i', 0},
-    {"ExitThread", "i", 'i', 0},
-    {"ExitWindowsEx", "ii", 'i', 0},
-    {"ExpandEnvironmentStringsA", "ppi", 'i', 0},
-    {"ExpandEnvironmentStringsW", "ppi", 'i', 0},
-    {"ExtTextOutA", "hssippip", 'i', 0},
-    {"ExtTextOutW", "hssippip", 'i', 0},
-    {"FileTimeToDosDateTime", "ppp", 'i', 0},
-    {"FileTimeToLocalFileTime", "pp", 'i', 0},
-    {"FileTimeToSystemTime", "pp", 'i', 0},
-    {"FillRect", "hph", 'i', 0},
-    {"FindClose", "h", 'i', 0},
-    {"FindFirstFileA", "pp", 'i', 0},
-    {"FindFirstFileExA", "pipipi", 'i', 0},
-    {"FindFirstFileExW", "pipipi", 'i', 0},
-    {"FindFirstFileW", "pp", 'i', 0},
-    {"FindFirstStreamW", "pipi", 'i', 0},
-    {"FindNextFileA", "hp", 'i', 0},
-    {"FindNextFileW", "hp", 'i', 0},
-    {"FindNextStreamW", "hp", 'i', 0},
-    {"FindResourceA", "hpp", 'i', 0},
-    {"FindResourceExA", "hppi", 'i', 0},
-    {"FindResourceExW", "hppi", 'i', 0},
-    {"FindResourceW", "hpp", 'i', 0},
-    {"FindWindowA", "pp", 'i', 0},
-    {"FindWindowExA", "hhpp", 'i', 0},
-    {"FindWindowExW", "hhpp", 'i', 0},
-    {"FindWindowW", "pp", 'i', 0},
-    {"FlashWindowEx", "p", 'i', 0},
-    {"FlsAlloc", "c", 'i', 0},
-    {"FlsFree", "i", 'i', 0},
-    {"FlsGetValue", "i", 'p', 0},
-    {"FlsSetValue", "ip", 'i', 0},
-    {"FlushConsoleInputBuffer", "h", 'i', 0},
-    {"FlushFileBuffers", "h", 'i', 0},
-    {"FlushInstructionCache", "hpi", 'i', 0},
-    {"FlushViewOfFile", "pi", 'i', 0},
-    {"FormatMessageA", "ipiipip", 'i', 0},
-    {"FormatMessageW", "ipiipip", 'i', 0},
-    {"FrameRect", "hph", 'i', 0},
-    {"FreeAddrInfoW", "p", 'i', 0},
-    {"FreeConsole", "", 'i', 0},
-    {"FreeContextBuffer", "p", 'i', 0},
-    {"FreeCredentialsHandle", "p", 'i', 0},
-    {"FreeEnvironmentStringsA", "p", 'i', 0},
-    {"FreeEnvironmentStringsW", "p", 'i', 0},
-    {"FreeLibrary", "h", 'i', 0},
-    {"FreeLibraryAndExitThread", "hi", 'i', 0},
-    {"FreeResource", "p", 'i', 0},
-    {"FreeSid", "p", 'p', 0},
-    {"GdiAlphaBlend", "hsssshssssi", 'i', 0},
-    {"GdiFlush", "", 'i', 0},
-    {"GdiTransparentBlt", "hsssshssssi", 'i', 0},
-    {"GenerateConsoleCtrlEvent", "ii", 'i', 0},
-    {"GetACP", "", 'i', 0},
-    {"GetAcceptExSockaddrs", "piiiPpPp", 'i', 0},
-    {"GetActiveProcessorCount", "i", 'i', 0},
-    {"GetActiveProcessorGroupCount", "", 'i', 0},
-    {"GetActiveWindow", "", 'i', 0},
-    {"GetAdaptersAddresses", "iippp", 'i', 0},
-    {"GetAdaptersInfo", "pp", 'i', 0},
-    {"GetAddrInfoW", "pppp", 'i', 0},
-    {"GetAncestor", "hi", 'i', 0},
-    {"GetAsyncKeyState", "s", 'i', 0},
-    {"GetBkColor", "h", 'i', 0},
-    {"GetBkMode", "h", 'i', 0},
-    {"GetCPInfo", "ip", 'i', 0},
-    {"GetCPInfoA", "ip", 'i', 0},
-    {"GetCPInfoW", "ip", 'i', 0},
-    {"GetCapture", "", 'i', 0},
-    {"GetCaretBlinkTime", "", 'i', 0},
-    {"GetClassInfoA", "hpp", 'i', 0},
-    {"GetClassInfoExA", "hpp", 'i', 0},
-    {"GetClassInfoExW", "hpp", 'i', 0},
-    {"GetClassInfoW", "hpp", 'i', 0},
-    {"GetClassLongPtrW", "hs", 'i', 0},
-    {"GetClassNameA", "hps", 'i', 0},
-    {"GetClassNameW", "hps", 'i', 0},
-    {"GetClientRect", "hp", 'i', 0},
-    {"GetClipBox", "hp", 'i', 0},
-    {"GetClipboardData", "i", 'i', 0},
-    {"GetClipboardSequenceNumber", "", 'i', 0},
-    {"GetCommandLineA", "", 'p', 0},
-    {"GetCommandLineW", "", 'p', 0},
-    {"GetCompressedFileSizeA", "pp", 'i', 0},
-    {"GetCompressedFileSizeW", "pp", 'i', 0},
-    {"GetComputerNameA", "pp", 'i', 0},
-    {"GetComputerNameExA", "ipp", 'i', 0},
-    {"GetComputerNameExW", "ipp", 'i', 0},
-    {"GetComputerNameW", "pp", 'i', 0},
-    {"GetConsoleCP", "", 'i', 0},
-    {"GetConsoleMode", "hp", 'i', 0},
-    {"GetConsoleOutputCP", "", 'i', 0},
-    {"GetConsoleScreenBufferInfo", "hp", 'i', 0},
-    {"GetConsoleWindow", "", 'i', 0},
-    {"GetCurrentDirectoryA", "ip", 'i', 0},
-    {"GetCurrentDirectoryW", "ip", 'i', 0},
-    {"GetCurrentProcess", "", 'i', 0},
-    {"GetCurrentProcessId", "", 'i', 0},
-    {"GetCurrentProcessorNumber", "", 'i', 0},
-    {"GetCurrentThread", "", 'i', 0},
-    {"GetCurrentThreadId", "", 'i', 0},
-    {"GetCursor", "", 'i', 0},
-    {"GetCursorPos", "p", 'i', 0},
-    {"GetDC", "h", 'i', 0},
-    {"GetDCEx", "hhi", 'i', 0},
-    {"GetDIBits", "hhiippi", 'i', 0},
-    {"GetDateFormatA", "iippps", 'i', 0},
-    {"GetDateFormatW", "iippps", 'i', 0},
-    {"GetDesktopWindow", "", 'i', 0},
-    {"GetDeviceCaps", "hs", 'i', 0},
-    {"GetDiskFreeSpaceA", "ppppp", 'i', 0},
-    {"GetDiskFreeSpaceExA", "pppp", 'i', 0},
-    {"GetDiskFreeSpaceExW", "pppp", 'i', 0},
-    {"GetDiskFreeSpaceW", "ppppp", 'i', 0},
-    {"GetDlgCtrlID", "h", 'i', 0},
-    {"GetDlgItem", "hs", 'i', 0},
-    {"GetDlgItemTextA", "hsps", 'i', 0},
-    {"GetDlgItemTextW", "hsps", 'i', 0},
-    {"GetDoubleClickTime", "", 'i', 0},
-    {"GetDpiForMonitor", "hipp", 'i', 0},
-    {"GetDpiForSystem", "", 'i', 0},
-    {"GetDpiForWindow", "h", 'i', 0},
-    {"GetDriveTypeA", "p", 'i', 0},
-    {"GetDriveTypeW", "p", 'i', 0},
-    {"GetDynamicTimeZoneInformation", "p", 'i', 0},
-    {"GetEnvironmentStrings", "", 'i', 0},
-    {"GetEnvironmentStringsA", "", 'p', 0},
-    {"GetEnvironmentStringsW", "", 'i', 0},
-    {"GetEnvironmentVariableA", "ppi", 'i', 0},
-    {"GetEnvironmentVariableW", "ppi", 'i', 0},
-    {"GetErrorMode", "", 'i', 0},
-    {"GetExitCodeProcess", "hp", 'i', 0},
-    {"GetExitCodeThread", "hp", 'i', 0},
-    {"GetFileAttributesA", "p", 'i', 0},
-    {"GetFileAttributesExA", "pip", 'i', 0},
-    {"GetFileAttributesExW", "pip", 'i', 0},
-    {"GetFileAttributesW", "p", 'i', 0},
-    {"GetFileInformationByHandle", "hp", 'i', 0},
-    {"GetFileInformationByHandleEx", "hipi", 'i', 0},
-    {"GetFileSecurityW", "pipip", 'i', 0},
-    {"GetFileSize", "hp", 'i', 0},
-    {"GetFileSizeEx", "hp", 'i', 0},
-    {"GetFileTime", "hppp", 'i', 0},
-    {"GetFileType", "h", 'i', 0},
-    {"GetFileVersionInfoA", "piip", 'i', 0},
-    {"GetFileVersionInfoSizeA", "pp", 'i', 0},
-    {"GetFileVersionInfoSizeW", "pp", 'i', 0},
-    {"GetFileVersionInfoW", "piip", 'i', 0},
-    {"GetFinalPathNameByHandleA", "hpii", 'i', 0},
-    {"GetFinalPathNameByHandleW", "hpii", 'i', 0},
-    {"GetFocus", "", 'i', 0},
-    {"GetForegroundWindow", "", 'i', 0},
-    {"GetFullPathNameA", "pipP", 'i', 0},
-    {"GetFullPathNameW", "pipP", 'i', 0},
-    {"GetHandleInformation", "hp", 'i', 0},
-    {"GetKeyState", "s", 'i', 0},
-    {"GetKeyboardLayout", "i", 'i', 0},
-    {"GetKeyboardState", "p", 'i', 0},
-    {"GetLargePageMinimum", "", 'i', 0},
-    {"GetLastError", "", 'i', 0},
-    {"GetLayout", "h", 'i', 0},
-    {"GetLengthSid", "p", 'i', 0},
-    {"GetLocalTime", "p", 'i', 0},
-    {"GetLocaleInfoA", "iips", 'i', 0},
-    {"GetLocaleInfoEx", "pips", 'i', 0},
-    {"GetLocaleInfoW", "iips", 'i', 0},
-    {"GetLogicalDriveStringsA", "ip", 'i', 0},
-    {"GetLogicalDriveStringsW", "ip", 'i', 0},
-    {"GetLogicalDrives", "", 'i', 0},
-    {"GetLongPathNameA", "ppi", 'i', 0},
-    {"GetLongPathNameW", "ppi", 'i', 0},
-    {"GetMenu", "h", 'i', 0},
-    {"GetMenuItemCount", "h", 'i', 0},
-    {"GetMessageA", "Ghii", 'i', 0},
-    {"GetMessageExtraInfo", "", 'i', 0},
-    {"GetMessagePos", "", 'i', 0},
-    {"GetMessageTime", "", 'i', 0},
-    {"GetMessageW", "Ghii", 'i', 0},
-    {"GetModuleFileNameA", "hpi", 'i', 0},
-    {"GetModuleFileNameW", "hpi", 'i', 0},
-    {"GetModuleHandleA", "p", 'i', 0},
-    {"GetModuleHandleExA", "ipH", 'i', 0},
-    {"GetModuleHandleExW", "ipH", 'i', 0},
-    {"GetModuleHandleW", "p", 'i', 0},
-    {"GetMonitorInfoA", "hp", 'i', 0},
-    {"GetMonitorInfoW", "hp", 'i', 0},
-    {"GetNamedPipeClientProcessId", "hp", 'i', 0},
-    {"GetNamedPipeHandleStateA", "hpppppi", 'i', 0},
-    {"GetNamedPipeHandleStateW", "hpppppi", 'i', 0},
-    {"GetNamedPipeInfo", "hpppp", 'i', 0},
-    {"GetNamedPipeServerProcessId", "hp", 'i', 0},
-    {"GetNativeSystemInfo", "V", 'i', 0},
-    {"GetNetworkParams", "pp", 'i', 0},
-    {"GetNumberOfConsoleInputEvents", "hp", 'i', 0},
-    {"GetOEMCP", "", 'i', 0},
-    {"GetObjectA", "hsp", 'i', 0},
-    {"GetObjectW", "hsp", 'i', 0},
-    {"GetOpenFileNameA", "p", 'i', 0},
-    {"GetOpenFileNameW", "p", 'i', 0},
-    {"GetOverlappedResult", "hopi", 'i', 0},
-    {"GetOverlappedResultEx", "hopii", 'i', 0},
-    {"GetParent", "h", 'i', 0},
-    {"GetPixel", "hss", 'i', 0},
-    {"GetPriorityClass", "h", 'i', 0},
-    {"GetPrivateProfileStringA", "ppppip", 'i', 0},
-    {"GetPrivateProfileStringW", "ppppip", 'i', 0},
-    {"GetProcAddress", "hp", 'i', 0},
-    {"GetProcessAffinityMask", "hHH", 'i', 0},
-    {"GetProcessHeap", "", 'i', 0},
-    {"GetProcessId", "h", 'i', 0},
-    {"GetProcessMemoryInfo", "hpi", 'i', 0},
-    {"GetProcessTimes", "hpppp", 'i', 0},
-    {"GetQueueStatus", "i", 'i', 0},
-    {"GetQueuedCompletionStatus", "hpHoi", 'i', 0},
-    {"GetQueuedCompletionStatusEx", "hpipii", 'i', 0},
-    {"GetSaveFileNameA", "p", 'i', 0},
-    {"GetSaveFileNameW", "p", 'i', 0},
-    {"GetScrollInfo", "hsp", 'i', 0},
-    {"GetSecurityDescriptorControl", "ppp", 'i', 0},
-    {"GetSecurityDescriptorDacl", "ppPp", 'i', 0},
-    {"GetSecurityDescriptorGroup", "pPp", 'i', 0},
-    {"GetSecurityDescriptorLength", "p", 'i', 0},
-    {"GetSecurityDescriptorOwner", "pPp", 'i', 0},
-    {"GetSecurityInfo", "hiiPPPPP", 'i', 0},
-    {"GetShortPathNameA", "ppi", 'i', 0},
-    {"GetShortPathNameW", "ppi", 'i', 0},
-    {"GetSidIdentifierAuthority", "p", 'i', 0},
-    {"GetSidLengthRequired", "i", 'i', 0},
-    {"GetSidSubAuthority", "pi", 'i', 0},
-    {"GetSidSubAuthorityCount", "p", 'i', 0},
-    {"GetStartupInfoA", "T", 'i', 0},
-    {"GetStartupInfoW", "T", 'i', 0},
-    {"GetStdHandle", "i", 'i', 0},
-    {"GetStockObject", "s", 'i', 0},
-    {"GetStringTypeA", "iipsp", 'i', 0},
-    {"GetStringTypeW", "ipsp", 'i', 0},
-    {"GetSubMenu", "hs", 'i', 0},
-    {"GetSysColor", "s", 'i', 0},
-    {"GetSysColorBrush", "s", 'i', 0},
-    {"GetSystemDefaultLCID", "", 'i', 0},
-    {"GetSystemDefaultLangID", "", 'i', 0},
-    {"GetSystemDefaultUILanguage", "", 'i', 0},
-    {"GetSystemDirectoryA", "pi", 'i', 0},
-    {"GetSystemDirectoryW", "pi", 'i', 0},
-    {"GetSystemInfo", "V", 'i', 0},
-    {"GetSystemMenu", "hi", 'i', 0},
-    {"GetSystemMetrics", "s", 'i', 0},
-    {"GetSystemMetricsForDpi", "si", 'i', 0},
-    {"GetSystemTime", "p", 'i', 0},
-    {"GetSystemTimeAdjustment", "ppp", 'i', 0},
-    {"GetSystemTimeAsFileTime", "p", 'i', 0},
-    {"GetSystemTimePreciseAsFileTime", "p", 'i', 0},
-    {"GetSystemWindowsDirectoryW", "pi", 'i', 0},
-    {"GetSystemWow64DirectoryA", "pi", 'i', 0},
-    {"GetSystemWow64DirectoryW", "pi", 'i', 0},
-    {"GetTempFileNameA", "ppip", 'i', 0},
-    {"GetTempFileNameW", "ppip", 'i', 0},
-    {"GetTempPath2W", "ip", 'i', 0},
-    {"GetTempPathA", "ip", 'i', 0},
-    {"GetTempPathW", "ip", 'i', 0},
-    {"GetTextAlign", "h", 'i', 0},
-    {"GetTextColor", "h", 'i', 0},
-    {"GetTextExtentPoint32A", "hpsp", 'i', 0},
-    {"GetTextExtentPoint32W", "hpsp", 'i', 0},
-    {"GetTextExtentPointW", "hpsp", 'i', 0},
-    {"GetTextMetricsA", "hp", 'i', 0},
-    {"GetTextMetricsW", "hp", 'i', 0},
-    {"GetThreadContext", "hp", 'i', 0},
-    {"GetThreadId", "h", 'i', 0},
-    {"GetThreadLocale", "", 'i', 0},
-    {"GetThreadPriority", "h", 'i', 0},
-    {"GetThreadTimes", "hpppp", 'i', 0},
-    {"GetTickCount", "", 'i', 0},
-    {"GetTickCount64", "", 'q', 0},
-    {"GetTimeFormatA", "iippps", 'i', 0},
-    {"GetTimeFormatW", "iippps", 'i', 0},
-    {"GetTimeZoneInformation", "p", 'i', 0},
-    {"GetTokenInformation", "hipip", 'i', 0},
-    {"GetUpdateRect", "hpi", 'i', 0},
-    {"GetUserDefaultLCID", "", 'i', 0},
-    {"GetUserDefaultLangID", "", 'i', 0},
-    {"GetUserDefaultLocaleName", "ps", 'i', 0},
-    {"GetUserDefaultUILanguage", "", 'i', 0},
-    {"GetUserNameA", "pp", 'i', 0},
-    {"GetUserNameExA", "ipp", 'i', 0},
-    {"GetUserNameExW", "ipp", 'i', 0},
-    {"GetUserNameW", "pp", 'i', 0},
-    {"GetUserProfileDirectoryW", "hpp", 'i', 0},
-    {"GetVersion", "", 'i', 0},
-    {"GetVersionExA", "p", 'i', 0},
-    {"GetVersionExW", "p", 'i', 0},
-    {"GetVolumeInformationA", "ppippppi", 'i', 0},
-    {"GetVolumeInformationByHandleW", "hpippppi", 'i', 0},
-    {"GetVolumeInformationW", "ppippppi", 'i', 0},
-    {"GetWindow", "hi", 'i', 0},
-    {"GetWindowDC", "h", 'i', 0},
-    {"GetWindowLongA", "hs", 'i', 0},
-    {"GetWindowLongPtrA", "hs", 's', 0},
-    {"GetWindowLongPtrW", "hs", 's', 0},
-    {"GetWindowLongW", "hs", 'i', 0},
-    {"GetWindowPlacement", "hp", 'i', 0},
-    {"GetWindowRect", "hp", 'i', 0},
-    {"GetWindowTextA", "hps", 'i', 0},
-    {"GetWindowTextLengthA", "h", 'i', 0},
-    {"GetWindowTextLengthW", "h", 'i', 0},
-    {"GetWindowTextW", "hps", 'i', 0},
-    {"GetWindowThreadProcessId", "hp", 'i', 0},
-    {"GetWindowsDirectoryA", "pi", 'i', 0},
-    {"GetWindowsDirectoryW", "pi", 'i', 0},
-    {"GlobalAlloc", "ii", 'i', 0},
-    {"GlobalFree", "p", 'i', 0},
-    {"GlobalHandle", "p", 'i', 0},
-    {"GlobalLock", "p", 'p', 0},
-    {"GlobalMemoryStatus", "p", 'i', 0},
-    {"GlobalMemoryStatusEx", "p", 'i', 0},
-    {"GlobalReAlloc", "pii", 'i', 0},
-    {"GlobalSize", "p", 'i', 0},
-    {"GlobalUnlock", "p", 'i', 0},
-    {"HeapAlloc", "hii", 'p', 0},
-    {"HeapCompact", "hi", 'i', 0},
-    {"HeapCreate", "iii", 'i', 0},
-    {"HeapDestroy", "h", 'i', 0},
-    {"HeapFree", "hip", 'i', 0},
-    {"HeapLock", "h", 'i', 0},
-    {"HeapReAlloc", "hipi", 'p', 0},
-    {"HeapSetInformation", "hipi", 'i', 0},
-    {"HeapSize", "hip", 'i', 0},
-    {"HeapUnlock", "h", 'i', 0},
-    {"HeapValidate", "hip", 'i', 0},
-    {"HideCaret", "h", 'i', 0},
-    {"IIDFromString", "pp", 'i', 0},
-    {"ImageDirectoryEntryToData", "piip", 'p', 0},
-    {"InetNtopW", "sppi", 'p', 0},
-    {"InetPtonW", "spp", 'i', 0},
-    {"InflateRect", "pss", 'i', 0},
-    {"InitCommonControls", "", 'i', 0},
-    {"InitCommonControlsEx", "p", 'i', 0},
-    {"InitOnceBeginInitialize", "pipP", 'i', 0},
-    {"InitOnceComplete", "pip", 'i', 0},
-    {"InitOnceExecuteOnce", "pcpP", 'i', 0},
-    {"InitOnceInitialize", "p", 'i', 0},
-    {"InitializeConditionVariable", "p", 'i', 0},
-    {"InitializeCriticalSection", "C", 'i', 0},
-    {"InitializeCriticalSectionAndSpinCount", "Ci", 'i', 0},
-    {"InitializeCriticalSectionEx", "Cii", 'i', 0},
-    {"InitializeProcThreadAttributeList", "piiH", 'i', 0},
-    {"InitializeSListHead", "p", 'i', 0},
-    {"InitializeSRWLock", "p", 'i', 0},
-    {"InitializeSecurityContextA", "pppiiipipppp", 'i', 0},
-    {"InitializeSecurityContextW", "pppiiipipppp", 'i', 0},
-    {"InitializeSecurityDescriptor", "pi", 'i', 0},
-    {"InitializeSid", "ppi", 'i', 0},
-    {"InsertMenuW", "hiiip", 'i', 0},
-    {"InterlockedCompareExchange", "pss", 's', 0},
-    {"InterlockedDecrement", "p", 's', 0},
-    {"InterlockedExchange", "ps", 's', 0},
-    {"InterlockedExchangeAdd", "ps", 's', 0},
-    {"InterlockedFlushSList", "p", 'i', 0},
-    {"InterlockedIncrement", "p", 's', 0},
-    {"InterlockedPopEntrySList", "p", 'i', 0},
-    {"InterlockedPushEntrySList", "pp", 'i', 0},
-    {"IntersectClipRect", "hssss", 'i', 0},
-    {"IntersectRect", "ppp", 'i', 0},
-    {"InvalidateRect", "hpi", 'i', 0},
-    {"InvalidateRgn", "hhi", 'i', 0},
-    {"InvertRect", "hp", 'i', 0},
-    {"IsBadReadPtr", "pi", 'i', 0},
-    {"IsBadWritePtr", "pi", 'i', 0},
-    {"IsClipboardFormatAvailable", "i", 'i', 0},
-    {"IsDBCSLeadByte", "i", 'i', 0},
-    {"IsDBCSLeadByteEx", "ii", 'i', 0},
-    {"IsDebuggerPresent", "", 'i', 0},
-    {"IsDialogMessageA", "hG", 'i', 0},
-    {"IsDialogMessageW", "hG", 'i', 0},
-    {"IsIconic", "h", 'i', 0},
-    {"IsProcessDPIAware", "", 'i', 0},
-    {"IsProcessInJob", "hhp", 'i', 0},
-    {"IsProcessorFeaturePresent", "i", 'i', 0},
-    {"IsRectEmpty", "p", 'i', 0},
-    {"IsThemeActive", "", 'i', 0},
-    {"IsThreadAFiber", "", 'i', 0},
-    {"IsUserAnAdmin", "", 'i', 0},
-    {"IsValidCodePage", "i", 'i', 0},
-    {"IsValidLocale", "ii", 'i', 0},
-    {"IsValidSecurityDescriptor", "p", 'i', 0},
-    {"IsValidSid", "p", 'i', 0},
-    {"IsWindow", "h", 'i', 0},
-    {"IsWindowEnabled", "h", 'i', 0},
-    {"IsWindowVisible", "h", 'i', 0},
-    {"IsWow64Process", "hp", 'i', 0},
-    {"IsZoomed", "h", 'i', 0},
-    {"K32GetProcessMemoryInfo", "hpi", 'i', 0},
-    {"KillTimer", "hi", 'i', 0},
-    {"LCMapStringA", "iipsps", 'i', 0},
-    {"LCMapStringEx", "pipspspps", 'i', 0},
-    {"LCMapStringW", "iipsps", 'i', 0},
-    {"LeaveCriticalSection", "C", 'i', 0},
-    {"LineTo", "hss", 'i', 0},
-    {"LoadAcceleratorsW", "hp", 'i', 0},
-    {"LoadBitmapA", "hp", 'i', 0},
-    {"LoadBitmapW", "hp", 'i', 0},
-    {"LoadCursorA", "hp", 'i', 0},
-    {"LoadCursorW", "hp", 'i', 0},
-    {"LoadIconA", "hp", 'i', 0},
-    {"LoadIconW", "hp", 'i', 0},
-    {"LoadImageA", "hpissi", 'i', 0},
-    {"LoadImageW", "hpissi", 'i', 0},
-    {"LoadLibraryA", "p", 'i', 0},
-    {"LoadLibraryExA", "phi", 'i', 0},
-    {"LoadLibraryExW", "phi", 'i', 0},
-    {"LoadLibraryW", "p", 'i', 0},
-    {"LoadMenuA", "hp", 'i', 0},
-    {"LoadMenuW", "hp", 'i', 0},
-    {"LoadResource", "hh", 'i', 0},
-    {"LoadStringA", "hips", 'i', 0},
-    {"LoadStringW", "hips", 'i', 0},
-    {"LocalAlloc", "ii", 'i', 0},
-    {"LocalFileTimeToFileTime", "pp", 'i', 0},
-    {"LocalFree", "p", 'i', 0},
-    {"LocalLock", "p", 'p', 0},
-    {"LocalReAlloc", "pii", 'i', 0},
-    {"LocalSize", "p", 'i', 0},
-    {"LocalUnlock", "p", 'i', 0},
-    {"LockFile", "hiiii", 'i', 0},
-    {"LockFileEx", "hiiiio", 'i', 0},
-    {"LockResource", "p", 'p', 0},
-    {"LookupAccountSidA", "ppppppp", 'i', 0},
-    {"LookupAccountSidW", "ppppppp", 'i', 0},
-    {"LookupPrivilegeValueA", "ppp", 'i', 0},
-    {"LookupPrivilegeValueW", "ppp", 'i', 0},
-    {"MapViewOfFile", "hiiii", 'p', 0},
-    {"MapVirtualKeyW", "ii", 'i', 0},
-    {"MapWindowPoints", "hhpi", 'i', 0},
-    {"MessageBeep", "i", 'i', 0},
-    {"MessageBoxA", "hppi", 'i', 0},
-    {"MessageBoxExW", "hppii", 'i', 0},
-    {"MessageBoxW", "hppi", 'i', 0},
-    {"ModifyMenuW", "hiiip", 'i', 0},
-    {"MonitorFromPoint", "qi", 'i', 0},
-    {"MonitorFromRect", "pi", 'i', 0},
-    {"MonitorFromWindow", "hi", 'i', 0},
-    {"MoveFileA", "pp", 'i', 0},
-    {"MoveFileExA", "ppi", 'i', 0},
-    {"MoveFileExW", "ppi", 'i', 0},
-    {"MoveFileW", "pp", 'i', 0},
-    {"MoveFileWithProgressA", "ppcpi", 'i', 0},
-    {"MoveFileWithProgressW", "ppcpi", 'i', 0},
-    {"MoveToEx", "hssp", 'i', 0},
-    {"MoveWindow", "hssssi", 'i', 0},
-    {"MsgWaitForMultipleObjects", "iAiii", 'i', 0},
-    {"MsgWaitForMultipleObjectsEx", "iAiii", 'i', 0},
-    {"MulDiv", "sss", 'i', 0},
-    {"MultiByteToWideChar", "iipsps", 'i', 0},
-    {"NtCreateFile", "HiOIpiiiipi", 'i', 0},
-    {"NtOpenFile", "HiOIii", 'i', 0},
-    {"NtQueryInformationFile", "hIpii", 'i', 0},
-    {"NtQueryVolumeInformationFile", "hIpii", 'i', 0},
-    {"NtReadFile", "hhcpIpipp", 'i', 0},
-    {"NtSetInformationFile", "hIpii", 'i', 0},
-    {"NtWriteFile", "hhcpIpipp", 'i', 0},
-    {"OffsetRect", "pss", 'i', 0},
-    {"OffsetViewportOrgEx", "hssp", 'i', 0},
-    {"OleInitialize", "p", 'i', 0},
-    {"OleUninitialize", "", 'i', 0},
-    {"OpenClipboard", "h", 'i', 0},
-    {"OpenEventA", "iip", 'i', 0},
-    {"OpenEventW", "iip", 'i', 0},
-    {"OpenFileMappingA", "iip", 'i', 0},
-    {"OpenFileMappingW", "iip", 'i', 0},
-    {"OpenMutexA", "iip", 'i', 0},
-    {"OpenMutexW", "iip", 'i', 0},
-    {"OpenProcess", "iii", 'i', 0},
-    {"OpenProcessToken", "hiH", 'i', 0},
-    {"OpenSemaphoreA", "iip", 'i', 0},
-    {"OpenSemaphoreW", "iip", 'i', 0},
-    {"OpenThemeData", "hp", 'i', 0},
-    {"OpenThread", "iii", 'i', 0},
-    {"OpenThreadToken", "hiiH", 'i', 0},
-    {"OutputDebugStringA", "p", 'i', 0},
-    {"OutputDebugStringW", "p", 'i', 0},
-    {"PFXImportCertStore", "ppi", 'i', 0},
-    {"PatBlt", "hssssi", 'i', 0},
-    {"PathAppendW", "pp", 'i', 0},
-    {"PathCombineW", "ppp", 'p', 0},
-    {"PathFileExistsA", "p", 'i', 0},
-    {"PathFileExistsW", "p", 'i', 0},
-    {"PathFindExtensionW", "p", 'p', 0},
-    {"PathFindFileNameW", "p", 'p', 0},
-    {"PathIsRelativeW", "p", 'i', 0},
-    {"PathRemoveExtensionW", "p", 'i', 0},
-    {"PathRemoveFileSpecW", "p", 'i', 0},
-    {"PathStripPathW", "p", 'i', 0},
-    {"PeekMessageA", "Ghiii", 'i', 0},
-    {"PeekMessageW", "Ghiii", 'i', 0},
-    {"PeekNamedPipe", "hpippp", 'i', 0},
-    {"Polygon", "hps", 'i', 0},
-    {"Polyline", "hps", 'i', 0},
-    {"PostMessageA", "hiis", 'i', 0},
-    {"PostMessageW", "hiis", 'i', 0},
-    {"PostQueuedCompletionStatus", "hiio", 'i', 0},
-    {"PostQuitMessage", "s", 'i', 0},
-    {"PostThreadMessageW", "iiis", 'i', 0},
-    {"Process32First", "hp", 'i', 0},
-    {"Process32FirstW", "hp", 'i', 0},
-    {"Process32Next", "hp", 'i', 0},
-    {"Process32NextW", "hp", 'i', 0},
-    {"ProcessIdToSessionId", "ip", 'i', 0},
-    {"ProcessPrng", "pi", 'i', 0},
-    {"PtInRect", "pq", 'i', 0},
-    {"PulseEvent", "h", 'i', 0},
-    {"QueryContextAttributesA", "pip", 'i', 0},
-    {"QueryContextAttributesW", "pip", 'i', 0},
-    {"QueryDepthSList", "p", 'i', 0},
-    {"QueryDosDeviceA", "ppi", 'i', 0},
-    {"QueryDosDeviceW", "ppi", 'i', 0},
-    {"QueryFullProcessImageNameW", "hipp", 'i', 0},
-    {"QueryInformationJobObject", "hipip", 'i', 0},
-    {"QueryPerformanceCounter", "p", 'i', 0},
-    {"QueryPerformanceFrequency", "p", 'i', 0},
-    {"QuerySecurityPackageInfoA", "pp", 'i', 0},
-    {"QuerySecurityPackageInfoW", "pp", 'i', 0},
-    {"QueueUserAPC", "chi", 'i', 0},
-    {"RaiseException", "iiiH", 'i', 0},
-    {"RaiseFailFastException", "ppi", 'i', 0},
-    {"ReadConsoleA", "hpipp", 'i', 0},
-    {"ReadConsoleInputW", "hpip", 'i', 0},
-    {"ReadConsoleW", "hpipp", 'i', 0},
-    {"ReadFile", "hpipo", 'i', 0},
-    {"RealizePalette", "h", 'i', 0},
-    {"Rectangle", "hssss", 'i', 0},
-    {"RedrawWindow", "hphi", 'i', 0},
-    {"RegCloseKey", "h", 'i', 0},
-    {"RegCreateKeyA", "hpp", 'i', 0},
-    {"RegCreateKeyExA", "hpipiiSpp", 'i', 0},
-    {"RegCreateKeyExW", "hpipiiSpp", 'i', 0},
-    {"RegCreateKeyW", "hpp", 'i', 0},
-    {"RegDeleteKeyA", "hp", 'i', 0},
-    {"RegDeleteKeyExA", "hpii", 'i', 0},
-    {"RegDeleteKeyExW", "hpii", 'i', 0},
-    {"RegDeleteKeyW", "hp", 'i', 0},
-    {"RegDeleteTreeA", "hp", 'i', 0},
-    {"RegDeleteTreeW", "hp", 'i', 0},
-    {"RegDeleteValueA", "hp", 'i', 0},
-    {"RegDeleteValueW", "hp", 'i', 0},
-    {"RegEnumKeyA", "hipi", 'i', 0},
-    {"RegEnumKeyExA", "hipppppp", 'i', 0},
-    {"RegEnumKeyExW", "hipppppp", 'i', 0},
-    {"RegEnumKeyW", "hipi", 'i', 0},
-    {"RegEnumValueA", "hipppppp", 'i', 0},
-    {"RegEnumValueW", "hipppppp", 'i', 0},
-    {"RegFlushKey", "h", 'i', 0},
-    {"RegGetValueA", "hppippp", 'i', 0},
-    {"RegGetValueW", "hppippp", 'i', 0},
-    {"RegNotifyChangeKeyValue", "hiihi", 'i', 0},
-    {"RegOpenKeyA", "hpp", 'i', 0},
-    {"RegOpenKeyExA", "hpiip", 'i', 0},
-    {"RegOpenKeyExW", "hpiip", 'i', 0},
-    {"RegOpenKeyW", "hpp", 'i', 0},
-    {"RegQueryInfoKeyA", "hppppppppppp", 'i', 0},
-    {"RegQueryInfoKeyW", "hppppppppppp", 'i', 0},
-    {"RegQueryValueExA", "hppppp", 'i', 0},
-    {"RegQueryValueExW", "hppppp", 'i', 0},
-    {"RegSetKeyValueA", "hppipi", 'i', 0},
-    {"RegSetKeyValueW", "hppipi", 'i', 0},
-    {"RegSetValueExA", "hpiipi", 'i', 0},
-    {"RegSetValueExW", "hpiipi", 'i', 0},
-    {"RegisterClassA", "p", 'i', 0},
-    {"RegisterClassExA", "p", 'i', 0},
-    {"RegisterClassExW", "p", 'i', 0},
-    {"RegisterClassW", "p", 'i', 0},
-    {"RegisterClipboardFormatA", "p", 'i', 0},
-    {"RegisterClipboardFormatW", "p", 'i', 0},
-    {"RegisterDragDrop", "hp", 'i', 0},
-    {"RegisterHotKey", "hsii", 'i', 0},
-    {"RegisterWindowMessageA", "p", 'i', 0},
-    {"RegisterWindowMessageW", "p", 'i', 0},
-    {"ReleaseCapture", "", 'i', 0},
-    {"ReleaseDC", "hh", 'i', 0},
-    {"ReleaseMutex", "h", 'i', 0},
-    {"ReleaseSRWLockExclusive", "p", 'i', 0},
-    {"ReleaseSRWLockShared", "p", 'i', 0},
-    {"ReleaseSemaphore", "hsp", 'i', 0},
-    {"ReleaseStgMedium", "p", 'i', 0},
-    {"RemoveClipboardFormatListener", "h", 'i', 0},
-    {"RemoveDirectoryA", "p", 'i', 0},
-    {"RemoveDirectoryW", "p", 'i', 0},
-    {"RemoveFontResourceW", "p", 'i', 0},
-    {"RemoveVectoredContinueHandler", "p", 'i', 0},
-    {"RemoveVectoredExceptionHandler", "p", 'i', 0},
-    {"ReplaceFileA", "pppipp", 'i', 0},
-    {"ReplaceFileW", "pppipp", 'i', 0},
-    {"ResetEvent", "h", 'i', 0},
-    {"RestoreDC", "hs", 'i', 0},
-    {"ResumeThread", "h", 'i', 0},
-    {"RevokeDragDrop", "h", 'i', 0},
-    {"RoundRect", "hssssss", 'i', 0},
-    {"RtlAddFunctionTable", "piq", 'i', 0},
-    {"RtlCaptureContext", "p", 'i', 0},
-    {"RtlCaptureStackBackTrace", "iipp", 'i', 0},
-    {"RtlCompareMemory", "ppi", 'i', 0},
-    {"RtlCopyMemory", "ppi", 'i', 0},
-    {"RtlDeleteCriticalSection", "C", 'i', 0},
-    {"RtlDeleteFunctionTable", "p", 'i', 0},
-    {"RtlEnterCriticalSection", "C", 'i', 0},
-    {"RtlExitUserProcess", "i", 'i', 0},
-    {"RtlGetCurrentPeb", "", 'p', 0},
-    {"RtlGetLastWin32Error", "", 'i', 0},
-    {"RtlGetNtVersionNumbers", "ppp", 'i', 0},
-    {"RtlGetVersion", "p", 'i', 0},
-    {"RtlInitializeCriticalSection", "C", 'i', 0},
-    {"RtlIsDosDeviceName_U", "p", 'i', 0},
-    {"RtlLeaveCriticalSection", "C", 'i', 0},
-    {"RtlLookupFunctionEntry", "ipp", 'p', 0},
-    {"RtlMoveMemory", "ppi", 'i', 0},
-    {"RtlNtStatusToDosError", "s", 'i', 0},
-    {"RtlNtStatusToDosErrorNoTeb", "i", 'i', 0},
-    {"RtlPcToFileHeader", "pP", 'p', 0},
-    {"RtlQueryPerformanceCounter", "p", 'i', 0},
-    {"RtlRestoreContext", "pp", 'i', 1},
-    {"RtlSetLastWin32Error", "i", 'i', 0},
-    {"RtlUnwind", "pppp", 'i', 0},
-    {"RtlUnwindEx", "pppppp", 'i', 0},
-    {"RtlVirtualUnwind", "iipppppp", 'p', 0},
-    {"RtlZeroMemory", "pi", 'i', 0},
-    {"SHAppBarMessage", "ip", 'i', 0},
-    {"SHCloneSpecialIDList", "hsi", 'i', 0},
-    {"SHCreateItemFromParsingName", "pppP", 'i', 0},
-    {"SHCreateMemStream", "pi", 'p', 0},
-    {"SHGetFileInfoA", "pipii", 'i', 0},
-    {"SHGetFileInfoW", "pipii", 'i', 0},
-    {"SHGetFolderPathA", "hship", 'i', 0},
-    {"SHGetFolderPathW", "hship", 'i', 0},
-    {"SHGetKnownFolderPath", "pihp", 'i', 0},
-    {"SHGetPathFromIDListA", "pp", 'i', 0},
-    {"SHGetPathFromIDListW", "pp", 'i', 0},
-    {"SHGetSpecialFolderPathA", "hpsi", 'i', 0},
-    {"SHGetSpecialFolderPathW", "hpsi", 'i', 0},
-    {"SaveDC", "h", 'i', 0},
-    {"ScreenToClient", "hp", 'i', 0},
-    {"ScrollWindowEx", "hsspphpi", 'i', 0},
-    {"SearchPathA", "pppipP", 'i', 0},
-    {"SearchPathW", "pppipP", 'i', 0},
-    {"SelectClipRgn", "hh", 'i', 0},
-    {"SelectObject", "hh", 'i', 0},
-    {"SelectPalette", "hhi", 'i', 0},
-    {"SendDlgItemMessageW", "hsiis", 'i', 0},
-    {"SendMessageA", "hiis", 'i', 0},
-    {"SendMessageTimeoutW", "hiisiiH", 'i', 0},
-    {"SendMessageW", "hiis", 'i', 0},
-    {"SendNotifyMessageW", "hiis", 'i', 0},
-    {"SetActiveWindow", "h", 'i', 0},
-    {"SetArcDirection", "hs", 'i', 0},
-    {"SetBkColor", "hi", 'i', 0},
-    {"SetBkMode", "hs", 'i', 0},
-    {"SetBrushOrgEx", "hssp", 'i', 0},
-    {"SetCapture", "h", 'i', 0},
-    {"SetCaretPos", "ss", 'i', 0},
-    {"SetClassLongA", "hss", 'i', 0},
-    {"SetClassLongPtrW", "hsi", 'i', 0},
-    {"SetClassLongW", "hss", 'i', 0},
-    {"SetClipboardData", "ih", 'i', 0},
-    {"SetConsoleCP", "i", 'i', 0},
-    {"SetConsoleCtrlHandler", "ci", 'i', 0},
-    {"SetConsoleCursorPosition", "hi", 'i', 0},
-    {"SetConsoleMode", "hi", 'i', 0},
-    {"SetConsoleOutputCP", "i", 'i', 0},
-    {"SetConsoleTextAttribute", "hi", 'i', 0},
-    {"SetConsoleTitleA", "p", 'i', 0},
-    {"SetConsoleTitleW", "p", 'i', 0},
-    {"SetCriticalSectionSpinCount", "Ci", 'i', 0},
-    {"SetCurrentDirectoryA", "p", 'i', 0},
-    {"SetCurrentDirectoryW", "p", 'i', 0},
-    {"SetCurrentProcessExplicitAppUserModelID", "p", 'i', 0},
-    {"SetCursor", "h", 'i', 0},
-    {"SetCursorPos", "ss", 'i', 0},
-    {"SetDIBitsToDevice", "hssiissiippi", 'i', 0},
-    {"SetDefaultDllDirectories", "i", 'i', 0},
-    {"SetDlgItemTextA", "hsp", 'i', 0},
-    {"SetDlgItemTextW", "hsp", 'i', 0},
-    {"SetDllDirectoryA", "p", 'i', 0},
-    {"SetDllDirectoryW", "p", 'i', 0},
-    {"SetEndOfFile", "h", 'i', 0},
-    {"SetEnvironmentVariableA", "pp", 'i', 0},
-    {"SetEnvironmentVariableW", "pp", 'i', 0},
-    {"SetErrorMode", "i", 'i', 0},
-    {"SetEvent", "h", 'i', 0},
-    {"SetFileApisToANSI", "", 'i', 0},
-    {"SetFileApisToOEM", "", 'i', 0},
-    {"SetFileAttributesA", "pi", 'i', 0},
-    {"SetFileAttributesW", "pi", 'i', 0},
-    {"SetFileCompletionNotificationModes", "hi", 'i', 0},
-    {"SetFileInformationByHandle", "hipi", 'i', 0},
-    {"SetFilePointer", "hspi", 'i', 0},
-    {"SetFilePointerEx", "hqpi", 'i', 0},
-    {"SetFileSecurityW", "pip", 'i', 0},
-    {"SetFileTime", "hppp", 'i', 0},
-    {"SetFocus", "h", 'i', 0},
-    {"SetForegroundWindow", "h", 'i', 0},
-    {"SetGraphicsMode", "hs", 'i', 0},
-    {"SetHandleCount", "i", 'i', 0},
-    {"SetHandleInformation", "hii", 'i', 0},
-    {"SetInformationJobObject", "hipi", 'i', 0},
-    {"SetKeyboardState", "p", 'i', 0},
-    {"SetLastError", "i", 'i', 0},
-    {"SetLayeredWindowAttributes", "hiii", 'i', 0},
-    {"SetLayout", "hi", 'i', 0},
-    {"SetMapMode", "hs", 'i', 0},
-    {"SetMenu", "hh", 'i', 0},
-    {"SetMenuItemInfoW", "hiip", 'i', 0},
-    {"SetNamedPipeHandleState", "hppp", 'i', 0},
-    {"SetParent", "hh", 'i', 0},
-    {"SetPixel", "hssi", 'i', 0},
-    {"SetPixelV", "hssi", 'i', 0},
-    {"SetPolyFillMode", "hs", 'i', 0},
-    {"SetPriorityClass", "hi", 'i', 0},
-    {"SetProcessAffinityMask", "hi", 'i', 0},
-    {"SetProcessDPIAware", "", 'i', 0},
-    {"SetProcessDpiAwareness", "i", 'i', 0},
-    {"SetProcessDpiAwarenessContext", "i", 'i', 0},
-    {"SetProcessPriorityBoost", "hi", 'i', 0},
-    {"SetProcessShutdownParameters", "ii", 'i', 0},
-    {"SetROP2", "hs", 'i', 0},
-    {"SetRect", "pssss", 'i', 0},
-    {"SetRectEmpty", "p", 'i', 0},
-    {"SetScrollInfo", "hspi", 'i', 0},
-    {"SetSecurityDescriptorDacl", "pipi", 'i', 0},
-    {"SetSecurityDescriptorGroup", "ppi", 'i', 0},
-    {"SetSecurityDescriptorOwner", "ppi", 'i', 0},
-    {"SetStdHandle", "ih", 'i', 0},
-    {"SetStretchBltMode", "hs", 'i', 0},
-    {"SetSystemTime", "p", 'i', 0},
-    {"SetTextAlign", "hi", 'i', 0},
-    {"SetTextColor", "hi", 'i', 0},
-    {"SetThreadAffinityMask", "hi", 'i', 0},
-    {"SetThreadContext", "hp", 'i', 0},
-    {"SetThreadDescription", "hp", 'i', 0},
-    {"SetThreadDpiAwarenessContext", "i", 'i', 0},
-    {"SetThreadErrorMode", "ip", 'i', 0},
-    {"SetThreadExecutionState", "i", 'i', 0},
-    {"SetThreadPriority", "hs", 'i', 0},
-    {"SetThreadPriorityBoost", "hi", 'i', 0},
-    {"SetThreadStackGuarantee", "p", 'i', 0},
-    {"SetTimer", "hiic", 'i', 0},
-    {"SetUnhandledExceptionFilter", "c", 'i', 0},
-    {"SetViewportOrgEx", "hssp", 'i', 0},
-    {"SetWaitableTimer", "hpsppi", 'i', 0},
-    {"SetWindowLongA", "hss", 'i', 0},
-    {"SetWindowLongPtrA", "hss", 's', 0},
-    {"SetWindowLongPtrW", "hss", 's', 0},
-    {"SetWindowLongW", "hss", 'i', 0},
-    {"SetWindowPlacement", "hp", 'i', 0},
-    {"SetWindowPos", "hhssssi", 'i', 0},
-    {"SetWindowRgn", "hhi", 'i', 0},
-    {"SetWindowTextA", "hp", 'i', 0},
-    {"SetWindowTextW", "hp", 'i', 0},
-    {"SetWindowTheme", "hpp", 'i', 0},
-    {"ShellExecuteA", "hpppps", 'i', 0},
-    {"ShellExecuteExA", "p", 'i', 0},
-    {"ShellExecuteExW", "p", 'i', 0},
-    {"ShellExecuteW", "hpppps", 'i', 0},
-    {"Shell_NotifyIconA", "ip", 'i', 0},
-    {"Shell_NotifyIconW", "ip", 'i', 0},
-    {"ShowCaret", "h", 'i', 0},
-    {"ShowCursor", "i", 'i', 0},
-    {"ShowWindow", "hs", 'i', 0},
-    {"ShowWindowAsync", "hs", 'i', 0},
-    {"SizeofResource", "hh", 'i', 0},
-    {"Sleep", "i", 'i', 0},
-    {"SleepConditionVariableCS", "ppi", 'i', 0},
-    {"SleepConditionVariableSRW", "ppii", 'i', 0},
-    {"SleepEx", "ii", 'i', 0},
-    {"StrCmpNIW", "pps", 'i', 0},
-    {"StrCmpNW", "pps", 'i', 0},
-    {"StrStrIW", "pp", 'p', 0},
-    {"StretchBlt", "hsssshssssi", 'i', 0},
-    {"StretchDIBits", "hssssssssppii", 'i', 0},
-    {"StringFromGUID2", "pps", 'i', 0},
-    {"SuspendThread", "h", 'i', 0},
-    {"SwitchToThread", "", 'i', 0},
-    {"SymCleanup", "h", 'i', 0},
-    {"SymFromAddr", "hqpp", 'i', 0},
-    {"SymGetOptions", "", 'i', 0},
-    {"SymInitialize", "hpi", 'i', 0},
-    {"SymInitializeW", "hpi", 'i', 0},
-    {"SymSetOptions", "i", 'i', 0},
-    {"SysAllocString", "p", 'p', 0},
-    {"SysAllocStringByteLen", "pi", 'p', 0},
-    {"SysAllocStringLen", "pi", 'p', 0},
-    {"SysFreeString", "p", 'i', 0},
-    {"SysStringByteLen", "p", 'i', 0},
-    {"SysStringLen", "p", 'i', 0},
-    {"SystemFunction036", "pi", 'i', 0},
-    {"SystemParametersInfoA", "iipi", 'i', 0},
-    {"SystemParametersInfoW", "iipi", 'i', 0},
-    {"SystemTimeToFileTime", "pp", 'i', 0},
-    {"SystemTimeToTzSpecificLocalTime", "ppp", 'i', 0},
-    {"TerminateJobObject", "hi", 'i', 0},
-    {"TerminateProcess", "hi", 'i', 0},
-    {"TerminateThread", "hi", 'i', 0},
-    {"TextOutA", "hssps", 'i', 0},
-    {"TextOutW", "hssps", 'i', 0},
-    {"TlsAlloc", "", 'i', 0},
-    {"TlsFree", "i", 'i', 0},
-    {"TlsGetValue", "i", 'p', 0},
-    {"TlsSetValue", "ip", 'i', 0},
-    {"TrackMouseEvent", "p", 'i', 0},
-    {"TrackPopupMenu", "hissshp", 'i', 0},
-    {"TrackPopupMenuEx", "hisshp", 'i', 0},
-    {"TransactNamedPipe", "hpipipo", 'i', 0},
-    {"TranslateAcceleratorA", "hhG", 'i', 0},
-    {"TranslateAcceleratorW", "hhG", 'i', 0},
-    {"TranslateMessage", "G", 'i', 0},
-    {"TransmitFile", "hhiiopi", 'i', 0},
-    {"TransparentBlt", "hsssshssssi", 'i', 0},
-    {"TryAcquireSRWLockExclusive", "p", 'i', 0},
-    {"TryAcquireSRWLockShared", "p", 'i', 0},
-    {"TryEnterCriticalSection", "C", 'i', 0},
-    {"UnhandledExceptionFilter", "p", 'i', 0},
-    {"UnionRect", "ppp", 'i', 0},
-    {"UnlockFile", "hiiii", 'i', 0},
-    {"UnlockFileEx", "hiiio", 'i', 0},
-    {"UnmapViewOfFile", "p", 'i', 0},
-    {"UnregisterClassA", "ph", 'i', 0},
-    {"UnregisterClassW", "ph", 'i', 0},
-    {"UnregisterHotKey", "hs", 'i', 0},
-    {"UpdateProcThreadAttribute", "piipipH", 'i', 0},
-    {"UpdateWindow", "h", 'i', 0},
-    {"UuidCreate", "p", 'i', 0},
-    {"ValidateRect", "hp", 'i', 0},
-    {"VariantClear", "p", 'i', 0},
-    {"VariantCopy", "pp", 'i', 0},
-    {"VariantInit", "p", 'i', 0},
-    {"VerQueryValueA", "ppPp", 'i', 0},
-    {"VerQueryValueW", "ppPp", 'i', 0},
-    {"VerSetConditionMask", "qii", 'q', 0},
-    {"VerifyVersionInfoA", "piq", 'i', 0},
-    {"VerifyVersionInfoW", "piq", 'i', 0},
-    {"VirtualAlloc", "piii", 'p', 0},
-    {"VirtualFree", "pii", 'i', 0},
-    {"VirtualLock", "pi", 'i', 0},
-    {"VirtualProtect", "piip", 'i', 0},
-    {"VirtualProtectEx", "hpiip", 'i', 0},
-    {"VirtualQuery", "ppi", 'i', 0},
-    {"VirtualUnlock", "pi", 'i', 0},
-    {"VkKeyScanA", "i", 'i', 0},
-    {"VkKeyScanExA", "ii", 'i', 0},
-    {"VkKeyScanExW", "ii", 'i', 0},
-    {"VkKeyScanW", "i", 'i', 0},
-    {"WSACleanup", "", 'i', 0},
-    {"WSACloseEvent", "h", 'i', 0},
-    {"WSACreateEvent", "", 'i', 0},
-    {"WSADuplicateSocketA", "hip", 'i', 0},
-    {"WSADuplicateSocketW", "hip", 'i', 0},
-    {"WSAEnumProtocolsW", "ppp", 'i', 0},
-    {"WSAGetLastError", "", 'i', 0},
-    {"WSAGetOverlappedResult", "hopip", 'i', 0},
-    {"WSAIoctl", "hipipipoc", 'i', 0},
-    {"WSAPoll", "pis", 'i', 0},
-    {"WSARecv", "hpippoc", 'i', 0},
-    {"WSARecvFrom", "hpippppoc", 'i', 0},
-    {"WSAResetEvent", "h", 'i', 0},
-    {"WSASend", "hpipioc", 'i', 0},
-    {"WSASendTo", "hpipipsoc", 'i', 0},
-    {"WSASetEvent", "h", 'i', 0},
-    {"WSASetLastError", "s", 'i', 0},
-    {"WSASocketA", "ssspii", 'i', 0},
-    {"WSASocketW", "ssspii", 'i', 0},
-    {"WSAStartup", "ip", 'i', 0},
-    {"WSAWaitForMultipleEvents", "iAiii", 'i', 0},
-    {"WaitForMultipleObjects", "iAii", 'i', 0},
-    {"WaitForMultipleObjectsEx", "iAiii", 'i', 0},
-    {"WaitForSingleObject", "hi", 'i', 0},
-    {"WaitForSingleObjectEx", "hii", 'i', 0},
-    {"WaitMessage", "", 'i', 0},
-    {"WaitNamedPipeA", "pi", 'i', 0},
-    {"WaitNamedPipeW", "pi", 'i', 0},
-    {"WaitOnAddress", "ppii", 'i', 0},
-    {"WakeAllConditionVariable", "p", 'i', 0},
-    {"WakeByAddressAll", "p", 'i', 0},
-    {"WakeByAddressSingle", "p", 'i', 0},
-    {"WakeConditionVariable", "p", 'i', 0},
-    {"WerGetFlags", "hp", 'i', 0},
-    {"WerSetFlags", "i", 'i', 0},
-    {"WideCharToMultiByte", "iipspspp", 'i', 0},
-    {"WinHttpAddRequestHeaders", "hpii", 'i', 0},
-    {"WinHttpCloseHandle", "h", 'i', 0},
-    {"WinHttpConnect", "hpii", 'i', 0},
-    {"WinHttpCrackUrl", "piip", 'i', 0},
-    {"WinHttpOpen", "pippi", 'i', 0},
-    {"WinHttpOpenRequest", "hpppppi", 'i', 0},
-    {"WinHttpQueryDataAvailable", "hp", 'i', 0},
-    {"WinHttpQueryHeaders", "hipppp", 'i', 0},
-    {"WinHttpReadData", "hpip", 'i', 0},
-    {"WinHttpReceiveResponse", "hp", 'i', 0},
-    {"WinHttpSendRequest", "hpipiii", 'i', 0},
-    {"WinHttpSetCredentials", "hiippp", 'i', 0},
-    {"WinHttpSetOption", "hipi", 'i', 0},
-    {"WinHttpSetStatusCallback", "hcii", 'i', 0},
-    {"WinHttpSetTimeouts", "hssss", 'i', 0},
-    {"WinHttpWriteData", "hpip", 'i', 0},
-    {"WriteConsoleA", "hpipp", 'i', 0},
-    {"WriteConsoleW", "hpipp", 'i', 0},
-    {"WriteFile", "hpipo", 'i', 0},
-    {"WritePrivateProfileStringA", "pppp", 'i', 0},
-    {"WritePrivateProfileStringW", "pppp", 'i', 0},
-    {"ZwCreateFile", "HiOIpiiiipi", 'i', 0},
-    {"ZwQueryVolumeInformationFile", "hIpii", 'i', 0},
-    {"ZwReadFile", "hhcpIpipp", 'i', 0},
-    {"ZwWriteFile", "hhcpIpipp", 'i', 0},
-    {"_CrtSetReportMode", "ss", 's', 1},
-    {"_CxxThrowException", "pp", 'i', 0},
-    {"_Exit", "s", 'i', 1},
-    {"_XcptFilter", "ip", 'i', 1},
-    {"__C_specific_handler", "pppp", 's', 1},
-    {"__CxxFrameHandler", "pppp", 'i', 1},
-    {"__CxxFrameHandler3", "pppp", 'i', 1},
-    {"__WSAFDIsSet", "hp", 'i', 0},
-    {"___chkstk_ms", "", 'i', 1},
-    {"___lc_codepage_func", "", 'i', 1},
-    {"___lc_locale_name_func", "", 'p', 1},
-    {"___mb_cur_max_func", "", 'i', 1},
-    {"__acrt_iob_func", "i", 'p', 1},
-    {"__chkstk", "", 'i', 1},
-    {"__dllonexit", "ppp", 'p', 1},
-    {"__doserrno", "", 'p', 1},
-    {"__getmainargs", "pppip", 's', 1},
-    {"__intrinsic_setjmp", "p", 's', 1},
-    {"__intrinsic_setjmpex", "pp", 's', 1},
-    {"__iob_func", "", 'p', 1},
-    {"__mb_cur_max_func", "", 's', 1},
-    {"__p___argc", "", 'p', 1},
-    {"__p___argv", "", 'p', 1},
-    {"__p___initenv", "", 'p', 1},
-    {"__p___mb_cur_max", "", 'p', 1},
-    {"__p___wargv", "", 'p', 1},
-    {"__p__acmdln", "", 'p', 1},
-    {"__p__commode", "", 'p', 1},
-    {"__p__environ", "", 'p', 1},
-    {"__p__fmode", "", 'p', 1},
-    {"__p__iob", "", 'p', 1},
-    {"__p__timezone", "", 'p', 1},
-    {"__p__wcmdln", "", 'p', 1},
-    {"__p__wenviron", "", 'p', 1},
-    {"__set_app_type", "s", 'i', 1},
-    {"__setusermatherr", "c", 'i', 1},
-    {"__stdio_common_vfprintf", "qFpip", 'i', 1},
-    {"__stdio_common_vfprintf_p", "qFpip", 'i', 1},
-    {"__stdio_common_vfprintf_s", "qFpip", 'i', 1},
-    {"__stdio_common_vfscanf", "qFpip", 'i', 1},
-    {"__stdio_common_vfwprintf", "qFpip", 'i', 1},
-    {"__stdio_common_vfwprintf_s", "qFpip", 'i', 1},
-    {"__stdio_common_vfwscanf", "qFpip", 'i', 1},
-    {"__stdio_common_vsnprintf_s", "qpiipip", 'i', 1},
-    {"__stdio_common_vsnwprintf_s", "qpiipip", 'i', 1},
-    {"__stdio_common_vsprintf", "qpipip", 'i', 1},
-    {"__stdio_common_vsprintf_s", "qpipip", 'i', 1},
-    {"__stdio_common_vsscanf", "qpipip", 'i', 1},
-    {"__stdio_common_vswprintf", "qpipip", 'i', 1},
-    {"__stdio_common_vswprintf_s", "qpipip", 'i', 1},
-    {"__stdio_common_vswscanf", "qpipip", 'i', 1},
-    {"__wgetmainargs", "pppip", 's', 1},
-    {"_abs64", "q", 'q', 1},
-    {"_access", "ps", 'i', 1},
-    {"_aligned_free", "p", 'i', 1},
-    {"_aligned_malloc", "ii", 'p', 1},
-    {"_aligned_realloc", "pii", 'p', 1},
-    {"_amsg_exit", "s", 'i', 1},
-    {"_assert", "ppi", 'i', 1},
-    {"_atoi64", "p", 'q', 1},
-    {"_beep", "ii", 'i', 1},
-    {"_beginthread", "iip", 'i', 1},
-    {"_beginthreadex", "piipip", 'i', 1},
-    {"_byteswap_uint64", "q", 'q', 1},
-    {"_byteswap_ulong", "i", 'i', 1},
-    {"_c_exit", "", 'i', 1},
-    {"_callnewh", "i", 's', 1},
-    {"_cexit", "", 'i', 1},
-    {"_chdir", "p", 'i', 1},
-    {"_chgsign", "d", 'd', 1},
-    {"_chgsignf", "f", 'f', 1},
-    {"_chkstk", "", 'i', 1},
-    {"_chmod", "ps", 'i', 1},
-    {"_chsize", "ss", 'i', 1},
-    {"_chsize_s", "sq", 'i', 1},
-    {"_clearfp", "", 'i', 1},
-    {"_close", "s", 'i', 1},
-    {"_commit", "s", 'i', 1},
-    {"_configthreadlocale", "s", 'i', 1},
-    {"_configure_narrow_argv", "i", 'i', 1},
-    {"_configure_wide_argv", "i", 'i', 1},
-    {"_control87", "ii", 'i', 1},
-    {"_controlfp", "ii", 'i', 1},
-    {"_controlfp_s", "pii", 'i', 1},
-    {"_copysign", "dd", 'd', 1},
-    {"_copysignf", "ff", 'f', 1},
-    {"_create_locale", "sp", 'i', 1},
-    {"_crt_atexit", "i", 'i', 1},
-    {"_crt_debugger_hook", "s", 'i', 1},
-    {"_ctime64", "p", 'p', 1},
-    {"_dclass", "d", 's', 1},
-    {"_difftime64", "qq", 'd', 1},
-    {"_dup", "s", 'i', 1},
-    {"_dup2", "ss", 'i', 1},
-    {"_endthread", "", 'i', 1},
-    {"_endthreadex", "i", 'i', 1},
-    {"_errno", "", 'p', 1},
-    {"_except_handler3", "pppp", 'i', 1},
-    {"_except_handler4", "pppp", 'i', 1},
-    {"_except_handler4_common", "pppppp", 'i', 1},
-    {"_execute_onexit_table", "p", 'i', 1},
-    {"_exit", "s", 'i', 1},
-    {"_expand", "pi", 'p', 1},
-    {"_fdclass", "f", 's', 1},
-    {"_fdopen", "sp", 'F', 1},
-    {"_fflush_nolock", "F", 'i', 1},
-    {"_fgetc_nolock", "F", 'i', 1},
-    {"_filbuf", "F", 'i', 1},
-    {"_fileno", "F", 'i', 1},
-    {"_finite", "d", 'i', 1},
-    {"_finitef", "f", 'i', 1},
-    {"_flushall", "", 'i', 1},
-    {"_fpclass", "d", 'i', 1},
-    {"_fpreset", "", 'i', 1},
-    {"_fputc_nolock", "sF", 'i', 1},
-    {"_free_locale", "i", 'i', 1},
-    {"_fseeki64", "Fqs", 'i', 1},
-    {"_fsopen", "pps", 'F', 1},
-    {"_fstat64", "sp", 'i', 1},
-    {"_fstat64i32", "sp", 'i', 1},
-    {"_ftelli64", "F", 'q', 1},
-    {"_ftime64", "p", 'i', 1},
-    {"_ftol", "", 'q', 1},
-    {"_ftol2", "", 'q', 1},
-    {"_ftol2_sse", "", 'q', 1},
-    {"_fullpath", "ppi", 'p', 1},
-    {"_get_current_locale", "", 'i', 1},
-    {"_get_environ", "P", 's', 1},
-    {"_get_errno", "p", 'i', 1},
-    {"_get_heap_handle", "", 'i', 1},
-    {"_get_initial_narrow_environment", "", 'p', 1},
-    {"_get_initial_wide_environment", "", 'p', 1},
-    {"_get_narrow_winmain_command_line", "", 'p', 1},
-    {"_get_osfhandle", "s", 'i', 1},
-    {"_get_pgmptr", "P", 'i', 1},
-    {"_get_printf_count_output", "", 'i', 1},
-    {"_get_wenviron", "P", 's', 1},
-    {"_get_wide_winmain_command_line", "", 'p', 1},
-    {"_getc_nolock", "F", 'i', 1},
-    {"_getcwd", "ps", 'p', 1},
-    {"_getmbcp", "", 'i', 1},
-    {"_getpid", "", 'i', 1},
-    {"_global_unwind2", "p", 'i', 1},
-    {"_gmtime64", "p", 'p', 1},
-    {"_gmtime64_s", "pp", 'i', 1},
-    {"_heapmin", "", 'i', 1},
-    {"_heapwalk", "p", 'i', 1},
-    {"_hypot", "dd", 'd', 1},
-    {"_hypotf", "ff", 'f', 1},
-    {"_i64toa", "qps", 'p', 1},
-    {"_i64tow", "qps", 'p', 1},
-    {"_initialize_narrow_environment", "", 'i', 1},
-    {"_initialize_onexit_table", "p", 'i', 1},
-    {"_initialize_wide_environment", "", 'i', 1},
-    {"_initterm", "pp", 'i', 1},
-    {"_initterm_e", "pp", 'i', 1},
-    {"_invalid_parameter_noinfo", "", 'i', 1},
-    {"_invalid_parameter_noinfo_noreturn", "", 'i', 1},
-    {"_isatty", "s", 'i', 1},
-    {"_isctype", "ss", 'i', 1},
-    {"_ismbblead", "i", 'i', 1},
-    {"_isnan", "d", 'i', 1},
-    {"_isnanf", "f", 'i', 1},
-    {"_itoa", "sps", 'p', 1},
-    {"_itow", "sps", 'p', 1},
-    {"_local_unwind2", "ps", 'i', 1},
-    {"_local_unwind4", "pps", 'i', 1},
-    {"_localtime64", "p", 'p', 1},
-    {"_localtime64_s", "pp", 'i', 1},
-    {"_lock", "s", 'i', 1},
-    {"_lock_file", "F", 'i', 1},
-    {"_logb", "d", 'd', 1},
-    {"_lseek", "sss", 'i', 1},
-    {"_lseeki64", "sqs", 'q', 1},
-    {"_ltoa", "sps", 'p', 1},
-    {"_memicmp", "ppi", 'i', 1},
-    {"_mkdir", "p", 'i', 1},
-    {"_mkgmtime64", "p", 'q', 1},
-    {"_mktime64", "p", 'q', 1},
-    {"_msize", "p", 'i', 1},
-    {"_nextafter", "dd", 'd', 1},
-    {"_nextafterf", "ff", 'f', 1},
-    {"_onexit", "c", 'i', 1},
-    {"_open", "ps", 'i', 1},
-    {"_open_osfhandle", "is", 'i', 1},
-    {"_pipe", "pis", 'i', 1},
-    {"_purecall", "", 's', 1},
-    {"_putc_nolock", "sF", 'i', 1},
-    {"_putenv", "p", 'i', 1},
-    {"_putenv_s", "pp", 'i', 1},
-    {"_putws", "p", 'i', 1},
-    {"_query_new_mode", "", 's', 1},
-    {"_read", "spi", 'i', 1},
-    {"_recalloc", "pii", 'p', 1},
-    {"_register_onexit_function", "pc", 'i', 1},
-    {"_register_thread_local_exe_atexit_callback", "i", 'i', 1},
-    {"_rmdir", "p", 'i', 1},
-    {"_rotl", "is", 'i', 1},
-    {"_rotr", "is", 'i', 1},
-    {"_scalb", "ds", 'd', 1},
-    {"_scprintf", "p", 'i', 1},
-    {"_seh_filter_dll", "ip", 's', 1},
-    {"_seh_filter_exe", "ip", 's', 1},
-    {"_seh_longjmp_unwind", "p", 'i', 0},
-    {"_seh_longjmp_unwind4", "p", 'i', 0},
-    {"_set_abort_behavior", "ii", 'i', 1},
-    {"_set_app_type", "i", 'i', 1},
-    {"_set_errno", "s", 'i', 1},
-    {"_set_error_mode", "s", 'i', 1},
-    {"_set_invalid_parameter_handler", "i", 'i', 1},
-    {"_set_new_handler", "c", 'p', 1},
-    {"_set_new_mode", "s", 's', 1},
-    {"_set_printf_count_output", "s", 'i', 1},
-    {"_set_thread_local_invalid_parameter_handler", "c", 'p', 1},
-    {"_setjmp", "p", 's', 1},
-    {"_setjmp3", "pi", 's', 1},
-    {"_setjmpex", "pp", 's', 1},
-    {"_setmbcp", "s", 'i', 1},
-    {"_setmode", "ss", 'i', 1},
-    {"_sleep", "i", 'i', 1},
-    {"_snprintf", "pip", 'i', 1},
-    {"_snwprintf", "pip", 'i', 1},
-    {"_sopen", "pss", 'i', 1},
-    {"_sopen_s", "ppsss", 'i', 1},
-    {"_spawnv", "spp", 'i', 1},
-    {"_spawnve", "sppp", 'i', 1},
-    {"_spawnvp", "spp", 'i', 1},
-    {"_spawnvpe", "sppp", 'i', 1},
-    {"_stat64", "pp", 'i', 1},
-    {"_stat64i32", "pp", 'i', 1},
-    {"_statusfp", "", 'i', 1},
-    {"_strcmpi", "pp", 'i', 1},
-    {"_strdup", "p", 'p', 1},
-    {"_strerror", "p", 'p', 1},
-    {"_stricmp", "pp", 'i', 1},
-    {"_strlwr", "p", 'p', 1},
-    {"_strnicmp", "ppi", 'i', 1},
-    {"_strrev", "p", 'p', 1},
-    {"_strtoi64", "pPs", 'q', 1},
-    {"_strtoui64", "pPs", 'q', 1},
-    {"_strupr", "p", 'p', 1},
-    {"_telli64", "s", 'q', 1},
-    {"_time32", "p", 'i', 1},
-    {"_time64", "p", 'q', 1},
-    {"_tzset", "", 'i', 1},
-    {"_ui64toa", "qps", 'p', 1},
-    {"_ultoa", "ips", 'p', 1},
-    {"_umask", "s", 'i', 1},
-    {"_unlink", "p", 'i', 1},
-    {"_unlock", "s", 'i', 1},
-    {"_unlock_file", "F", 'i', 1},
-    {"_vscprintf", "pp", 'i', 1},
-    {"_vscwprintf", "pp", 'i', 1},
-    {"_vsnprintf", "pipp", 'i', 1},
-    {"_vsnwprintf", "pipp", 'i', 1},
-    {"_waccess", "ps", 'i', 1},
-    {"_wassert", "ppi", 'i', 1},
-    {"_wchdir", "p", 'i', 1},
-    {"_wchmod", "ps", 'i', 1},
-    {"_wcsdup", "p", 'p', 1},
-    {"_wcsicmp", "pp", 'i', 1},
-    {"_wcslwr", "p", 'p', 1},
-    {"_wcsnicmp", "ppi", 'i', 1},
-    {"_wcstoi64", "pPs", 'q', 1},
-    {"_wcstoui64", "pPs", 'q', 1},
-    {"_wcsupr", "p", 'p', 1},
-    {"_wfdopen", "sp", 'p', 1},
-    {"_wfopen", "pp", 'F', 1},
-    {"_wfopen_s", "Fpp", 'i', 1},
-    {"_wfreopen", "ppF", 'F', 1},
-    {"_wfsopen", "pps", 'F', 1},
-    {"_wfullpath", "ppi", 'p', 1},
-    {"_wgetcwd", "ps", 'p', 1},
-    {"_wgetenv", "p", 'w', 1},
-    {"_wmkdir", "p", 'i', 1},
-    {"_wopen", "ps", 'i', 1},
-    {"_wputenv", "p", 'i', 1},
-    {"_wputenv_s", "pp", 'i', 1},
-    {"_wremove", "p", 'i', 1},
-    {"_wrename", "pp", 'i', 1},
-    {"_write", "spi", 'i', 1},
-    {"_wrmdir", "p", 'i', 1},
-    {"_wsetlocale", "sp", 'w', 1},
-    {"_wsopen", "pss", 'i', 1},
-    {"_wsopen_s", "ppsss", 'i', 1},
-    {"_wstat64", "pp", 'i', 1},
-    {"_wstat64i32", "pp", 'i', 1},
-    {"_wsystem", "p", 'i', 1},
-    {"_wtof", "p", 'd', 1},
-    {"_wtoi", "p", 'i', 1},
-    {"_wunlink", "p", 'i', 1},
-    {"abort", "", 'i', 1},
-    {"abs", "s", 'i', 1},
-    {"accept", "hpp", 'i', 0},
-    {"access", "ps", 'i', 1},
-    {"acos", "d", 'd', 1},
-    {"acosf", "f", 'f', 1},
-    {"acosh", "d", 'd', 1},
-    {"acoshf", "f", 'f', 1},
-    {"asctime", "p", 's', 1},
-    {"asin", "d", 'd', 1},
-    {"asinf", "f", 'f', 1},
-    {"asinh", "d", 'd', 1},
-    {"asinhf", "f", 'f', 1},
-    {"atan", "d", 'd', 1},
-    {"atan2", "dd", 'd', 1},
-    {"atan2f", "ff", 'f', 1},
-    {"atanf", "f", 'f', 1},
-    {"atanh", "d", 'd', 1},
-    {"atanhf", "f", 'f', 1},
-    {"atexit", "p", 'i', 1},
-    {"atof", "p", 'd', 1},
-    {"atoi", "p", 'i', 1},
-    {"atol", "p", 'i', 1},
-    {"atoll", "p", 'q', 1},
-    {"bind", "hps", 'i', 0},
-    {"bsearch", "ppiic", 'p', 1},
-    {"btowc", "s", 'i', 1},
-    {"calloc", "ii", 'p', 1},
-    {"cbrt", "d", 'd', 1},
-    {"cbrtf", "f", 'f', 1},
-    {"ceil", "d", 'd', 1},
-    {"ceilf", "f", 'f', 1},
-    {"chdir", "p", 'i', 1},
-    {"clearerr", "F", 'i', 1},
-    {"clock", "", 'i', 1},
-    {"close", "s", 'i', 1},
-    {"closesocket", "h", 'i', 0},
-    {"connect", "hps", 'i', 0},
-    {"copysign", "dd", 'd', 1},
-    {"copysignf", "ff", 'f', 1},
-    {"cos", "d", 'd', 1},
-    {"cosf", "f", 'f', 1},
-    {"cosh", "d", 'd', 1},
-    {"coshf", "f", 'f', 1},
-    {"ctime", "p", 's', 1},
-    {"difftime", "ss", 'd', 1},
-    {"div", "ss", 'i', 1},
-    {"erf", "d", 'd', 1},
-    {"erfc", "d", 'd', 1},
-    {"erfcf", "f", 'f', 1},
-    {"erff", "f", 'f', 1},
-    {"exit", "s", 'i', 1},
-    {"exp", "d", 'd', 1},
-    {"exp2", "d", 'd', 1},
-    {"exp2f", "f", 'f', 1},
-    {"expf", "f", 'f', 1},
-    {"expm1", "d", 'd', 1},
-    {"expm1f", "f", 'f', 1},
-    {"fabs", "d", 'd', 1},
-    {"fabsf", "f", 'f', 1},
-    {"fclose", "F", 'i', 1},
-    {"fdim", "dd", 'd', 1},
-    {"fdimf", "ff", 'f', 1},
-    {"feof", "F", 'i', 1},
-    {"ferror", "F", 'i', 1},
-    {"fflush", "F", 'i', 1},
-    {"fgetc", "F", 'i', 1},
-    {"fgetpos", "Fp", 'i', 1},
-    {"fgets", "psF", 'p', 1},
-    {"fgetwc", "F", 'i', 1},
-    {"fgetws", "psF", 'p', 1},
-    {"fileno", "F", 'i', 1},
-    {"floor", "d", 'd', 1},
-    {"floorf", "f", 'f', 1},
-    {"fma", "ddd", 'd', 1},
-    {"fmaf", "fff", 'f', 1},
-    {"fmax", "dd", 'd', 1},
-    {"fmaxf", "ff", 'f', 1},
-    {"fmin", "dd", 'd', 1},
-    {"fminf", "ff", 'f', 1},
-    {"fmod", "dd", 'd', 1},
-    {"fmodf", "ff", 'f', 1},
-    {"fopen", "pp", 'F', 1},
-    {"fopen64", "pp", 'F', 1},
-    {"fopen_s", "Fpp", 'i', 1},
-    {"fprintf", "Fp", 'i', 1},
-    {"fputc", "sF", 'i', 1},
-    {"fputs", "pF", 'i', 1},
-    {"fputwc", "iF", 'i', 1},
-    {"fputws", "pF", 'i', 1},
-    {"fread", "piiF", 'i', 1},
-    {"free", "p", 'i', 1},
-    {"freeaddrinfo", "p", 'i', 0},
-    {"freopen", "ppF", 'F', 1},
-    {"frexp", "dp", 'd', 1},
-    {"fscanf", "Fp", 'i', 1},
-    {"fseek", "Fss", 'i', 1},
-    {"fsetpos", "Fp", 'i', 1},
-    {"ftell", "F", 'i', 1},
-    {"fwprintf", "Fp", 'i', 1},
-    {"fwrite", "piiF", 'i', 1},
-    {"getaddrinfo", "pppP", 'i', 0},
-    {"getc", "F", 'i', 1},
-    {"getchar", "", 'i', 1},
-    {"getcwd", "ps", 'p', 1},
-    {"getenv", "p", 's', 1},
-    {"getenv_s", "ppip", 'i', 1},
-    {"gethostbyname", "p", 'p', 0},
-    {"gethostname", "ps", 'i', 0},
-    {"getnameinfo", "pipipis", 'i', 0},
-    {"getpeername", "hpp", 'i', 0},
-    {"gets", "p", 'p', 1},
-    {"getservbyname", "pp", 'p', 0},
-    {"getsockname", "hpp", 'i', 0},
-    {"getsockopt", "hsspp", 'i', 0},
-    {"getwc", "F", 'i', 1},
-    {"gmtime", "p", 'p', 1},
-    {"htonl", "i", 'i', 0},
-    {"htons", "i", 'i', 0},
-    {"hypot", "dd", 'd', 1},
-    {"hypotf", "ff", 'f', 1},
-    {"ilogb", "d", 'i', 1},
-    {"ilogbf", "f", 'i', 1},
-    {"inet_addr", "p", 'i', 0},
-    {"inet_ntoa", "i", 's', 0},
-    {"inet_ntop", "sppi", 'p', 0},
-    {"inet_pton", "spp", 'i', 0},
-    {"ioctlsocket", "hsp", 'i', 0},
-    {"isalnum", "s", 'i', 1},
-    {"isalpha", "s", 'i', 1},
-    {"isatty", "s", 'i', 1},
-    {"iscntrl", "s", 'i', 1},
-    {"isdigit", "s", 'i', 1},
-    {"isgraph", "s", 'i', 1},
-    {"islower", "s", 'i', 1},
-    {"isprint", "s", 'i', 1},
-    {"ispunct", "s", 'i', 1},
-    {"isspace", "s", 'i', 1},
-    {"isupper", "s", 'i', 1},
-    {"iswalnum", "i", 'i', 1},
-    {"iswalpha", "i", 'i', 1},
-    {"iswcntrl", "i", 'i', 1},
-    {"iswctype", "ii", 'i', 1},
-    {"iswdigit", "i", 'i', 1},
-    {"iswlower", "i", 'i', 1},
-    {"iswprint", "i", 'i', 1},
-    {"iswpunct", "i", 'i', 1},
-    {"iswspace", "i", 'i', 1},
-    {"iswupper", "i", 'i', 1},
-    {"iswxdigit", "i", 'i', 1},
-    {"isxdigit", "s", 'i', 1},
-    {"labs", "s", 'i', 1},
-    {"ldexp", "ds", 'd', 1},
-    {"ldexpf", "fs", 'f', 1},
-    {"ldiv", "ss", 'i', 1},
-    {"lgamma", "d", 'd', 1},
-    {"lgammaf", "f", 'f', 1},
-    {"listen", "hs", 'i', 0},
-    {"llabs", "q", 'q', 1},
-    {"llrint", "d", 'q', 1},
-    {"llrintf", "f", 'q', 1},
-    {"llround", "d", 'q', 1},
-    {"llroundf", "f", 'q', 1},
-    {"localeconv", "", 'p', 1},
-    {"localtime", "p", 'p', 1},
-    {"log", "d", 'd', 1},
-    {"log10", "d", 'd', 1},
-    {"log10f", "f", 'f', 1},
-    {"log1p", "d", 'd', 1},
-    {"log1pf", "f", 'f', 1},
-    {"log2", "d", 'd', 1},
-    {"log2f", "f", 'f', 1},
-    {"logb", "d", 'd', 1},
-    {"logbf", "f", 'f', 1},
-    {"logf", "f", 'f', 1},
-    {"longjmp", "ps", 'i', 1},
-    {"lrint", "d", 'i', 1},
-    {"lrintf", "f", 'i', 1},
-    {"lround", "d", 'i', 1},
-    {"lroundf", "f", 'i', 1},
-    {"lseek", "sis", 'i', 1},
-    {"lstrcatW", "pp", 'p', 0},
-    {"lstrcmpA", "pp", 'i', 0},
-    {"lstrcmpW", "pp", 'i', 0},
-    {"lstrcmpiA", "pp", 'i', 0},
-    {"lstrcmpiW", "pp", 'i', 0},
-    {"lstrcpyA", "pp", 'p', 0},
-    {"lstrcpyW", "pp", 'p', 0},
-    {"lstrcpynA", "pps", 'p', 0},
-    {"lstrcpynW", "pps", 'p', 0},
-    {"lstrlenA", "p", 'i', 0},
-    {"lstrlenW", "p", 'i', 0},
-    {"malloc", "i", 'p', 1},
-    {"mbrlen", "pip", 'i', 1},
-    {"mbrtowc", "ppip", 'i', 1},
-    {"mbsrtowcs", "pPip", 'i', 1},
-    {"mbstowcs", "ppi", 'i', 1},
-    {"mbstowcs_s", "ppipi", 'i', 1},
-    {"mbtowc", "ppi", 'i', 1},
-    {"memchr", "psi", 'p', 1},
-    {"memcmp", "ppi", 'i', 1},
-    {"memcpy", "ppi", 'p', 1},
-    {"memcpy_s", "pipi", 'i', 1},
-    {"memmove", "ppi", 'p', 1},
-    {"memmove_s", "pipi", 'i', 1},
-    {"memset", "psi", 'p', 1},
-    {"mkdir", "p", 'i', 1},
-    {"mktime", "p", 's', 1},
-    {"modf", "dp", 'd', 1},
-    {"modff", "fp", 'f', 1},
-    {"nan", "p", 'd', 1},
-    {"nanf", "p", 'f', 1},
-    {"nearbyint", "d", 'd', 1},
-    {"nearbyintf", "f", 'f', 1},
-    {"nextafter", "dd", 'd', 1},
-    {"nextafterf", "ff", 'f', 1},
-    {"ntohl", "i", 'i', 0},
-    {"ntohs", "i", 'i', 0},
-    {"open", "ps", 'i', 1},
-    {"perror", "p", 'i', 1},
-    {"pow", "dd", 'd', 1},
-    {"powf", "ff", 'f', 1},
-    {"printf", "p", 'i', 1},
-    {"putc", "sF", 'i', 1},
-    {"putchar", "s", 'i', 1},
-    {"puts", "p", 'i', 1},
-    {"putwc", "iF", 'i', 1},
-    {"putwchar", "i", 'i', 1},
-    {"qsort", "piic", 'i', 1},
-    {"qsort_s", "piicp", 'i', 1},
-    {"quick_exit", "s", 'i', 1},
-    {"raise", "s", 'i', 1},
-    {"rand", "", 'i', 1},
-    {"rand_s", "p", 's', 1},
-    {"read", "spi", 'i', 1},
-    {"realloc", "pi", 'p', 1},
-    {"recv", "hpss", 'i', 0},
-    {"recvfrom", "hpsspp", 'i', 0},
-    {"remainder", "dd", 'd', 1},
-    {"remainderf", "ff", 'f', 1},
-    {"remove", "p", 'i', 1},
-    {"remquo", "ddp", 'd', 1},
-    {"remquof", "ffp", 'f', 1},
-    {"rename", "pp", 'i', 1},
-    {"rewind", "F", 'i', 1},
-    {"rint", "d", 'd', 1},
-    {"rintf", "f", 'f', 1},
-    {"rmdir", "p", 'i', 1},
-    {"round", "d", 'd', 1},
-    {"roundf", "f", 'f', 1},
-    {"scalbln", "ds", 'd', 1},
-    {"scalblnf", "fs", 'f', 1},
-    {"scalbn", "ds", 'd', 1},
-    {"scalbnf", "fs", 'f', 1},
-    {"scanf", "p", 'i', 1},
-    {"select", "spppp", 'i', 0},
-    {"send", "hpss", 'i', 0},
-    {"sendto", "hpssps", 'i', 0},
-    {"setbuf", "Fp", 'i', 1},
-    {"setjmp", "p", 's', 1},
-    {"setlocale", "sp", 's', 1},
-    {"setmode", "ss", 'i', 1},
-    {"setsockopt", "hssps", 'i', 0},
-    {"setvbuf", "Fpsi", 'i', 1},
-    {"shutdown", "hs", 'i', 0},
-    {"signal", "si", 'i', 1},
-    {"sin", "d", 'd', 1},
-    {"sinf", "f", 'f', 1},
-    {"sinh", "d", 'd', 1},
-    {"sinhf", "f", 'f', 1},
-    {"snprintf", "pip", 'i', 1},
-    {"socket", "sss", 'i', 0},
-    {"sprintf", "pp", 'i', 1},
-    {"sqrt", "d", 'd', 1},
-    {"sqrtf", "f", 'f', 1},
-    {"srand", "i", 'i', 1},
-    {"sscanf", "pp", 'i', 1},
-    {"strcasecmp", "pp", 'i', 1},
-    {"strcat", "pp", 'p', 1},
-    {"strcat_s", "pip", 'i', 1},
-    {"strchr", "ps", 'p', 1},
-    {"strcmp", "pp", 'i', 1},
-    {"strcoll", "pp", 'i', 1},
-    {"strcpy", "pp", 'p', 1},
-    {"strcpy_s", "pip", 'i', 1},
-    {"strcspn", "pp", 'i', 1},
-    {"strdup", "p", 'p', 1},
-    {"strerror", "s", 's', 1},
-    {"strerror_s", "pis", 'i', 1},
-    {"strftime", "pipp", 'i', 1},
-    {"stricmp", "pp", 'i', 1},
-    {"strlen", "p", 'i', 1},
-    {"strncasecmp", "ppi", 'i', 1},
-    {"strncat", "ppi", 'p', 1},
-    {"strncmp", "ppi", 'i', 1},
-    {"strncpy", "ppi", 'p', 1},
-    {"strncpy_s", "pipi", 'i', 1},
-    {"strnicmp", "ppi", 'i', 1},
-    {"strnlen", "pi", 'i', 1},
-    {"strpbrk", "pp", 'p', 1},
-    {"strrchr", "ps", 'p', 1},
-    {"strspn", "pp", 'i', 1},
-    {"strstr", "pp", 'p', 1},
-    {"strtod", "pP", 'd', 1},
-    {"strtof", "pP", 'f', 1},
-    {"strtok", "pp", 'p', 1},
-    {"strtok_s", "ppP", 'p', 1},
-    {"strtol", "pPs", 'i', 1},
-    {"strtoll", "pPs", 'q', 1},
-    {"strtoul", "pPs", 'i', 1},
-    {"strtoull", "pPs", 'q', 1},
-    {"strxfrm", "ppi", 'i', 1},
-    {"swscanf", "pp", 'i', 1},
-    {"system", "p", 'i', 1},
-    {"tan", "d", 'd', 1},
-    {"tanf", "f", 'f', 1},
-    {"tanh", "d", 'd', 1},
-    {"tanhf", "f", 'f', 1},
-    {"terminate", "", 'i', 1},
-    {"tgamma", "d", 'd', 1},
-    {"tgammaf", "f", 'f', 1},
-    {"time", "p", 's', 1},
-    {"timeBeginPeriod", "i", 'i', 0},
-    {"timeEndPeriod", "i", 'i', 0},
-    {"timeGetTime", "", 'i', 0},
-    {"tmpfile", "", 'F', 1},
-    {"tolower", "s", 'i', 1},
-    {"toupper", "s", 'i', 1},
-    {"towlower", "i", 'i', 1},
-    {"towupper", "i", 'i', 1},
-    {"trunc", "d", 'd', 1},
-    {"truncf", "f", 'f', 1},
-    {"ungetc", "sF", 'i', 1},
-    {"ungetwc", "iF", 'i', 1},
-    {"unlink", "p", 'i', 1},
-    {"vfprintf", "Fpp", 'i', 1},
-    {"vfwprintf", "Fpp", 'i', 1},
-    {"vprintf", "pp", 'i', 1},
-    {"vsnprintf", "pipp", 'i', 1},
-    {"vsprintf", "ppp", 'i', 1},
-    {"vwprintf", "pp", 'i', 1},
-    {"wcrtomb", "pip", 'i', 1},
-    {"wcscat", "pp", 'p', 1},
-    {"wcscat_s", "pip", 'i', 1},
-    {"wcschr", "pi", 'p', 1},
-    {"wcscmp", "pp", 'i', 1},
-    {"wcscoll", "pp", 'i', 1},
-    {"wcscpy", "pp", 'p', 1},
-    {"wcscpy_s", "pip", 'i', 1},
-    {"wcscspn", "pp", 'i', 1},
-    {"wcsftime", "pipp", 'i', 1},
-    {"wcslen", "p", 'i', 1},
-    {"wcsncat", "ppi", 'p', 1},
-    {"wcsncmp", "ppi", 'i', 1},
-    {"wcsncpy", "ppi", 'p', 1},
-    {"wcsncpy_s", "pipi", 'i', 1},
-    {"wcsnlen", "pi", 'i', 1},
-    {"wcspbrk", "pp", 'p', 1},
-    {"wcsrchr", "pi", 'p', 1},
-    {"wcsrtombs", "pPip", 'i', 1},
-    {"wcsspn", "pp", 'i', 1},
-    {"wcsstr", "pp", 'p', 1},
-    {"wcstod", "pP", 'd', 1},
-    {"wcstok", "ppP", 'p', 1},
-    {"wcstok_s", "ppP", 'p', 1},
-    {"wcstol", "pPs", 'i', 1},
-    {"wcstoll", "pPs", 'q', 1},
-    {"wcstombs", "ppi", 'i', 1},
-    {"wcstombs_s", "ppipi", 'i', 1},
-    {"wcstoul", "pPs", 'i', 1},
-    {"wcstoull", "pPs", 'q', 1},
-    {"wcsxfrm", "ppi", 'i', 1},
-    {"wctob", "i", 'i', 1},
-    {"wctype", "p", 'i', 1},
-    {"wmemcpy", "ppi", 'p', 1},
-    {"wprintf", "p", 'i', 1},
-    {"write", "spi", 'i', 1},
-    {"wsprintfA", "pp", 'i', 1},
-    {"wsprintfW", "pp", 'i', 1},
-    {"wvsprintfW", "ppp", 'i', 0},
-};
+SIG(AcceptEx, "hhpiiipo", 'i', 0)
+SIG(AcceptSecurityContext, "pppiipppp", 'i', 0)
+SIG(AccessCheck, "phippppp", 'i', 0)
+SIG(AcquireCredentialsHandleA, "ppippippp", 'i', 0)
+SIG(AcquireCredentialsHandleW, "ppippippp", 'i', 0)
+SIG(AcquireSRWLockExclusive, "p", 'i', 0)
+SIG(AcquireSRWLockShared, "p", 'i', 0)
+SIG(AddClipboardFormatListener, "h", 'i', 0)
+SIG(AddDllDirectory, "p", 'i', 0)
+SIG(AddFontMemResourceEx, "pipp", 'i', 0)
+SIG(AddFontResourceW, "p", 'i', 0)
+SIG(AddVectoredContinueHandler, "ic", 'p', 0)
+SIG(AddVectoredExceptionHandler, "ic", 'p', 0)
+SIG(AdjustTokenPrivileges, "hipipp", 'i', 0)
+SIG(AdjustWindowRect, "pii", 'i', 0)
+SIG(AdjustWindowRectEx, "piii", 'i', 0)
+SIG(AdjustWindowRectExForDpi, "piiii", 'i', 0)
+SIG(AllocConsole, "", 'i', 0)
+SIG(AllocateAndInitializeSid, "piiiiiiiiiP", 'i', 0)
+SIG(AlphaBlend, "hsssshssssi", 'i', 0)
+SIG(AppendMenuA, "hiip", 'i', 0)
+SIG(AppendMenuW, "hiip", 'i', 0)
+SIG(ApplyControlToken, "pp", 'i', 0)
+SIG(AreFileApisANSI, "", 'i', 0)
+SIG(AssignProcessToJobObject, "hh", 'i', 0)
+SIG(AttachConsole, "i", 'i', 0)
+SIG(BCryptCloseAlgorithmProvider, "hi", 'i', 0)
+SIG(BCryptCreateHash, "hHpipii", 'i', 0)
+SIG(BCryptDecrypt, "hpippipipi", 'i', 0)
+SIG(BCryptDeriveKeyPBKDF2, "hpipiqpii", 'i', 0)
+SIG(BCryptDestroyHash, "h", 'i', 0)
+SIG(BCryptDestroyKey, "h", 'i', 0)
+SIG(BCryptDuplicateHash, "hHpii", 'i', 0)
+SIG(BCryptEncrypt, "hpippipipi", 'i', 0)
+SIG(BCryptFinishHash, "hpii", 'i', 0)
+SIG(BCryptGenRandom, "hpii", 'i', 0)
+SIG(BCryptGenerateSymmetricKey, "hHpipii", 'i', 0)
+SIG(BCryptGetProperty, "ippipi", 'i', 0)
+SIG(BCryptHash, "hpipipi", 'i', 0)
+SIG(BCryptHashData, "hpii", 'i', 0)
+SIG(BCryptOpenAlgorithmProvider, "Hppi", 'i', 0)
+SIG(BCryptSetProperty, "ippii", 'i', 0)
+SIG(Beep, "ii", 'i', 0)
+SIG(BeginDeferWindowPos, "s", 'i', 0)
+SIG(BeginPaint, "hp", 'i', 0)
+SIG(BitBlt, "hsssshssi", 'i', 0)
+SIG(BringWindowToTop, "h", 'i', 0)
+SIG(CallNamedPipeA, "ppipipi", 'i', 0)
+SIG(CallNamedPipeW, "ppipipi", 'i', 0)
+SIG(CallWindowProcA, "chiis", 'i', 0)
+SIG(CallWindowProcW, "chiis", 'i', 0)
+SIG(CancelIo, "h", 'i', 0)
+SIG(CancelIoEx, "ho", 'i', 0)
+SIG(CancelWaitableTimer, "h", 'i', 0)
+SIG(CaptureStackBackTrace, "iipp", 'i', 0)
+SIG(CertAddCertificateContextToStore, "hpip", 'i', 0)
+SIG(CertAddEncodedCertificateToStore, "hipiip", 'i', 0)
+SIG(CertCloseStore, "hi", 'i', 0)
+SIG(CertCreateCertificateContext, "ipi", 'i', 0)
+SIG(CertDuplicateCertificateContext, "p", 'i', 0)
+SIG(CertEnumCertificatesInStore, "hp", 'i', 0)
+SIG(CertFindCertificateInStore, "hiiipp", 'i', 0)
+SIG(CertFreeCertificateChain, "p", 'i', 0)
+SIG(CertFreeCertificateContext, "p", 'i', 0)
+SIG(CertGetCertificateChain, "hpphpipp", 'i', 0)
+SIG(CertGetCertificateContextProperty, "pipp", 'i', 0)
+SIG(CertGetNameStringA, "piippi", 'i', 0)
+SIG(CertGetNameStringW, "piippi", 'i', 0)
+SIG(CertOpenStore, "piiip", 'i', 0)
+SIG(CertOpenSystemStoreA, "ip", 'i', 0)
+SIG(CertOpenSystemStoreW, "ip", 'i', 0)
+SIG(CertVerifyCertificateChainPolicy, "pppp", 'i', 0)
+SIG(ChangeWindowMessageFilterEx, "hiip", 'i', 0)
+SIG(CharLowerA, "p", 'p', 0)
+SIG(CharLowerW, "p", 'p', 0)
+SIG(CharNextA, "p", 'p', 0)
+SIG(CharNextW, "p", 'p', 0)
+SIG(CharPrevA, "pp", 'p', 0)
+SIG(CharPrevExA, "ippi", 'p', 0)
+SIG(CharPrevW, "pp", 'p', 0)
+SIG(CharUpperA, "p", 'p', 0)
+SIG(CharUpperW, "p", 'p', 0)
+SIG(CheckMenuItem, "hii", 'i', 0)
+SIG(CheckMenuRadioItem, "hiiii", 'i', 0)
+SIG(CheckTokenMembership, "hpp", 'i', 0)
+SIG(ChooseColorW, "p", 'i', 0)
+SIG(ChooseFontW, "p", 'i', 0)
+SIG(ClientToScreen, "hp", 'i', 0)
+SIG(ClipCursor, "p", 'i', 0)
+SIG(CloseClipboard, "", 'i', 0)
+SIG(CloseHandle, "h", 'i', 0)
+SIG(CloseThemeData, "h", 'i', 0)
+SIG(CoCreateGuid, "p", 'i', 0)
+SIG(CoCreateInstance, "ppipP", 'i', 0)
+SIG(CoGetClassObject, "pippP", 'i', 0)
+SIG(CoInitialize, "p", 'i', 0)
+SIG(CoInitializeEx, "pi", 'i', 0)
+SIG(CoInitializeSecurity, "psppiipip", 'i', 0)
+SIG(CoTaskMemAlloc, "i", 'p', 0)
+SIG(CoTaskMemFree, "p", 'i', 0)
+SIG(CoTaskMemRealloc, "pi", 'p', 0)
+SIG(CoUninitialize, "", 'i', 0)
+SIG(ColorAdjustLuma, "isi", 'i', 0)
+SIG(ColorHLSToRGB, "iii", 'i', 0)
+SIG(ColorRGBToHLS, "ippp", 'i', 0)
+SIG(CommDlgExtendedError, "", 'i', 0)
+SIG(CommandLineToArgvW, "pp", 'p', 0)
+SIG(CompareFileTime, "pp", 'i', 0)
+SIG(CompareStringA, "iipsps", 'i', 0)
+SIG(CompareStringEx, "pipspspps", 'i', 0)
+SIG(CompareStringOrdinal, "pspsi", 'i', 0)
+SIG(CompareStringW, "iipsps", 'i', 0)
+SIG(ConnectEx, "hpipipo", 'i', 0)
+SIG(ConnectNamedPipe, "ho", 'i', 0)
+SIG(ConvertSidToStringSidA, "pP", 'i', 0)
+SIG(ConvertSidToStringSidW, "pP", 'i', 0)
+SIG(ConvertStringSecurityDescriptorToSecurityDescriptorA, "piPp", 'i', 0)
+SIG(ConvertStringSecurityDescriptorToSecurityDescriptorW, "piPp", 'i', 0)
+SIG(ConvertStringSidToSidA, "pP", 'i', 0)
+SIG(ConvertStringSidToSidW, "pP", 'i', 0)
+SIG(CopyAcceleratorTableW, "hps", 'i', 0)
+SIG(CopyFileA, "ppi", 'i', 0)
+SIG(CopyFileExA, "ppcppi", 'i', 0)
+SIG(CopyFileExW, "ppcppi", 'i', 0)
+SIG(CopyFileW, "ppi", 'i', 0)
+SIG(CopyRect, "pp", 'i', 0)
+SIG(CopySid, "ipp", 'i', 0)
+SIG(CreateAcceleratorTableA, "ps", 'i', 0)
+SIG(CreateAcceleratorTableW, "ps", 'i', 0)
+SIG(CreateBitmap, "ssiip", 'i', 0)
+SIG(CreateBrushIndirect, "p", 'i', 0)
+SIG(CreateCaret, "hhss", 'i', 0)
+SIG(CreateCompatibleBitmap, "hss", 'i', 0)
+SIG(CreateCompatibleDC, "h", 'i', 0)
+SIG(CreateDCA, "pppp", 'i', 0)
+SIG(CreateDCW, "pppp", 'i', 0)
+SIG(CreateDIBSection, "hpiPhi", 'i', 0)
+SIG(CreateDirectoryA, "pS", 'i', 0)
+SIG(CreateDirectoryW, "pS", 'i', 0)
+SIG(CreateEventA, "Siip", 'i', 0)
+SIG(CreateEventExA, "Spii", 'i', 0)
+SIG(CreateEventExW, "Spii", 'i', 0)
+SIG(CreateEventW, "Siip", 'i', 0)
+SIG(CreateFileA, "piiSiih", 'i', 0)
+SIG(CreateFileMappingA, "hSiiip", 'i', 0)
+SIG(CreateFileMappingW, "hSiiip", 'i', 0)
+SIG(CreateFileW, "piiSiih", 'i', 0)
+SIG(CreateFontA, "sssssiiiiiiiip", 'i', 0)
+SIG(CreateFontIndirectA, "p", 'i', 0)
+SIG(CreateFontIndirectW, "p", 'i', 0)
+SIG(CreateFontW, "sssssiiiiiiiip", 'i', 0)
+SIG(CreateHardLinkA, "ppS", 'i', 0)
+SIG(CreateHardLinkW, "ppS", 'i', 0)
+SIG(CreateHatchBrush, "si", 'i', 0)
+SIG(CreateIconFromResourceEx, "piiissi", 'i', 0)
+SIG(CreateIconIndirect, "p", 'i', 0)
+SIG(CreateIoCompletionPort, "hhii", 'i', 0)
+SIG(CreateJobObjectA, "Sp", 'i', 0)
+SIG(CreateJobObjectW, "Sp", 'i', 0)
+SIG(CreateMenu, "", 'i', 0)
+SIG(CreateMutexA, "Sip", 'i', 0)
+SIG(CreateMutexExA, "Spii", 'i', 0)
+SIG(CreateMutexExW, "Spii", 'i', 0)
+SIG(CreateMutexW, "Sip", 'i', 0)
+SIG(CreateNamedPipeA, "piiiiiiS", 'i', 0)
+SIG(CreateNamedPipeW, "piiiiiiS", 'i', 0)
+SIG(CreatePatternBrush, "h", 'i', 0)
+SIG(CreatePen, "ssi", 'i', 0)
+SIG(CreatePipe, "HHSi", 'i', 0)
+SIG(CreatePopupMenu, "", 'i', 0)
+SIG(CreateProcessA, "ppSSiippTK", 'i', 0)
+SIG(CreateProcessW, "ppSSiippTK", 'i', 0)
+SIG(CreateRectRgn, "ssss", 'i', 0)
+SIG(CreateRectRgnIndirect, "p", 'i', 0)
+SIG(CreateSemaphoreA, "Sssp", 'i', 0)
+SIG(CreateSemaphoreExA, "Ssspii", 'i', 0)
+SIG(CreateSemaphoreExW, "Ssspii", 'i', 0)
+SIG(CreateSemaphoreW, "Sssp", 'i', 0)
+SIG(CreateSolidBrush, "i", 'i', 0)
+SIG(CreateSymbolicLinkA, "ppi", 'i', 0)
+SIG(CreateSymbolicLinkW, "ppi", 'i', 0)
+SIG(CreateThread, "Sicpip", 'i', 0)
+SIG(CreateToolhelp32Snapshot, "ii", 'i', 0)
+SIG(CreateWaitableTimerA, "Sip", 'i', 0)
+SIG(CreateWaitableTimerExA, "Spii", 'i', 0)
+SIG(CreateWaitableTimerExW, "Spii", 'i', 0)
+SIG(CreateWaitableTimerW, "Sip", 'i', 0)
+SIG(CreateWellKnownSid, "ippp", 'i', 0)
+SIG(CreateWindowExA, "ippisssshhhp", 'i', 0)
+SIG(CreateWindowExW, "ippisssshhhp", 'i', 0)
+SIG(CryptAcquireContextA, "Hppii", 'i', 0)
+SIG(CryptAcquireContextW, "Hppii", 'i', 0)
+SIG(CryptDecodeObjectEx, "ippiippp", 'i', 0)
+SIG(CryptGenRandom, "hip", 'i', 0)
+SIG(CryptQueryObject, "ipiiipppppP", 'i', 0)
+SIG(CryptReleaseContext, "hi", 'i', 0)
+SIG(CryptStringToBinaryA, "piipppp", 'i', 0)
+SIG(CryptStringToBinaryW, "piipppp", 'i', 0)
+SIG(DebugBreak, "", 'i', 0)
+SIG(DecodePointer, "p", 'p', 0)
+SIG(DecryptMessage, "ppip", 'i', 0)
+SIG(DefDlgProcA, "hiis", 'i', 0)
+SIG(DefDlgProcW, "hiis", 'i', 0)
+SIG(DefSubclassProc, "hiis", 'i', 0)
+SIG(DefWindowProcA, "hiis", 'i', 0)
+SIG(DefWindowProcW, "hiis", 'i', 0)
+SIG(DeferWindowPos, "hhhssssi", 'i', 0)
+SIG(DeleteCriticalSection, "C", 'i', 0)
+SIG(DeleteDC, "h", 'i', 0)
+SIG(DeleteFileA, "p", 'i', 0)
+SIG(DeleteFileW, "p", 'i', 0)
+SIG(DeleteMenu, "hii", 'i', 0)
+SIG(DeleteObject, "h", 'i', 0)
+SIG(DeleteProcThreadAttributeList, "p", 'i', 0)
+SIG(DeleteSecurityContext, "p", 'i', 0)
+SIG(DestroyAcceleratorTable, "h", 'i', 0)
+SIG(DestroyCaret, "", 'i', 0)
+SIG(DestroyCursor, "h", 'i', 0)
+SIG(DestroyIcon, "h", 'i', 0)
+SIG(DestroyMenu, "h", 'i', 0)
+SIG(DestroyWindow, "h", 'i', 0)
+SIG(DeviceIoControl, "hipipipo", 'i', 0)
+SIG(DisableThreadLibraryCalls, "h", 'i', 0)
+SIG(DisconnectEx, "hoii", 'i', 0)
+SIG(DisconnectNamedPipe, "h", 'i', 0)
+SIG(DispatchMessageA, "G", 'i', 0)
+SIG(DispatchMessageW, "G", 'i', 0)
+SIG(DosDateTimeToFileTime, "iip", 'i', 0)
+SIG(DragAcceptFiles, "hi", 'i', 0)
+SIG(DragFinish, "h", 'i', 0)
+SIG(DragQueryFileA, "hipi", 'i', 0)
+SIG(DragQueryFileW, "hipi", 'i', 0)
+SIG(DragQueryPoint, "hp", 'i', 0)
+SIG(DrawEdge, "hpii", 'i', 0)
+SIG(DrawFocusRect, "hp", 'i', 0)
+SIG(DrawFrameControl, "hpii", 'i', 0)
+SIG(DrawIcon, "hssh", 'i', 0)
+SIG(DrawIconEx, "hsshssihi", 'i', 0)
+SIG(DrawMenuBar, "h", 'i', 0)
+SIG(DrawTextA, "hpspi", 'i', 0)
+SIG(DrawTextExA, "hpspip", 'i', 0)
+SIG(DrawTextExW, "hpspip", 'i', 0)
+SIG(DrawTextW, "hpspi", 'i', 0)
+SIG(DuplicateHandle, "hhhHiii", 'i', 0)
+SIG(DuplicateToken, "hiH", 'i', 0)
+SIG(DwmExtendFrameIntoClientArea, "hp", 'i', 0)
+SIG(DwmGetColorizationColor, "pp", 'i', 0)
+SIG(DwmIsCompositionEnabled, "p", 'i', 0)
+SIG(DwmSetWindowAttribute, "hipi", 'i', 0)
+SIG(Ellipse, "hssss", 'i', 0)
+SIG(EmptyClipboard, "", 'i', 0)
+SIG(EnableMenuItem, "hii", 'i', 0)
+SIG(EnableNonClientDpiScaling, "h", 'i', 0)
+SIG(EnableThemeDialogTexture, "hi", 'i', 0)
+SIG(EnableWindow, "hi", 'i', 0)
+SIG(EncodePointer, "p", 'p', 0)
+SIG(EncryptMessage, "pipi", 'i', 0)
+SIG(EndDeferWindowPos, "h", 'i', 0)
+SIG(EndPaint, "hp", 'i', 0)
+SIG(EnterCriticalSection, "C", 'i', 0)
+SIG(EnumChildWindows, "hcs", 'i', 0)
+SIG(EnumClipboardFormats, "i", 'i', 0)
+SIG(EnumDisplayMonitors, "hpcs", 'i', 0)
+SIG(EnumDisplaySettingsA, "pip", 'i', 0)
+SIG(EnumDisplaySettingsW, "pip", 'i', 0)
+SIG(EnumFontFamiliesExW, "hpcsi", 'i', 0)
+SIG(EnumSystemLocalesW, "ii", 'i', 0)
+SIG(EnumWindows, "cs", 'i', 0)
+SIG(EnumerateSecurityPackagesA, "pp", 'i', 0)
+SIG(EnumerateSecurityPackagesW, "pp", 'i', 0)
+SIG(EqualRect, "pp", 'i', 0)
+SIG(EqualSid, "pp", 'i', 0)
+SIG(ExitProcess, "i", 'i', 0)
+SIG(ExitThread, "i", 'i', 0)
+SIG(ExitWindowsEx, "ii", 'i', 0)
+SIG(ExpandEnvironmentStringsA, "ppi", 'i', 0)
+SIG(ExpandEnvironmentStringsW, "ppi", 'i', 0)
+SIG(ExtTextOutA, "hssippip", 'i', 0)
+SIG(ExtTextOutW, "hssippip", 'i', 0)
+SIG(FileTimeToDosDateTime, "ppp", 'i', 0)
+SIG(FileTimeToLocalFileTime, "pp", 'i', 0)
+SIG(FileTimeToSystemTime, "pp", 'i', 0)
+SIG(FillRect, "hph", 'i', 0)
+SIG(FindClose, "h", 'i', 0)
+SIG(FindFirstFileA, "pp", 'i', 0)
+SIG(FindFirstFileExA, "pipipi", 'i', 0)
+SIG(FindFirstFileExW, "pipipi", 'i', 0)
+SIG(FindFirstFileW, "pp", 'i', 0)
+SIG(FindFirstStreamW, "pipi", 'i', 0)
+SIG(FindNextFileA, "hp", 'i', 0)
+SIG(FindNextFileW, "hp", 'i', 0)
+SIG(FindNextStreamW, "hp", 'i', 0)
+SIG(FindResourceA, "hpp", 'i', 0)
+SIG(FindResourceExA, "hppi", 'i', 0)
+SIG(FindResourceExW, "hppi", 'i', 0)
+SIG(FindResourceW, "hpp", 'i', 0)
+SIG(FindWindowA, "pp", 'i', 0)
+SIG(FindWindowExA, "hhpp", 'i', 0)
+SIG(FindWindowExW, "hhpp", 'i', 0)
+SIG(FindWindowW, "pp", 'i', 0)
+SIG(FlashWindowEx, "p", 'i', 0)
+SIG(FlsAlloc, "c", 'i', 0)
+SIG(FlsFree, "i", 'i', 0)
+SIG(FlsGetValue, "i", 'p', 0)
+SIG(FlsSetValue, "ip", 'i', 0)
+SIG(FlushConsoleInputBuffer, "h", 'i', 0)
+SIG(FlushFileBuffers, "h", 'i', 0)
+SIG(FlushInstructionCache, "hpi", 'i', 0)
+SIG(FlushViewOfFile, "pi", 'i', 0)
+SIG(FormatMessageA, "ipiipip", 'i', 0)
+SIG(FormatMessageW, "ipiipip", 'i', 0)
+SIG(FrameRect, "hph", 'i', 0)
+SIG(FreeAddrInfoW, "p", 'i', 0)
+SIG(FreeConsole, "", 'i', 0)
+SIG(FreeContextBuffer, "p", 'i', 0)
+SIG(FreeCredentialsHandle, "p", 'i', 0)
+SIG(FreeEnvironmentStringsA, "p", 'i', 0)
+SIG(FreeEnvironmentStringsW, "p", 'i', 0)
+SIG(FreeLibrary, "h", 'i', 0)
+SIG(FreeLibraryAndExitThread, "hi", 'i', 0)
+SIG(FreeResource, "p", 'i', 0)
+SIG(FreeSid, "p", 'p', 0)
+SIG(GdiAlphaBlend, "hsssshssssi", 'i', 0)
+SIG(GdiFlush, "", 'i', 0)
+SIG(GdiTransparentBlt, "hsssshssssi", 'i', 0)
+SIG(GenerateConsoleCtrlEvent, "ii", 'i', 0)
+SIG(GetACP, "", 'i', 0)
+SIG(GetAcceptExSockaddrs, "piiiPpPp", 'i', 0)
+SIG(GetActiveProcessorCount, "i", 'i', 0)
+SIG(GetActiveProcessorGroupCount, "", 'i', 0)
+SIG(GetActiveWindow, "", 'i', 0)
+SIG(GetAdaptersAddresses, "iippp", 'i', 0)
+SIG(GetAdaptersInfo, "pp", 'i', 0)
+SIG(GetAddrInfoW, "pppp", 'i', 0)
+SIG(GetAncestor, "hi", 'i', 0)
+SIG(GetAsyncKeyState, "s", 'i', 0)
+SIG(GetBkColor, "h", 'i', 0)
+SIG(GetBkMode, "h", 'i', 0)
+SIG(GetCPInfo, "ip", 'i', 0)
+SIG(GetCPInfoA, "ip", 'i', 0)
+SIG(GetCPInfoW, "ip", 'i', 0)
+SIG(GetCapture, "", 'i', 0)
+SIG(GetCaretBlinkTime, "", 'i', 0)
+SIG(GetClassInfoA, "hpp", 'i', 0)
+SIG(GetClassInfoExA, "hpp", 'i', 0)
+SIG(GetClassInfoExW, "hpp", 'i', 0)
+SIG(GetClassInfoW, "hpp", 'i', 0)
+SIG(GetClassLongPtrW, "hs", 'i', 0)
+SIG(GetClassNameA, "hps", 'i', 0)
+SIG(GetClassNameW, "hps", 'i', 0)
+SIG(GetClientRect, "hp", 'i', 0)
+SIG(GetClipBox, "hp", 'i', 0)
+SIG(GetClipboardData, "i", 'i', 0)
+SIG(GetClipboardSequenceNumber, "", 'i', 0)
+SIG(GetCommandLineA, "", 'p', 0)
+SIG(GetCommandLineW, "", 'p', 0)
+SIG(GetCompressedFileSizeA, "pp", 'i', 0)
+SIG(GetCompressedFileSizeW, "pp", 'i', 0)
+SIG(GetComputerNameA, "pp", 'i', 0)
+SIG(GetComputerNameExA, "ipp", 'i', 0)
+SIG(GetComputerNameExW, "ipp", 'i', 0)
+SIG(GetComputerNameW, "pp", 'i', 0)
+SIG(GetConsoleCP, "", 'i', 0)
+SIG(GetConsoleMode, "hp", 'i', 0)
+SIG(GetConsoleOutputCP, "", 'i', 0)
+SIG(GetConsoleScreenBufferInfo, "hp", 'i', 0)
+SIG(GetConsoleTitleA, "pi", 'i', 0)
+SIG(GetConsoleTitleW, "pi", 'i', 0)
+SIG(GetConsoleWindow, "", 'i', 0)
+SIG(GetCurrentDirectoryA, "ip", 'i', 0)
+SIG(GetCurrentDirectoryW, "ip", 'i', 0)
+SIG(GetCurrentProcess, "", 'i', 0)
+SIG(GetCurrentProcessId, "", 'i', 0)
+SIG(GetCurrentProcessorNumber, "", 'i', 0)
+SIG(GetCurrentThread, "", 'i', 0)
+SIG(GetCurrentThreadId, "", 'i', 0)
+SIG(GetCursor, "", 'i', 0)
+SIG(GetCursorPos, "p", 'i', 0)
+SIG(GetDC, "h", 'i', 0)
+SIG(GetDCEx, "hhi", 'i', 0)
+SIG(GetDIBits, "hhiippi", 'i', 0)
+SIG(GetDateFormatA, "iippps", 'i', 0)
+SIG(GetDateFormatW, "iippps", 'i', 0)
+SIG(GetDesktopWindow, "", 'i', 0)
+SIG(GetDeviceCaps, "hs", 'i', 0)
+SIG(GetDiskFreeSpaceA, "ppppp", 'i', 0)
+SIG(GetDiskFreeSpaceExA, "pppp", 'i', 0)
+SIG(GetDiskFreeSpaceExW, "pppp", 'i', 0)
+SIG(GetDiskFreeSpaceW, "ppppp", 'i', 0)
+SIG(GetDlgCtrlID, "h", 'i', 0)
+SIG(GetDlgItem, "hs", 'i', 0)
+SIG(GetDlgItemTextA, "hsps", 'i', 0)
+SIG(GetDlgItemTextW, "hsps", 'i', 0)
+SIG(GetDoubleClickTime, "", 'i', 0)
+SIG(GetDpiForMonitor, "hipp", 'i', 0)
+SIG(GetDpiForSystem, "", 'i', 0)
+SIG(GetDpiForWindow, "h", 'i', 0)
+SIG(GetDriveTypeA, "p", 'i', 0)
+SIG(GetDriveTypeW, "p", 'i', 0)
+SIG(GetDynamicTimeZoneInformation, "p", 'i', 0)
+SIG(GetEnvironmentStrings, "", 'i', 0)
+SIG(GetEnvironmentStringsA, "", 'p', 0)
+SIG(GetEnvironmentStringsW, "", 'i', 0)
+SIG(GetEnvironmentVariableA, "ppi", 'i', 0)
+SIG(GetEnvironmentVariableW, "ppi", 'i', 0)
+SIG(GetErrorMode, "", 'i', 0)
+SIG(GetExitCodeProcess, "hp", 'i', 0)
+SIG(GetExitCodeThread, "hp", 'i', 0)
+SIG(GetFileAttributesA, "p", 'i', 0)
+SIG(GetFileAttributesExA, "pip", 'i', 0)
+SIG(GetFileAttributesExW, "pip", 'i', 0)
+SIG(GetFileAttributesW, "p", 'i', 0)
+SIG(GetFileInformationByHandle, "hp", 'i', 0)
+SIG(GetFileInformationByHandleEx, "hipi", 'i', 0)
+SIG(GetFileSecurityA, "pipip", 'i', 0)
+SIG(GetFileSecurityW, "pipip", 'i', 0)
+SIG(GetFileSize, "hp", 'i', 0)
+SIG(GetFileSizeEx, "hp", 'i', 0)
+SIG(GetFileTime, "hppp", 'i', 0)
+SIG(GetFileType, "h", 'i', 0)
+SIG(GetFileVersionInfoA, "piip", 'i', 0)
+SIG(GetFileVersionInfoSizeA, "pp", 'i', 0)
+SIG(GetFileVersionInfoSizeW, "pp", 'i', 0)
+SIG(GetFileVersionInfoW, "piip", 'i', 0)
+SIG(GetFinalPathNameByHandleA, "hpii", 'i', 0)
+SIG(GetFinalPathNameByHandleW, "hpii", 'i', 0)
+SIG(GetFocus, "", 'i', 0)
+SIG(GetForegroundWindow, "", 'i', 0)
+SIG(GetFullPathNameA, "pipP", 'i', 0)
+SIG(GetFullPathNameW, "pipP", 'i', 0)
+SIG(GetHandleInformation, "hp", 'i', 0)
+SIG(GetHostNameW, "ps", 'i', 0)
+SIG(GetKeyState, "s", 'i', 0)
+SIG(GetKeyboardLayout, "i", 'i', 0)
+SIG(GetKeyboardState, "p", 'i', 0)
+SIG(GetLargePageMinimum, "", 'i', 0)
+SIG(GetLastError, "", 'i', 0)
+SIG(GetLayout, "h", 'i', 0)
+SIG(GetLengthSid, "p", 'i', 0)
+SIG(GetLocalTime, "p", 'i', 0)
+SIG(GetLocaleInfoA, "iips", 'i', 0)
+SIG(GetLocaleInfoEx, "pips", 'i', 0)
+SIG(GetLocaleInfoW, "iips", 'i', 0)
+SIG(GetLogicalDriveStringsA, "ip", 'i', 0)
+SIG(GetLogicalDriveStringsW, "ip", 'i', 0)
+SIG(GetLogicalDrives, "", 'i', 0)
+SIG(GetLongPathNameA, "ppi", 'i', 0)
+SIG(GetLongPathNameW, "ppi", 'i', 0)
+SIG(GetMenu, "h", 'i', 0)
+SIG(GetMenuItemCount, "h", 'i', 0)
+SIG(GetMenuItemID, "hs", 'i', 0)
+SIG(GetMenuState, "hii", 'i', 0)
+SIG(GetMenuStringW, "hipsi", 'i', 0)
+SIG(GetMessageA, "Ghii", 'i', 0)
+SIG(GetMessageExtraInfo, "", 'i', 0)
+SIG(GetMessagePos, "", 'i', 0)
+SIG(GetMessageTime, "", 'i', 0)
+SIG(GetMessageW, "Ghii", 'i', 0)
+SIG(GetModuleFileNameA, "hpi", 'i', 0)
+SIG(GetModuleFileNameW, "hpi", 'i', 0)
+SIG(GetModuleHandleA, "p", 'i', 0)
+SIG(GetModuleHandleExA, "ipH", 'i', 0)
+SIG(GetModuleHandleExW, "ipH", 'i', 0)
+SIG(GetModuleHandleW, "p", 'i', 0)
+SIG(GetMonitorInfoA, "hp", 'i', 0)
+SIG(GetMonitorInfoW, "hp", 'i', 0)
+SIG(GetNamedPipeClientProcessId, "hp", 'i', 0)
+SIG(GetNamedPipeHandleStateA, "hpppppi", 'i', 0)
+SIG(GetNamedPipeHandleStateW, "hpppppi", 'i', 0)
+SIG(GetNamedPipeInfo, "hpppp", 'i', 0)
+SIG(GetNamedPipeServerProcessId, "hp", 'i', 0)
+SIG(GetNativeSystemInfo, "V", 'i', 0)
+SIG(GetNetworkParams, "pp", 'i', 0)
+SIG(GetNumberOfConsoleInputEvents, "hp", 'i', 0)
+SIG(GetOEMCP, "", 'i', 0)
+SIG(GetObjectA, "hsp", 'i', 0)
+SIG(GetObjectW, "hsp", 'i', 0)
+SIG(GetOpenFileNameA, "p", 'i', 0)
+SIG(GetOpenFileNameW, "p", 'i', 0)
+SIG(GetOverlappedResult, "hopi", 'i', 0)
+SIG(GetOverlappedResultEx, "hopii", 'i', 0)
+SIG(GetParent, "h", 'i', 0)
+SIG(GetPixel, "hss", 'i', 0)
+SIG(GetPriorityClass, "h", 'i', 0)
+SIG(GetPrivateProfileStringA, "ppppip", 'i', 0)
+SIG(GetPrivateProfileStringW, "ppppip", 'i', 0)
+SIG(GetProcAddress, "hp", 'i', 0)
+SIG(GetProcessAffinityMask, "hHH", 'i', 0)
+SIG(GetProcessHeap, "", 'i', 0)
+SIG(GetProcessId, "h", 'i', 0)
+SIG(GetProcessMemoryInfo, "hpi", 'i', 0)
+SIG(GetProcessTimes, "hpppp", 'i', 0)
+SIG(GetProductInfo, "iiiip", 'i', 0)
+SIG(GetQueueStatus, "i", 'i', 0)
+SIG(GetQueuedCompletionStatus, "hpHoi", 'i', 0)
+SIG(GetQueuedCompletionStatusEx, "hpipii", 'i', 0)
+SIG(GetROP2, "h", 'i', 0)
+SIG(GetSaveFileNameA, "p", 'i', 0)
+SIG(GetSaveFileNameW, "p", 'i', 0)
+SIG(GetScrollInfo, "hsp", 'i', 0)
+SIG(GetSecurityDescriptorControl, "ppp", 'i', 0)
+SIG(GetSecurityDescriptorDacl, "ppPp", 'i', 0)
+SIG(GetSecurityDescriptorGroup, "pPp", 'i', 0)
+SIG(GetSecurityDescriptorLength, "p", 'i', 0)
+SIG(GetSecurityDescriptorOwner, "pPp", 'i', 0)
+SIG(GetSecurityInfo, "hiiPPPPP", 'i', 0)
+SIG(GetShortPathNameA, "ppi", 'i', 0)
+SIG(GetShortPathNameW, "ppi", 'i', 0)
+SIG(GetSidIdentifierAuthority, "p", 'i', 0)
+SIG(GetSidLengthRequired, "i", 'i', 0)
+SIG(GetSidSubAuthority, "pi", 'i', 0)
+SIG(GetSidSubAuthorityCount, "p", 'i', 0)
+SIG(GetStartupInfoA, "T", 'i', 0)
+SIG(GetStartupInfoW, "T", 'i', 0)
+SIG(GetStdHandle, "i", 'i', 0)
+SIG(GetStockObject, "s", 'i', 0)
+SIG(GetStringTypeA, "iipsp", 'i', 0)
+SIG(GetStringTypeExA, "iipsp", 'i', 0)
+SIG(GetStringTypeExW, "iipsp", 'i', 0)
+SIG(GetStringTypeW, "ipsp", 'i', 0)
+SIG(GetSubMenu, "hs", 'i', 0)
+SIG(GetSysColor, "s", 'i', 0)
+SIG(GetSysColorBrush, "s", 'i', 0)
+SIG(GetSystemDefaultLCID, "", 'i', 0)
+SIG(GetSystemDefaultLangID, "", 'i', 0)
+SIG(GetSystemDefaultUILanguage, "", 'i', 0)
+SIG(GetSystemDirectoryA, "pi", 'i', 0)
+SIG(GetSystemDirectoryW, "pi", 'i', 0)
+SIG(GetSystemInfo, "V", 'i', 0)
+SIG(GetSystemMenu, "hi", 'i', 0)
+SIG(GetSystemMetrics, "s", 'i', 0)
+SIG(GetSystemMetricsForDpi, "si", 'i', 0)
+SIG(GetSystemTime, "p", 'i', 0)
+SIG(GetSystemTimeAdjustment, "ppp", 'i', 0)
+SIG(GetSystemTimeAsFileTime, "p", 'i', 0)
+SIG(GetSystemTimePreciseAsFileTime, "p", 'i', 0)
+SIG(GetSystemWindowsDirectoryW, "pi", 'i', 0)
+SIG(GetSystemWow64DirectoryA, "pi", 'i', 0)
+SIG(GetSystemWow64DirectoryW, "pi", 'i', 0)
+SIG(GetTempFileNameA, "ppip", 'i', 0)
+SIG(GetTempFileNameW, "ppip", 'i', 0)
+SIG(GetTempPath2W, "ip", 'i', 0)
+SIG(GetTempPathA, "ip", 'i', 0)
+SIG(GetTempPathW, "ip", 'i', 0)
+SIG(GetTextAlign, "h", 'i', 0)
+SIG(GetTextColor, "h", 'i', 0)
+SIG(GetTextExtentPoint32A, "hpsp", 'i', 0)
+SIG(GetTextExtentPoint32W, "hpsp", 'i', 0)
+SIG(GetTextExtentPointW, "hpsp", 'i', 0)
+SIG(GetTextMetricsA, "hp", 'i', 0)
+SIG(GetTextMetricsW, "hp", 'i', 0)
+SIG(GetThemeColor, "hsssp", 'i', 0)
+SIG(GetThreadContext, "hp", 'i', 0)
+SIG(GetThreadId, "h", 'i', 0)
+SIG(GetThreadLocale, "", 'i', 0)
+SIG(GetThreadPriority, "h", 'i', 0)
+SIG(GetThreadTimes, "hpppp", 'i', 0)
+SIG(GetTickCount, "", 'i', 0)
+SIG(GetTickCount64, "", 'q', 0)
+SIG(GetTimeFormatA, "iippps", 'i', 0)
+SIG(GetTimeFormatW, "iippps", 'i', 0)
+SIG(GetTimeZoneInformation, "p", 'i', 0)
+SIG(GetTokenInformation, "hipip", 'i', 0)
+SIG(GetUpdateRect, "hpi", 'i', 0)
+SIG(GetUpdateRgn, "hhi", 'i', 0)
+SIG(GetUserDefaultLCID, "", 'i', 0)
+SIG(GetUserDefaultLangID, "", 'i', 0)
+SIG(GetUserDefaultLocaleName, "ps", 'i', 0)
+SIG(GetUserDefaultUILanguage, "", 'i', 0)
+SIG(GetUserNameA, "pp", 'i', 0)
+SIG(GetUserNameExA, "ipp", 'i', 0)
+SIG(GetUserNameExW, "ipp", 'i', 0)
+SIG(GetUserNameW, "pp", 'i', 0)
+SIG(GetUserProfileDirectoryW, "hpp", 'i', 0)
+SIG(GetVersion, "", 'i', 0)
+SIG(GetVersionExA, "p", 'i', 0)
+SIG(GetVersionExW, "p", 'i', 0)
+SIG(GetVolumeInformationA, "ppippppi", 'i', 0)
+SIG(GetVolumeInformationByHandleW, "hpippppi", 'i', 0)
+SIG(GetVolumeInformationW, "ppippppi", 'i', 0)
+SIG(GetVolumeNameForVolumeMountPointA, "ppi", 'i', 0)
+SIG(GetVolumeNameForVolumeMountPointW, "ppi", 'i', 0)
+SIG(GetVolumePathNameA, "ppi", 'i', 0)
+SIG(GetVolumePathNameW, "ppi", 'i', 0)
+SIG(GetVolumePathNamesForVolumeNameA, "ppip", 'i', 0)
+SIG(GetVolumePathNamesForVolumeNameW, "ppip", 'i', 0)
+SIG(GetWindow, "hi", 'i', 0)
+SIG(GetWindowDC, "h", 'i', 0)
+SIG(GetWindowLongA, "hs", 'i', 0)
+SIG(GetWindowLongPtrA, "hs", 's', 0)
+SIG(GetWindowLongPtrW, "hs", 's', 0)
+SIG(GetWindowLongW, "hs", 'i', 0)
+SIG(GetWindowPlacement, "hp", 'i', 0)
+SIG(GetWindowRect, "hp", 'i', 0)
+SIG(GetWindowSubclass, "hciH", 'i', 0)
+SIG(GetWindowTextA, "hps", 'i', 0)
+SIG(GetWindowTextLengthA, "h", 'i', 0)
+SIG(GetWindowTextLengthW, "h", 'i', 0)
+SIG(GetWindowTextW, "hps", 'i', 0)
+SIG(GetWindowThreadProcessId, "hp", 'i', 0)
+SIG(GetWindowsDirectoryA, "pi", 'i', 0)
+SIG(GetWindowsDirectoryW, "pi", 'i', 0)
+SIG(GlobalAlloc, "ii", 'i', 0)
+SIG(GlobalFree, "p", 'i', 0)
+SIG(GlobalHandle, "p", 'i', 0)
+SIG(GlobalLock, "p", 'p', 0)
+SIG(GlobalMemoryStatus, "p", 'i', 0)
+SIG(GlobalMemoryStatusEx, "p", 'i', 0)
+SIG(GlobalReAlloc, "pii", 'i', 0)
+SIG(GlobalSize, "p", 'i', 0)
+SIG(GlobalUnlock, "p", 'i', 0)
+SIG(HeapAlloc, "hii", 'p', 0)
+SIG(HeapCompact, "hi", 'i', 0)
+SIG(HeapCreate, "iii", 'i', 0)
+SIG(HeapDestroy, "h", 'i', 0)
+SIG(HeapFree, "hip", 'i', 0)
+SIG(HeapLock, "h", 'i', 0)
+SIG(HeapReAlloc, "hipi", 'p', 0)
+SIG(HeapSetInformation, "hipi", 'i', 0)
+SIG(HeapSize, "hip", 'i', 0)
+SIG(HeapUnlock, "h", 'i', 0)
+SIG(HeapValidate, "hip", 'i', 0)
+SIG(HideCaret, "h", 'i', 0)
+SIG(IIDFromString, "pp", 'i', 0)
+SIG(IdnToAscii, "ipsps", 'i', 0)
+SIG(IdnToUnicode, "ipsps", 'i', 0)
+SIG(ImageDirectoryEntryToData, "piip", 'p', 0)
+SIG(InetNtopW, "sppi", 'p', 0)
+SIG(InetPtonW, "spp", 'i', 0)
+SIG(InflateRect, "pss", 'i', 0)
+SIG(InitCommonControls, "", 'i', 0)
+SIG(InitCommonControlsEx, "p", 'i', 0)
+SIG(InitOnceBeginInitialize, "pipP", 'i', 0)
+SIG(InitOnceComplete, "pip", 'i', 0)
+SIG(InitOnceExecuteOnce, "pcpP", 'i', 0)
+SIG(InitOnceInitialize, "p", 'i', 0)
+SIG(InitializeConditionVariable, "p", 'i', 0)
+SIG(InitializeCriticalSection, "C", 'i', 0)
+SIG(InitializeCriticalSectionAndSpinCount, "Ci", 'i', 0)
+SIG(InitializeCriticalSectionEx, "Cii", 'i', 0)
+SIG(InitializeProcThreadAttributeList, "piiH", 'i', 0)
+SIG(InitializeSListHead, "p", 'i', 0)
+SIG(InitializeSRWLock, "p", 'i', 0)
+SIG(InitializeSecurityContextA, "pppiiipipppp", 'i', 0)
+SIG(InitializeSecurityContextW, "pppiiipipppp", 'i', 0)
+SIG(InitializeSecurityDescriptor, "pi", 'i', 0)
+SIG(InitializeSid, "ppi", 'i', 0)
+SIG(InsertMenuW, "hiiip", 'i', 0)
+SIG(InterlockedCompareExchange, "pss", 's', 0)
+SIG(InterlockedDecrement, "p", 's', 0)
+SIG(InterlockedExchange, "ps", 's', 0)
+SIG(InterlockedExchangeAdd, "ps", 's', 0)
+SIG(InterlockedFlushSList, "p", 'i', 0)
+SIG(InterlockedIncrement, "p", 's', 0)
+SIG(InterlockedPopEntrySList, "p", 'i', 0)
+SIG(InterlockedPushEntrySList, "pp", 'i', 0)
+SIG(IntersectClipRect, "hssss", 'i', 0)
+SIG(IntersectRect, "ppp", 'i', 0)
+SIG(InvalidateRect, "hpi", 'i', 0)
+SIG(InvalidateRgn, "hhi", 'i', 0)
+SIG(InvertRect, "hp", 'i', 0)
+SIG(IsBadReadPtr, "pi", 'i', 0)
+SIG(IsBadWritePtr, "pi", 'i', 0)
+SIG(IsClipboardFormatAvailable, "i", 'i', 0)
+SIG(IsDBCSLeadByte, "i", 'i', 0)
+SIG(IsDBCSLeadByteEx, "ii", 'i', 0)
+SIG(IsDebuggerPresent, "", 'i', 0)
+SIG(IsDialogMessageA, "hG", 'i', 0)
+SIG(IsDialogMessageW, "hG", 'i', 0)
+SIG(IsIconic, "h", 'i', 0)
+SIG(IsProcessDPIAware, "", 'i', 0)
+SIG(IsProcessInJob, "hhp", 'i', 0)
+SIG(IsProcessorFeaturePresent, "i", 'i', 0)
+SIG(IsRectEmpty, "p", 'i', 0)
+SIG(IsThemeActive, "", 'i', 0)
+SIG(IsThreadAFiber, "", 'i', 0)
+SIG(IsUserAnAdmin, "", 'i', 0)
+SIG(IsValidCodePage, "i", 'i', 0)
+SIG(IsValidLocale, "ii", 'i', 0)
+SIG(IsValidSecurityDescriptor, "p", 'i', 0)
+SIG(IsValidSid, "p", 'i', 0)
+SIG(IsWindow, "h", 'i', 0)
+SIG(IsWindowEnabled, "h", 'i', 0)
+SIG(IsWindowVisible, "h", 'i', 0)
+SIG(IsWow64Process, "hp", 'i', 0)
+SIG(IsZoomed, "h", 'i', 0)
+SIG(K32GetProcessMemoryInfo, "hpi", 'i', 0)
+SIG(KillTimer, "hi", 'i', 0)
+SIG(LCMapStringA, "iipsps", 'i', 0)
+SIG(LCMapStringEx, "pipspspps", 'i', 0)
+SIG(LCMapStringW, "iipsps", 'i', 0)
+SIG(LeaveCriticalSection, "C", 'i', 0)
+SIG(LineTo, "hss", 'i', 0)
+SIG(LoadAcceleratorsW, "hp", 'i', 0)
+SIG(LoadBitmapA, "hp", 'i', 0)
+SIG(LoadBitmapW, "hp", 'i', 0)
+SIG(LoadCursorA, "hp", 'i', 0)
+SIG(LoadCursorW, "hp", 'i', 0)
+SIG(LoadIconA, "hp", 'i', 0)
+SIG(LoadIconW, "hp", 'i', 0)
+SIG(LoadImageA, "hpissi", 'i', 0)
+SIG(LoadImageW, "hpissi", 'i', 0)
+SIG(LoadLibraryA, "p", 'i', 0)
+SIG(LoadLibraryExA, "phi", 'i', 0)
+SIG(LoadLibraryExW, "phi", 'i', 0)
+SIG(LoadLibraryW, "p", 'i', 0)
+SIG(LoadMenuA, "hp", 'i', 0)
+SIG(LoadMenuW, "hp", 'i', 0)
+SIG(LoadResource, "hh", 'i', 0)
+SIG(LoadStringA, "hips", 'i', 0)
+SIG(LoadStringW, "hips", 'i', 0)
+SIG(LocalAlloc, "ii", 'i', 0)
+SIG(LocalFileTimeToFileTime, "pp", 'i', 0)
+SIG(LocalFree, "p", 'i', 0)
+SIG(LocalLock, "p", 'p', 0)
+SIG(LocalReAlloc, "pii", 'i', 0)
+SIG(LocalSize, "p", 'i', 0)
+SIG(LocalUnlock, "p", 'i', 0)
+SIG(LockFile, "hiiii", 'i', 0)
+SIG(LockFileEx, "hiiiio", 'i', 0)
+SIG(LockResource, "p", 'p', 0)
+SIG(LookupAccountSidA, "ppppppp", 'i', 0)
+SIG(LookupAccountSidW, "ppppppp", 'i', 0)
+SIG(LookupPrivilegeValueA, "ppp", 'i', 0)
+SIG(LookupPrivilegeValueW, "ppp", 'i', 0)
+SIG(MapViewOfFile, "hiiii", 'p', 0)
+SIG(MapVirtualKeyW, "ii", 'i', 0)
+SIG(MapWindowPoints, "hhpi", 'i', 0)
+SIG(MessageBeep, "i", 'i', 0)
+SIG(MessageBoxA, "hppi", 'i', 0)
+SIG(MessageBoxExW, "hppii", 'i', 0)
+SIG(MessageBoxW, "hppi", 'i', 0)
+SIG(ModifyMenuW, "hiiip", 'i', 0)
+SIG(MonitorFromPoint, "qi", 'i', 0)
+SIG(MonitorFromRect, "pi", 'i', 0)
+SIG(MonitorFromWindow, "hi", 'i', 0)
+SIG(MoveFileA, "pp", 'i', 0)
+SIG(MoveFileExA, "ppi", 'i', 0)
+SIG(MoveFileExW, "ppi", 'i', 0)
+SIG(MoveFileW, "pp", 'i', 0)
+SIG(MoveFileWithProgressA, "ppcpi", 'i', 0)
+SIG(MoveFileWithProgressW, "ppcpi", 'i', 0)
+SIG(MoveToEx, "hssp", 'i', 0)
+SIG(MoveWindow, "hssssi", 'i', 0)
+SIG(MsgWaitForMultipleObjects, "iAiii", 'i', 0)
+SIG(MsgWaitForMultipleObjectsEx, "iAiii", 'i', 0)
+SIG(MulDiv, "sss", 'i', 0)
+SIG(MultiByteToWideChar, "iipsps", 'i', 0)
+SIG(NtCreateFile, "HiOIpiiiipi", 'i', 0)
+SIG(NtCreateJobObject, "HiO", 'i', 0)
+SIG(NtOpenFile, "HiOIii", 'i', 0)
+SIG(NtQueryInformationFile, "hIpii", 'i', 0)
+SIG(NtQueryVolumeInformationFile, "hIpii", 'i', 0)
+SIG(NtReadFile, "hhcpIpipp", 'i', 0)
+SIG(NtSetInformationFile, "hIpii", 'i', 0)
+SIG(NtWaitForSingleObject, "hip", 'i', 0)
+SIG(NtWriteFile, "hhcpIpipp", 'i', 0)
+SIG(OffsetRect, "pss", 'i', 0)
+SIG(OffsetViewportOrgEx, "hssp", 'i', 0)
+SIG(OleInitialize, "p", 'i', 0)
+SIG(OleUninitialize, "", 'i', 0)
+SIG(OpenClipboard, "h", 'i', 0)
+SIG(OpenEventA, "iip", 'i', 0)
+SIG(OpenEventW, "iip", 'i', 0)
+SIG(OpenFileMappingA, "iip", 'i', 0)
+SIG(OpenFileMappingW, "iip", 'i', 0)
+SIG(OpenMutexA, "iip", 'i', 0)
+SIG(OpenMutexW, "iip", 'i', 0)
+SIG(OpenProcess, "iii", 'i', 0)
+SIG(OpenProcessToken, "hiH", 'i', 0)
+SIG(OpenSemaphoreA, "iip", 'i', 0)
+SIG(OpenSemaphoreW, "iip", 'i', 0)
+SIG(OpenThemeData, "hp", 'i', 0)
+SIG(OpenThread, "iii", 'i', 0)
+SIG(OpenThreadToken, "hiiH", 'i', 0)
+SIG(OutputDebugStringA, "p", 'i', 0)
+SIG(OutputDebugStringW, "p", 'i', 0)
+SIG(PFXImportCertStore, "ppi", 'i', 0)
+SIG(PatBlt, "hssssi", 'i', 0)
+SIG(PathAppendW, "pp", 'i', 0)
+SIG(PathCanonicalizeW, "pp", 'i', 0)
+SIG(PathCombineW, "ppp", 'p', 0)
+SIG(PathFileExistsA, "p", 'i', 0)
+SIG(PathFileExistsW, "p", 'i', 0)
+SIG(PathFindExtensionW, "p", 'p', 0)
+SIG(PathFindFileNameW, "p", 'p', 0)
+SIG(PathGetDriveNumberW, "p", 'i', 0)
+SIG(PathIsDirectoryW, "p", 'i', 0)
+SIG(PathIsNetworkPathW, "p", 'i', 0)
+SIG(PathIsRelativeW, "p", 'i', 0)
+SIG(PathIsRootW, "p", 'i', 0)
+SIG(PathIsUNCW, "p", 'i', 0)
+SIG(PathQuoteSpacesW, "p", 'i', 0)
+SIG(PathRemoveExtensionW, "p", 'i', 0)
+SIG(PathRemoveFileSpecW, "p", 'i', 0)
+SIG(PathStripPathW, "p", 'i', 0)
+SIG(PathStripToRootW, "p", 'i', 0)
+SIG(PathUnquoteSpacesW, "p", 'i', 0)
+SIG(PeekMessageA, "Ghiii", 'i', 0)
+SIG(PeekMessageW, "Ghiii", 'i', 0)
+SIG(PeekNamedPipe, "hpippp", 'i', 0)
+SIG(Polygon, "hps", 'i', 0)
+SIG(Polyline, "hps", 'i', 0)
+SIG(PostMessageA, "hiis", 'i', 0)
+SIG(PostMessageW, "hiis", 'i', 0)
+SIG(PostQueuedCompletionStatus, "hiio", 'i', 0)
+SIG(PostQuitMessage, "s", 'i', 0)
+SIG(PostThreadMessageW, "iiis", 'i', 0)
+SIG(Process32First, "hp", 'i', 0)
+SIG(Process32FirstW, "hp", 'i', 0)
+SIG(Process32Next, "hp", 'i', 0)
+SIG(Process32NextW, "hp", 'i', 0)
+SIG(ProcessIdToSessionId, "ip", 'i', 0)
+SIG(ProcessPrng, "pi", 'i', 0)
+SIG(PtInRect, "pq", 'i', 0)
+SIG(PulseEvent, "h", 'i', 0)
+SIG(QueryContextAttributesA, "pip", 'i', 0)
+SIG(QueryContextAttributesW, "pip", 'i', 0)
+SIG(QueryDepthSList, "p", 'i', 0)
+SIG(QueryDosDeviceA, "ppi", 'i', 0)
+SIG(QueryDosDeviceW, "ppi", 'i', 0)
+SIG(QueryFullProcessImageNameW, "hipp", 'i', 0)
+SIG(QueryInformationJobObject, "hipip", 'i', 0)
+SIG(QueryPerformanceCounter, "p", 'i', 0)
+SIG(QueryPerformanceFrequency, "p", 'i', 0)
+SIG(QuerySecurityPackageInfoA, "pp", 'i', 0)
+SIG(QuerySecurityPackageInfoW, "pp", 'i', 0)
+SIG(QueueUserAPC, "chi", 'i', 0)
+SIG(RaiseException, "iiiH", 'i', 0)
+SIG(RaiseFailFastException, "ppi", 'i', 0)
+SIG(ReadConsoleA, "hpipp", 'i', 0)
+SIG(ReadConsoleInputW, "hpip", 'i', 0)
+SIG(ReadConsoleW, "hpipp", 'i', 0)
+SIG(ReadFile, "hpipo", 'i', 0)
+SIG(RealizePalette, "h", 'i', 0)
+SIG(Rectangle, "hssss", 'i', 0)
+SIG(RedrawWindow, "hphi", 'i', 0)
+SIG(RegCloseKey, "h", 'i', 0)
+SIG(RegCreateKeyA, "hpp", 'i', 0)
+SIG(RegCreateKeyExA, "hpipiiSpp", 'i', 0)
+SIG(RegCreateKeyExW, "hpipiiSpp", 'i', 0)
+SIG(RegCreateKeyW, "hpp", 'i', 0)
+SIG(RegDeleteKeyA, "hp", 'i', 0)
+SIG(RegDeleteKeyExA, "hpii", 'i', 0)
+SIG(RegDeleteKeyExW, "hpii", 'i', 0)
+SIG(RegDeleteKeyW, "hp", 'i', 0)
+SIG(RegDeleteTreeA, "hp", 'i', 0)
+SIG(RegDeleteTreeW, "hp", 'i', 0)
+SIG(RegDeleteValueA, "hp", 'i', 0)
+SIG(RegDeleteValueW, "hp", 'i', 0)
+SIG(RegEnumKeyA, "hipi", 'i', 0)
+SIG(RegEnumKeyExA, "hipppppp", 'i', 0)
+SIG(RegEnumKeyExW, "hipppppp", 'i', 0)
+SIG(RegEnumKeyW, "hipi", 'i', 0)
+SIG(RegEnumValueA, "hipppppp", 'i', 0)
+SIG(RegEnumValueW, "hipppppp", 'i', 0)
+SIG(RegFlushKey, "h", 'i', 0)
+SIG(RegGetValueA, "hppippp", 'i', 0)
+SIG(RegGetValueW, "hppippp", 'i', 0)
+SIG(RegNotifyChangeKeyValue, "hiihi", 'i', 0)
+SIG(RegOpenKeyA, "hpp", 'i', 0)
+SIG(RegOpenKeyExA, "hpiip", 'i', 0)
+SIG(RegOpenKeyExW, "hpiip", 'i', 0)
+SIG(RegOpenKeyW, "hpp", 'i', 0)
+SIG(RegQueryInfoKeyA, "hppppppppppp", 'i', 0)
+SIG(RegQueryInfoKeyW, "hppppppppppp", 'i', 0)
+SIG(RegQueryValueExA, "hppppp", 'i', 0)
+SIG(RegQueryValueExW, "hppppp", 'i', 0)
+SIG(RegSetKeyValueA, "hppipi", 'i', 0)
+SIG(RegSetKeyValueW, "hppipi", 'i', 0)
+SIG(RegSetValueExA, "hpiipi", 'i', 0)
+SIG(RegSetValueExW, "hpiipi", 'i', 0)
+SIG(RegisterClassA, "p", 'i', 0)
+SIG(RegisterClassExA, "p", 'i', 0)
+SIG(RegisterClassExW, "p", 'i', 0)
+SIG(RegisterClassW, "p", 'i', 0)
+SIG(RegisterClipboardFormatA, "p", 'i', 0)
+SIG(RegisterClipboardFormatW, "p", 'i', 0)
+SIG(RegisterDragDrop, "hp", 'i', 0)
+SIG(RegisterHotKey, "hsii", 'i', 0)
+SIG(RegisterWindowMessageA, "p", 'i', 0)
+SIG(RegisterWindowMessageW, "p", 'i', 0)
+SIG(ReleaseCapture, "", 'i', 0)
+SIG(ReleaseDC, "hh", 'i', 0)
+SIG(ReleaseMutex, "h", 'i', 0)
+SIG(ReleaseSRWLockExclusive, "p", 'i', 0)
+SIG(ReleaseSRWLockShared, "p", 'i', 0)
+SIG(ReleaseSemaphore, "hsp", 'i', 0)
+SIG(ReleaseStgMedium, "p", 'i', 0)
+SIG(RemoveClipboardFormatListener, "h", 'i', 0)
+SIG(RemoveDirectoryA, "p", 'i', 0)
+SIG(RemoveDirectoryW, "p", 'i', 0)
+SIG(RemoveFontResourceW, "p", 'i', 0)
+SIG(RemoveMenu, "hii", 'i', 0)
+SIG(RemoveVectoredContinueHandler, "p", 'i', 0)
+SIG(RemoveVectoredExceptionHandler, "p", 'i', 0)
+SIG(RemoveWindowSubclass, "hci", 'i', 0)
+SIG(ReplaceFileA, "pppipp", 'i', 0)
+SIG(ReplaceFileW, "pppipp", 'i', 0)
+SIG(ResetEvent, "h", 'i', 0)
+SIG(RestoreDC, "hs", 'i', 0)
+SIG(ResumeThread, "h", 'i', 0)
+SIG(RevokeDragDrop, "h", 'i', 0)
+SIG(RoundRect, "hssssss", 'i', 0)
+SIG(RtlAddFunctionTable, "piq", 'i', 0)
+SIG(RtlCaptureContext, "p", 'i', 0)
+SIG(RtlCaptureStackBackTrace, "iipp", 'i', 0)
+SIG(RtlCompareMemory, "ppi", 'i', 0)
+SIG(RtlCopyMemory, "ppi", 'i', 0)
+SIG(RtlDeleteCriticalSection, "C", 'i', 0)
+SIG(RtlDeleteFunctionTable, "p", 'i', 0)
+SIG(RtlEnterCriticalSection, "C", 'i', 0)
+SIG(RtlExitUserProcess, "i", 'i', 0)
+SIG(RtlGetCurrentPeb, "", 'p', 0)
+SIG(RtlGetLastWin32Error, "", 'i', 0)
+SIG(RtlGetNtVersionNumbers, "ppp", 'i', 0)
+SIG(RtlGetVersion, "p", 'i', 0)
+SIG(RtlInitializeCriticalSection, "C", 'i', 0)
+SIG(RtlIsDosDeviceName_U, "p", 'i', 0)
+SIG(RtlLeaveCriticalSection, "C", 'i', 0)
+SIG(RtlLookupFunctionEntry, "ipp", 'p', 0)
+SIG(RtlMoveMemory, "ppi", 'i', 0)
+SIG(RtlNtStatusToDosError, "s", 'i', 0)
+SIG(RtlNtStatusToDosErrorNoTeb, "i", 'i', 0)
+SIG(RtlPcToFileHeader, "pP", 'p', 0)
+SIG(RtlQueryPerformanceCounter, "p", 'i', 0)
+SIG(RtlRestoreContext, "pp", 'i', 1)
+SIG(RtlSetLastWin32Error, "i", 'i', 0)
+SIG(RtlUnwind, "pppp", 'i', 0)
+SIG(RtlUnwindEx, "pppppp", 'i', 0)
+SIG(RtlVirtualUnwind, "iipppppp", 'p', 0)
+SIG(RtlZeroMemory, "pi", 'i', 0)
+SIG(SHAppBarMessage, "ip", 'i', 0)
+SIG(SHCloneSpecialIDList, "hsi", 'i', 0)
+SIG(SHCreateItemFromParsingName, "pppP", 'i', 0)
+SIG(SHCreateMemStream, "pi", 'p', 0)
+SIG(SHGetFileInfoA, "pipii", 'i', 0)
+SIG(SHGetFileInfoW, "pipii", 'i', 0)
+SIG(SHGetFolderPathA, "hship", 'i', 0)
+SIG(SHGetFolderPathW, "hship", 'i', 0)
+SIG(SHGetKnownFolderPath, "pihp", 'i', 0)
+SIG(SHGetPathFromIDListA, "pp", 'i', 0)
+SIG(SHGetPathFromIDListW, "pp", 'i', 0)
+SIG(SHGetSpecialFolderPathA, "hpsi", 'i', 0)
+SIG(SHGetSpecialFolderPathW, "hpsi", 'i', 0)
+SIG(SaveDC, "h", 'i', 0)
+SIG(ScreenToClient, "hp", 'i', 0)
+SIG(ScrollWindowEx, "hsspphpi", 'i', 0)
+SIG(SearchPathA, "pppipP", 'i', 0)
+SIG(SearchPathW, "pppipP", 'i', 0)
+SIG(SelectClipRgn, "hh", 'i', 0)
+SIG(SelectObject, "hh", 'i', 0)
+SIG(SelectPalette, "hhi", 'i', 0)
+SIG(SendDlgItemMessageW, "hsiis", 'i', 0)
+SIG(SendMessageA, "hiis", 'i', 0)
+SIG(SendMessageTimeoutW, "hiisiiH", 'i', 0)
+SIG(SendMessageW, "hiis", 'i', 0)
+SIG(SendNotifyMessageW, "hiis", 'i', 0)
+SIG(SetActiveWindow, "h", 'i', 0)
+SIG(SetArcDirection, "hs", 'i', 0)
+SIG(SetBkColor, "hi", 'i', 0)
+SIG(SetBkMode, "hs", 'i', 0)
+SIG(SetBrushOrgEx, "hssp", 'i', 0)
+SIG(SetCapture, "h", 'i', 0)
+SIG(SetCaretPos, "ss", 'i', 0)
+SIG(SetClassLongA, "hss", 'i', 0)
+SIG(SetClassLongPtrW, "hsi", 'i', 0)
+SIG(SetClassLongW, "hss", 'i', 0)
+SIG(SetClipboardData, "ih", 'i', 0)
+SIG(SetConsoleCP, "i", 'i', 0)
+SIG(SetConsoleCtrlHandler, "ci", 'i', 0)
+SIG(SetConsoleCursorPosition, "hi", 'i', 0)
+SIG(SetConsoleMode, "hi", 'i', 0)
+SIG(SetConsoleOutputCP, "i", 'i', 0)
+SIG(SetConsoleTextAttribute, "hi", 'i', 0)
+SIG(SetConsoleTitleA, "p", 'i', 0)
+SIG(SetConsoleTitleW, "p", 'i', 0)
+SIG(SetCriticalSectionSpinCount, "Ci", 'i', 0)
+SIG(SetCurrentDirectoryA, "p", 'i', 0)
+SIG(SetCurrentDirectoryW, "p", 'i', 0)
+SIG(SetCurrentProcessExplicitAppUserModelID, "p", 'i', 0)
+SIG(SetCursor, "h", 'i', 0)
+SIG(SetCursorPos, "ss", 'i', 0)
+SIG(SetDIBitsToDevice, "hssiissiippi", 'i', 0)
+SIG(SetDefaultDllDirectories, "i", 'i', 0)
+SIG(SetDlgItemTextA, "hsp", 'i', 0)
+SIG(SetDlgItemTextW, "hsp", 'i', 0)
+SIG(SetDllDirectoryA, "p", 'i', 0)
+SIG(SetDllDirectoryW, "p", 'i', 0)
+SIG(SetEndOfFile, "h", 'i', 0)
+SIG(SetEnvironmentVariableA, "pp", 'i', 0)
+SIG(SetEnvironmentVariableW, "pp", 'i', 0)
+SIG(SetErrorMode, "i", 'i', 0)
+SIG(SetEvent, "h", 'i', 0)
+SIG(SetFileApisToANSI, "", 'i', 0)
+SIG(SetFileApisToOEM, "", 'i', 0)
+SIG(SetFileAttributesA, "pi", 'i', 0)
+SIG(SetFileAttributesW, "pi", 'i', 0)
+SIG(SetFileCompletionNotificationModes, "hi", 'i', 0)
+SIG(SetFileInformationByHandle, "hipi", 'i', 0)
+SIG(SetFilePointer, "hspi", 'i', 0)
+SIG(SetFilePointerEx, "hqpi", 'i', 0)
+SIG(SetFileSecurityA, "pip", 'i', 0)
+SIG(SetFileSecurityW, "pip", 'i', 0)
+SIG(SetFileTime, "hppp", 'i', 0)
+SIG(SetFocus, "h", 'i', 0)
+SIG(SetForegroundWindow, "h", 'i', 0)
+SIG(SetGraphicsMode, "hs", 'i', 0)
+SIG(SetHandleCount, "i", 'i', 0)
+SIG(SetHandleInformation, "hii", 'i', 0)
+SIG(SetInformationJobObject, "hipi", 'i', 0)
+SIG(SetKeyboardState, "p", 'i', 0)
+SIG(SetLastError, "i", 'i', 0)
+SIG(SetLayeredWindowAttributes, "hiii", 'i', 0)
+SIG(SetLayout, "hi", 'i', 0)
+SIG(SetMapMode, "hs", 'i', 0)
+SIG(SetMenu, "hh", 'i', 0)
+SIG(SetNamedPipeHandleState, "hppp", 'i', 0)
+SIG(SetParent, "hh", 'i', 0)
+SIG(SetPixel, "hssi", 'i', 0)
+SIG(SetPixelV, "hssi", 'i', 0)
+SIG(SetPolyFillMode, "hs", 'i', 0)
+SIG(SetPriorityClass, "hi", 'i', 0)
+SIG(SetProcessAffinityMask, "hi", 'i', 0)
+SIG(SetProcessDPIAware, "", 'i', 0)
+SIG(SetProcessDpiAwareness, "i", 'i', 0)
+SIG(SetProcessDpiAwarenessContext, "i", 'i', 0)
+SIG(SetProcessPriorityBoost, "hi", 'i', 0)
+SIG(SetProcessShutdownParameters, "ii", 'i', 0)
+SIG(SetROP2, "hs", 'i', 0)
+SIG(SetRect, "pssss", 'i', 0)
+SIG(SetRectEmpty, "p", 'i', 0)
+SIG(SetScrollInfo, "hspi", 'i', 0)
+SIG(SetSecurityDescriptorDacl, "pipi", 'i', 0)
+SIG(SetSecurityDescriptorGroup, "ppi", 'i', 0)
+SIG(SetSecurityDescriptorOwner, "ppi", 'i', 0)
+SIG(SetStdHandle, "ih", 'i', 0)
+SIG(SetStretchBltMode, "hs", 'i', 0)
+SIG(SetSystemTime, "p", 'i', 0)
+SIG(SetTextAlign, "hi", 'i', 0)
+SIG(SetTextColor, "hi", 'i', 0)
+SIG(SetThreadAffinityMask, "hi", 'i', 0)
+SIG(SetThreadContext, "hp", 'i', 0)
+SIG(SetThreadDescription, "hp", 'i', 0)
+SIG(SetThreadDpiAwarenessContext, "i", 'i', 0)
+SIG(SetThreadErrorMode, "ip", 'i', 0)
+SIG(SetThreadExecutionState, "i", 'i', 0)
+SIG(SetThreadPriority, "hs", 'i', 0)
+SIG(SetThreadPriorityBoost, "hi", 'i', 0)
+SIG(SetThreadStackGuarantee, "p", 'i', 0)
+SIG(SetTimer, "hiic", 'i', 0)
+SIG(SetUnhandledExceptionFilter, "c", 'i', 0)
+SIG(SetViewportOrgEx, "hssp", 'i', 0)
+SIG(SetWaitableTimer, "hpsppi", 'i', 0)
+SIG(SetWindowLongA, "hss", 'i', 0)
+SIG(SetWindowLongPtrA, "hss", 's', 0)
+SIG(SetWindowLongPtrW, "hss", 's', 0)
+SIG(SetWindowLongW, "hss", 'i', 0)
+SIG(SetWindowPlacement, "hp", 'i', 0)
+SIG(SetWindowPos, "hhssssi", 'i', 0)
+SIG(SetWindowRgn, "hhi", 'i', 0)
+SIG(SetWindowSubclass, "hcii", 'i', 0)
+SIG(SetWindowTextA, "hp", 'i', 0)
+SIG(SetWindowTextW, "hp", 'i', 0)
+SIG(SetWindowTheme, "hpp", 'i', 0)
+SIG(ShellExecuteA, "hpppps", 'i', 0)
+SIG(ShellExecuteExA, "p", 'i', 0)
+SIG(ShellExecuteExW, "p", 'i', 0)
+SIG(ShellExecuteW, "hpppps", 'i', 0)
+SIG(Shell_NotifyIconA, "ip", 'i', 0)
+SIG(Shell_NotifyIconW, "ip", 'i', 0)
+SIG(ShowCaret, "h", 'i', 0)
+SIG(ShowCursor, "i", 'i', 0)
+SIG(ShowWindow, "hs", 'i', 0)
+SIG(ShowWindowAsync, "hs", 'i', 0)
+SIG(SizeofResource, "hh", 'i', 0)
+SIG(Sleep, "i", 'i', 0)
+SIG(SleepConditionVariableCS, "ppi", 'i', 0)
+SIG(SleepConditionVariableSRW, "ppii", 'i', 0)
+SIG(SleepEx, "ii", 'i', 0)
+SIG(StrCmpNIW, "pps", 'i', 0)
+SIG(StrCmpNW, "pps", 'i', 0)
+SIG(StrStrIW, "pp", 'p', 0)
+SIG(StretchBlt, "hsssshssssi", 'i', 0)
+SIG(StretchDIBits, "hssssssssppii", 'i', 0)
+SIG(StringFromGUID2, "pps", 'i', 0)
+SIG(SuspendThread, "h", 'i', 0)
+SIG(SwitchToThread, "", 'i', 0)
+SIG(SymCleanup, "h", 'i', 0)
+SIG(SymFromAddr, "hqpp", 'i', 0)
+SIG(SymGetOptions, "", 'i', 0)
+SIG(SymInitialize, "hpi", 'i', 0)
+SIG(SymInitializeW, "hpi", 'i', 0)
+SIG(SymSetOptions, "i", 'i', 0)
+SIG(SysAllocString, "p", 'p', 0)
+SIG(SysAllocStringByteLen, "pi", 'p', 0)
+SIG(SysAllocStringLen, "pi", 'p', 0)
+SIG(SysFreeString, "p", 'i', 0)
+SIG(SysStringByteLen, "p", 'i', 0)
+SIG(SysStringLen, "p", 'i', 0)
+SIG(SystemFunction036, "pi", 'i', 0)
+SIG(SystemParametersInfoA, "iipi", 'i', 0)
+SIG(SystemParametersInfoW, "iipi", 'i', 0)
+SIG(SystemTimeToFileTime, "pp", 'i', 0)
+SIG(SystemTimeToTzSpecificLocalTime, "ppp", 'i', 0)
+SIG(TerminateJobObject, "hi", 'i', 0)
+SIG(TerminateProcess, "hi", 'i', 0)
+SIG(TerminateThread, "hi", 'i', 0)
+SIG(TextOutA, "hssps", 'i', 0)
+SIG(TextOutW, "hssps", 'i', 0)
+SIG(TlsAlloc, "", 'i', 0)
+SIG(TlsFree, "i", 'i', 0)
+SIG(TlsGetValue, "i", 'p', 0)
+SIG(TlsSetValue, "ip", 'i', 0)
+SIG(TrackMouseEvent, "p", 'i', 0)
+SIG(TrackPopupMenu, "hissshp", 'i', 0)
+SIG(TrackPopupMenuEx, "hisshp", 'i', 0)
+SIG(TransactNamedPipe, "hpipipo", 'i', 0)
+SIG(TranslateAcceleratorA, "hhG", 'i', 0)
+SIG(TranslateAcceleratorW, "hhG", 'i', 0)
+SIG(TranslateMessage, "G", 'i', 0)
+SIG(TransmitFile, "hhiiopi", 'i', 0)
+SIG(TransparentBlt, "hsssshssssi", 'i', 0)
+SIG(TryAcquireSRWLockExclusive, "p", 'i', 0)
+SIG(TryAcquireSRWLockShared, "p", 'i', 0)
+SIG(TryEnterCriticalSection, "C", 'i', 0)
+SIG(UnhandledExceptionFilter, "p", 'i', 0)
+SIG(UnionRect, "ppp", 'i', 0)
+SIG(UnlockFile, "hiiii", 'i', 0)
+SIG(UnlockFileEx, "hiiio", 'i', 0)
+SIG(UnmapViewOfFile, "p", 'i', 0)
+SIG(UnregisterClassA, "ph", 'i', 0)
+SIG(UnregisterClassW, "ph", 'i', 0)
+SIG(UnregisterHotKey, "hs", 'i', 0)
+SIG(UpdateProcThreadAttribute, "piipipH", 'i', 0)
+SIG(UpdateWindow, "h", 'i', 0)
+SIG(UuidCreate, "p", 'i', 0)
+SIG(ValidateRect, "hp", 'i', 0)
+SIG(VariantClear, "p", 'i', 0)
+SIG(VariantCopy, "pp", 'i', 0)
+SIG(VariantInit, "p", 'i', 0)
+SIG(VerQueryValueA, "ppPp", 'i', 0)
+SIG(VerQueryValueW, "ppPp", 'i', 0)
+SIG(VerSetConditionMask, "qii", 'q', 0)
+SIG(VerifyVersionInfoA, "piq", 'i', 0)
+SIG(VerifyVersionInfoW, "piq", 'i', 0)
+SIG(VirtualAlloc, "piii", 'p', 0)
+SIG(VirtualFree, "pii", 'i', 0)
+SIG(VirtualLock, "pi", 'i', 0)
+SIG(VirtualProtect, "piip", 'i', 0)
+SIG(VirtualProtectEx, "hpiip", 'i', 0)
+SIG(VirtualQuery, "ppi", 'i', 0)
+SIG(VirtualUnlock, "pi", 'i', 0)
+SIG(VkKeyScanA, "i", 'i', 0)
+SIG(VkKeyScanExA, "ii", 'i', 0)
+SIG(VkKeyScanExW, "ii", 'i', 0)
+SIG(VkKeyScanW, "i", 'i', 0)
+SIG(WSAAddressToStringA, "pippp", 'i', 0)
+SIG(WSAAddressToStringW, "pippp", 'i', 0)
+SIG(WSACleanup, "", 'i', 0)
+SIG(WSACloseEvent, "h", 'i', 0)
+SIG(WSACreateEvent, "", 'i', 0)
+SIG(WSADuplicateSocketA, "hip", 'i', 0)
+SIG(WSADuplicateSocketW, "hip", 'i', 0)
+SIG(WSAEnumProtocolsW, "ppp", 'i', 0)
+SIG(WSAGetLastError, "", 'i', 0)
+SIG(WSAGetOverlappedResult, "hopip", 'i', 0)
+SIG(WSAIoctl, "hipipipoc", 'i', 0)
+SIG(WSAPoll, "pis", 'i', 0)
+SIG(WSARecv, "hpippoc", 'i', 0)
+SIG(WSARecvFrom, "hpippppoc", 'i', 0)
+SIG(WSAResetEvent, "h", 'i', 0)
+SIG(WSASend, "hpipioc", 'i', 0)
+SIG(WSASendTo, "hpipipsoc", 'i', 0)
+SIG(WSASetEvent, "h", 'i', 0)
+SIG(WSASetLastError, "s", 'i', 0)
+SIG(WSASocketA, "ssspii", 'i', 0)
+SIG(WSASocketW, "ssspii", 'i', 0)
+SIG(WSAStartup, "ip", 'i', 0)
+SIG(WSAStringToAddressA, "psppp", 'i', 0)
+SIG(WSAStringToAddressW, "psppp", 'i', 0)
+SIG(WSAWaitForMultipleEvents, "iAiii", 'i', 0)
+SIG(WaitForMultipleObjects, "iAii", 'i', 0)
+SIG(WaitForMultipleObjectsEx, "iAiii", 'i', 0)
+SIG(WaitForSingleObject, "hi", 'i', 0)
+SIG(WaitForSingleObjectEx, "hii", 'i', 0)
+SIG(WaitMessage, "", 'i', 0)
+SIG(WaitNamedPipeA, "pi", 'i', 0)
+SIG(WaitNamedPipeW, "pi", 'i', 0)
+SIG(WaitOnAddress, "ppii", 'i', 0)
+SIG(WakeAllConditionVariable, "p", 'i', 0)
+SIG(WakeByAddressAll, "p", 'i', 0)
+SIG(WakeByAddressSingle, "p", 'i', 0)
+SIG(WakeConditionVariable, "p", 'i', 0)
+SIG(WerGetFlags, "hp", 'i', 0)
+SIG(WerSetFlags, "i", 'i', 0)
+SIG(WideCharToMultiByte, "iipspspp", 'i', 0)
+SIG(WinHttpAddRequestHeaders, "hpii", 'i', 0)
+SIG(WinHttpCloseHandle, "h", 'i', 0)
+SIG(WinHttpConnect, "hpii", 'i', 0)
+SIG(WinHttpCrackUrl, "piip", 'i', 0)
+SIG(WinHttpOpen, "pippi", 'i', 0)
+SIG(WinHttpOpenRequest, "hpppppi", 'i', 0)
+SIG(WinHttpQueryDataAvailable, "hp", 'i', 0)
+SIG(WinHttpQueryHeaders, "hipppp", 'i', 0)
+SIG(WinHttpReadData, "hpip", 'i', 0)
+SIG(WinHttpReceiveResponse, "hp", 'i', 0)
+SIG(WinHttpSendRequest, "hpipiii", 'i', 0)
+SIG(WinHttpSetCredentials, "hiippp", 'i', 0)
+SIG(WinHttpSetOption, "hipi", 'i', 0)
+SIG(WinHttpSetStatusCallback, "hcii", 'i', 0)
+SIG(WinHttpSetTimeouts, "hssss", 'i', 0)
+SIG(WinHttpWriteData, "hpip", 'i', 0)
+SIG(WinVerifyTrust, "hpp", 'i', 0)
+SIG(WriteConsoleA, "hpipp", 'i', 0)
+SIG(WriteConsoleW, "hpipp", 'i', 0)
+SIG(WriteFile, "hpipo", 'i', 0)
+SIG(WritePrivateProfileStringA, "pppp", 'i', 0)
+SIG(WritePrivateProfileStringW, "pppp", 'i', 0)
+SIG(ZwCreateFile, "HiOIpiiiipi", 'i', 0)
+SIG(ZwQueryVolumeInformationFile, "hIpii", 'i', 0)
+SIG(ZwReadFile, "hhcpIpipp", 'i', 0)
+SIG(ZwWriteFile, "hhcpIpipp", 'i', 0)
+SIG(_CrtSetReportMode, "ss", 's', 1)
+SIG(_CxxThrowException, "pp", 'i', 0)
+SIG(_Exit, "s", 'i', 1)
+SIG(_XcptFilter, "ip", 'i', 1)
+SIG(__C_specific_handler, "pppp", 's', 1)
+SIG(__CxxFrameHandler, "pppp", 'i', 1)
+SIG(__CxxFrameHandler3, "pppp", 'i', 1)
+SIG(__WSAFDIsSet, "hp", 'i', 0)
+SIG(___chkstk_ms, "", 'i', 1)
+SIG(___lc_codepage_func, "", 'i', 1)
+SIG(___lc_locale_name_func, "", 'p', 1)
+SIG(___mb_cur_max_func, "", 'i', 1)
+SIG(__acrt_iob_func, "i", 'p', 1)
+SIG(__chkstk, "", 'i', 1)
+SIG(__dllonexit, "ppp", 'p', 1)
+SIG(__doserrno, "", 'p', 1)
+SIG(__getmainargs, "pppip", 's', 1)
+SIG(__intrinsic_setjmp, "p", 's', 1)
+SIG(__intrinsic_setjmpex, "pp", 's', 1)
+SIG(__iob_func, "", 'p', 1)
+SIG(__mb_cur_max_func, "", 's', 1)
+SIG(__p___argc, "", 'p', 1)
+SIG(__p___argv, "", 'p', 1)
+SIG(__p___initenv, "", 'p', 1)
+SIG(__p___mb_cur_max, "", 'p', 1)
+SIG(__p___wargv, "", 'p', 1)
+SIG(__p__acmdln, "", 'p', 1)
+SIG(__p__commode, "", 'p', 1)
+SIG(__p__environ, "", 'p', 1)
+SIG(__p__fmode, "", 'p', 1)
+SIG(__p__iob, "", 'p', 1)
+SIG(__p__timezone, "", 'p', 1)
+SIG(__p__wcmdln, "", 'p', 1)
+SIG(__p__wenviron, "", 'p', 1)
+SIG(__set_app_type, "s", 'i', 1)
+SIG(__setusermatherr, "c", 'i', 1)
+SIG(__stdio_common_vfprintf, "qFpip", 'i', 1)
+SIG(__stdio_common_vfprintf_p, "qFpip", 'i', 1)
+SIG(__stdio_common_vfprintf_s, "qFpip", 'i', 1)
+SIG(__stdio_common_vfscanf, "qFpip", 'i', 1)
+SIG(__stdio_common_vfwprintf, "qFpip", 'i', 1)
+SIG(__stdio_common_vfwprintf_s, "qFpip", 'i', 1)
+SIG(__stdio_common_vfwscanf, "qFpip", 'i', 1)
+SIG(__stdio_common_vsnprintf_s, "qpiipip", 'i', 1)
+SIG(__stdio_common_vsnwprintf_s, "qpiipip", 'i', 1)
+SIG(__stdio_common_vsprintf, "qpipip", 'i', 1)
+SIG(__stdio_common_vsprintf_s, "qpipip", 'i', 1)
+SIG(__stdio_common_vsscanf, "qpipip", 'i', 1)
+SIG(__stdio_common_vswprintf, "qpipip", 'i', 1)
+SIG(__stdio_common_vswprintf_s, "qpipip", 'i', 1)
+SIG(__stdio_common_vswscanf, "qpipip", 'i', 1)
+SIG(__wgetmainargs, "pppip", 's', 1)
+SIG(_abs64, "q", 'q', 1)
+SIG(_access, "ps", 'i', 1)
+SIG(_aligned_free, "p", 'i', 1)
+SIG(_aligned_malloc, "ii", 'p', 1)
+SIG(_aligned_realloc, "pii", 'p', 1)
+SIG(_amsg_exit, "s", 'i', 1)
+SIG(_assert, "ppi", 'i', 1)
+SIG(_atoi64, "p", 'q', 1)
+SIG(_beep, "ii", 'i', 1)
+SIG(_beginthread, "iip", 'i', 1)
+SIG(_beginthreadex, "piipip", 'i', 1)
+SIG(_byteswap_uint64, "q", 'q', 1)
+SIG(_byteswap_ulong, "i", 'i', 1)
+SIG(_c_exit, "", 'i', 1)
+SIG(_callnewh, "i", 's', 1)
+SIG(_cexit, "", 'i', 1)
+SIG(_chdir, "p", 'i', 1)
+SIG(_chgsign, "d", 'd', 1)
+SIG(_chgsignf, "f", 'f', 1)
+SIG(_chkstk, "", 'i', 1)
+SIG(_chmod, "ps", 'i', 1)
+SIG(_chsize, "ss", 'i', 1)
+SIG(_chsize_s, "sq", 'i', 1)
+SIG(_clearfp, "", 'i', 1)
+SIG(_close, "s", 'i', 1)
+SIG(_commit, "s", 'i', 1)
+SIG(_configthreadlocale, "s", 'i', 1)
+SIG(_configure_narrow_argv, "i", 'i', 1)
+SIG(_configure_wide_argv, "i", 'i', 1)
+SIG(_control87, "ii", 'i', 1)
+SIG(_controlfp, "ii", 'i', 1)
+SIG(_controlfp_s, "pii", 'i', 1)
+SIG(_copysign, "dd", 'd', 1)
+SIG(_copysignf, "ff", 'f', 1)
+SIG(_create_locale, "sp", 'i', 1)
+SIG(_crt_atexit, "i", 'i', 1)
+SIG(_crt_debugger_hook, "s", 'i', 1)
+SIG(_ctime64, "p", 'p', 1)
+SIG(_dclass, "d", 's', 1)
+SIG(_difftime64, "qq", 'd', 1)
+SIG(_dup, "s", 'i', 1)
+SIG(_dup2, "ss", 'i', 1)
+SIG(_endthread, "", 'i', 1)
+SIG(_endthreadex, "i", 'i', 1)
+SIG(_errno, "", 'p', 1)
+SIG(_except_handler3, "pppp", 'i', 1)
+SIG(_except_handler4, "pppp", 'i', 1)
+SIG(_except_handler4_common, "pppppp", 'i', 1)
+SIG(_execute_onexit_table, "p", 'i', 1)
+SIG(_exit, "s", 'i', 1)
+SIG(_expand, "pi", 'p', 1)
+SIG(_fdclass, "f", 's', 1)
+SIG(_fdopen, "sp", 'F', 1)
+SIG(_fflush_nolock, "F", 'i', 1)
+SIG(_fgetc_nolock, "F", 'i', 1)
+SIG(_filbuf, "F", 'i', 1)
+SIG(_fileno, "F", 'i', 1)
+SIG(_finite, "d", 'i', 1)
+SIG(_finitef, "f", 'i', 1)
+SIG(_flushall, "", 'i', 1)
+SIG(_fpclass, "d", 'i', 1)
+SIG(_fpreset, "", 'i', 1)
+SIG(_fputc_nolock, "sF", 'i', 1)
+SIG(_free_locale, "i", 'i', 1)
+SIG(_fseeki64, "Fqs", 'i', 1)
+SIG(_fsopen, "pps", 'F', 1)
+SIG(_fstat64, "sp", 'i', 1)
+SIG(_fstat64i32, "sp", 'i', 1)
+SIG(_ftelli64, "F", 'q', 1)
+SIG(_ftime64, "p", 'i', 1)
+SIG(_ftol, "", 'q', 1)
+SIG(_ftol2, "", 'q', 1)
+SIG(_ftol2_sse, "", 'q', 1)
+SIG(_fullpath, "ppi", 'p', 1)
+SIG(_get_current_locale, "", 'i', 1)
+SIG(_get_environ, "P", 's', 1)
+SIG(_get_errno, "p", 'i', 1)
+SIG(_get_heap_handle, "", 'i', 1)
+SIG(_get_initial_narrow_environment, "", 'p', 1)
+SIG(_get_initial_wide_environment, "", 'p', 1)
+SIG(_get_narrow_winmain_command_line, "", 'p', 1)
+SIG(_get_osfhandle, "s", 'i', 1)
+SIG(_get_pgmptr, "P", 'i', 1)
+SIG(_get_printf_count_output, "", 'i', 1)
+SIG(_get_wenviron, "P", 's', 1)
+SIG(_get_wide_winmain_command_line, "", 'p', 1)
+SIG(_getc_nolock, "F", 'i', 1)
+SIG(_getcwd, "ps", 'p', 1)
+SIG(_getmbcp, "", 'i', 1)
+SIG(_getpid, "", 'i', 1)
+SIG(_global_unwind2, "p", 'i', 1)
+SIG(_gmtime64, "p", 'p', 1)
+SIG(_gmtime64_s, "pp", 'i', 1)
+SIG(_heapmin, "", 'i', 1)
+SIG(_heapwalk, "p", 'i', 1)
+SIG(_hypot, "dd", 'd', 1)
+SIG(_hypotf, "ff", 'f', 1)
+SIG(_i64toa, "qps", 'p', 1)
+SIG(_i64tow, "qps", 'p', 1)
+SIG(_initialize_narrow_environment, "", 'i', 1)
+SIG(_initialize_onexit_table, "p", 'i', 1)
+SIG(_initialize_wide_environment, "", 'i', 1)
+SIG(_initterm, "pp", 'i', 1)
+SIG(_initterm_e, "pp", 'i', 1)
+SIG(_invalid_parameter_noinfo, "", 'i', 1)
+SIG(_invalid_parameter_noinfo_noreturn, "", 'i', 1)
+SIG(_isatty, "s", 'i', 1)
+SIG(_isctype, "ss", 'i', 1)
+SIG(_ismbblead, "i", 'i', 1)
+SIG(_isnan, "d", 'i', 1)
+SIG(_isnanf, "f", 'i', 1)
+SIG(_itoa, "sps", 'p', 1)
+SIG(_itow, "sps", 'p', 1)
+SIG(_local_unwind2, "ps", 'i', 1)
+SIG(_local_unwind4, "pps", 'i', 1)
+SIG(_localtime64, "p", 'p', 1)
+SIG(_localtime64_s, "pp", 'i', 1)
+SIG(_lock, "s", 'i', 1)
+SIG(_lock_file, "F", 'i', 1)
+SIG(_logb, "d", 'd', 1)
+SIG(_lseek, "sss", 'i', 1)
+SIG(_lseeki64, "sqs", 'q', 1)
+SIG(_ltoa, "sps", 'p', 1)
+SIG(_memicmp, "ppi", 'i', 1)
+SIG(_mkdir, "p", 'i', 1)
+SIG(_mkgmtime64, "p", 'q', 1)
+SIG(_mktime64, "p", 'q', 1)
+SIG(_msize, "p", 'i', 1)
+SIG(_nextafter, "dd", 'd', 1)
+SIG(_nextafterf, "ff", 'f', 1)
+SIG(_onexit, "c", 'i', 1)
+SIG(_open, "ps", 'i', 1)
+SIG(_open_osfhandle, "is", 'i', 1)
+SIG(_pipe, "pis", 'i', 1)
+SIG(_purecall, "", 's', 1)
+SIG(_putc_nolock, "sF", 'i', 1)
+SIG(_putenv, "p", 'i', 1)
+SIG(_putenv_s, "pp", 'i', 1)
+SIG(_putws, "p", 'i', 1)
+SIG(_query_new_mode, "", 's', 1)
+SIG(_read, "spi", 'i', 1)
+SIG(_recalloc, "pii", 'p', 1)
+SIG(_register_onexit_function, "pc", 'i', 1)
+SIG(_register_thread_local_exe_atexit_callback, "i", 'i', 1)
+SIG(_rmdir, "p", 'i', 1)
+SIG(_rotl, "is", 'i', 1)
+SIG(_rotr, "is", 'i', 1)
+SIG(_scalb, "ds", 'd', 1)
+SIG(_scprintf, "p", 'i', 1)
+SIG(_seh_filter_dll, "ip", 's', 1)
+SIG(_seh_filter_exe, "ip", 's', 1)
+SIG(_seh_longjmp_unwind, "p", 'i', 0)
+SIG(_seh_longjmp_unwind4, "p", 'i', 0)
+SIG(_set_abort_behavior, "ii", 'i', 1)
+SIG(_set_app_type, "i", 'i', 1)
+SIG(_set_errno, "s", 'i', 1)
+SIG(_set_error_mode, "s", 'i', 1)
+SIG(_set_invalid_parameter_handler, "i", 'i', 1)
+SIG(_set_new_handler, "c", 'p', 1)
+SIG(_set_new_mode, "s", 's', 1)
+SIG(_set_printf_count_output, "s", 'i', 1)
+SIG(_set_thread_local_invalid_parameter_handler, "c", 'p', 1)
+SIG(_setjmp, "p", 's', 1)
+SIG(_setjmp3, "pi", 's', 1)
+SIG(_setjmpex, "pp", 's', 1)
+SIG(_setmbcp, "s", 'i', 1)
+SIG(_setmode, "ss", 'i', 1)
+SIG(_sleep, "i", 'i', 1)
+SIG(_snprintf, "pip", 'i', 1)
+SIG(_snwprintf, "pip", 'i', 1)
+SIG(_sopen, "pss", 'i', 1)
+SIG(_sopen_s, "ppsss", 'i', 1)
+SIG(_spawnv, "spp", 'i', 1)
+SIG(_spawnve, "sppp", 'i', 1)
+SIG(_spawnvp, "spp", 'i', 1)
+SIG(_spawnvpe, "sppp", 'i', 1)
+SIG(_stat64, "pp", 'i', 1)
+SIG(_stat64i32, "pp", 'i', 1)
+SIG(_statusfp, "", 'i', 1)
+SIG(_strcmpi, "pp", 'i', 1)
+SIG(_strdup, "p", 'p', 1)
+SIG(_strerror, "p", 'p', 1)
+SIG(_stricmp, "pp", 'i', 1)
+SIG(_strlwr, "p", 'p', 1)
+SIG(_strnicmp, "ppi", 'i', 1)
+SIG(_strrev, "p", 'p', 1)
+SIG(_strtoi64, "pPs", 'q', 1)
+SIG(_strtoui64, "pPs", 'q', 1)
+SIG(_strupr, "p", 'p', 1)
+SIG(_telli64, "s", 'q', 1)
+SIG(_time32, "p", 'i', 1)
+SIG(_time64, "p", 'q', 1)
+SIG(_tzset, "", 'i', 1)
+SIG(_ui64toa, "qps", 'p', 1)
+SIG(_ultoa, "ips", 'p', 1)
+SIG(_umask, "s", 'i', 1)
+SIG(_unlink, "p", 'i', 1)
+SIG(_unlock, "s", 'i', 1)
+SIG(_unlock_file, "F", 'i', 1)
+SIG(_vscprintf, "pp", 'i', 1)
+SIG(_vscwprintf, "pp", 'i', 1)
+SIG(_vsnprintf, "pipp", 'i', 1)
+SIG(_vsnwprintf, "pipp", 'i', 1)
+SIG(_waccess, "ps", 'i', 1)
+SIG(_wassert, "ppi", 'i', 1)
+SIG(_wchdir, "p", 'i', 1)
+SIG(_wchmod, "ps", 'i', 1)
+SIG(_wcsdup, "p", 'p', 1)
+SIG(_wcsicmp, "pp", 'i', 1)
+SIG(_wcslwr, "p", 'p', 1)
+SIG(_wcsnicmp, "ppi", 'i', 1)
+SIG(_wcstoi64, "pPs", 'q', 1)
+SIG(_wcstoui64, "pPs", 'q', 1)
+SIG(_wcsupr, "p", 'p', 1)
+SIG(_wfdopen, "sp", 'p', 1)
+SIG(_wfopen, "pp", 'F', 1)
+SIG(_wfopen_s, "Fpp", 'i', 1)
+SIG(_wfreopen, "ppF", 'F', 1)
+SIG(_wfsopen, "pps", 'F', 1)
+SIG(_wfullpath, "ppi", 'p', 1)
+SIG(_wgetcwd, "ps", 'p', 1)
+SIG(_wgetenv, "p", 'w', 1)
+SIG(_wmkdir, "p", 'i', 1)
+SIG(_wopen, "ps", 'i', 1)
+SIG(_wputenv, "p", 'i', 1)
+SIG(_wputenv_s, "pp", 'i', 1)
+SIG(_wremove, "p", 'i', 1)
+SIG(_wrename, "pp", 'i', 1)
+SIG(_write, "spi", 'i', 1)
+SIG(_wrmdir, "p", 'i', 1)
+SIG(_wsetlocale, "sp", 'w', 1)
+SIG(_wsopen, "pss", 'i', 1)
+SIG(_wsopen_s, "ppsss", 'i', 1)
+SIG(_wstat64, "pp", 'i', 1)
+SIG(_wstat64i32, "pp", 'i', 1)
+SIG(_wsystem, "p", 'i', 1)
+SIG(_wtof, "p", 'd', 1)
+SIG(_wtoi, "p", 'i', 1)
+SIG(_wunlink, "p", 'i', 1)
+SIG(abort, "", 'i', 1)
+SIG(abs, "s", 'i', 1)
+SIG(accept, "hpp", 'i', 0)
+SIG(access, "ps", 'i', 1)
+SIG(acos, "d", 'd', 1)
+SIG(acosf, "f", 'f', 1)
+SIG(acosh, "d", 'd', 1)
+SIG(acoshf, "f", 'f', 1)
+SIG(asctime, "p", 's', 1)
+SIG(asin, "d", 'd', 1)
+SIG(asinf, "f", 'f', 1)
+SIG(asinh, "d", 'd', 1)
+SIG(asinhf, "f", 'f', 1)
+SIG(atan, "d", 'd', 1)
+SIG(atan2, "dd", 'd', 1)
+SIG(atan2f, "ff", 'f', 1)
+SIG(atanf, "f", 'f', 1)
+SIG(atanh, "d", 'd', 1)
+SIG(atanhf, "f", 'f', 1)
+SIG(atexit, "p", 'i', 1)
+SIG(atof, "p", 'd', 1)
+SIG(atoi, "p", 'i', 1)
+SIG(atol, "p", 'i', 1)
+SIG(atoll, "p", 'q', 1)
+SIG(bind, "hps", 'i', 0)
+SIG(bsearch, "ppiic", 'p', 1)
+SIG(btowc, "s", 'i', 1)
+SIG(calloc, "ii", 'p', 1)
+SIG(cbrt, "d", 'd', 1)
+SIG(cbrtf, "f", 'f', 1)
+SIG(ceil, "d", 'd', 1)
+SIG(ceilf, "f", 'f', 1)
+SIG(chdir, "p", 'i', 1)
+SIG(clearerr, "F", 'i', 1)
+SIG(clock, "", 'i', 1)
+SIG(close, "s", 'i', 1)
+SIG(closesocket, "h", 'i', 0)
+SIG(connect, "hps", 'i', 0)
+SIG(copysign, "dd", 'd', 1)
+SIG(copysignf, "ff", 'f', 1)
+SIG(cos, "d", 'd', 1)
+SIG(cosf, "f", 'f', 1)
+SIG(cosh, "d", 'd', 1)
+SIG(coshf, "f", 'f', 1)
+SIG(ctime, "p", 's', 1)
+SIG(difftime, "ss", 'd', 1)
+SIG(div, "ss", 'i', 1)
+SIG(erf, "d", 'd', 1)
+SIG(erfc, "d", 'd', 1)
+SIG(erfcf, "f", 'f', 1)
+SIG(erff, "f", 'f', 1)
+SIG(exit, "s", 'i', 1)
+SIG(exp, "d", 'd', 1)
+SIG(exp2, "d", 'd', 1)
+SIG(exp2f, "f", 'f', 1)
+SIG(expf, "f", 'f', 1)
+SIG(expm1, "d", 'd', 1)
+SIG(expm1f, "f", 'f', 1)
+SIG(fabs, "d", 'd', 1)
+SIG(fabsf, "f", 'f', 1)
+SIG(fclose, "F", 'i', 1)
+SIG(fdim, "dd", 'd', 1)
+SIG(fdimf, "ff", 'f', 1)
+SIG(feof, "F", 'i', 1)
+SIG(ferror, "F", 'i', 1)
+SIG(fflush, "F", 'i', 1)
+SIG(fgetc, "F", 'i', 1)
+SIG(fgetpos, "Fp", 'i', 1)
+SIG(fgets, "psF", 'p', 1)
+SIG(fgetwc, "F", 'i', 1)
+SIG(fgetws, "psF", 'p', 1)
+SIG(fileno, "F", 'i', 1)
+SIG(floor, "d", 'd', 1)
+SIG(floorf, "f", 'f', 1)
+SIG(fma, "ddd", 'd', 1)
+SIG(fmaf, "fff", 'f', 1)
+SIG(fmax, "dd", 'd', 1)
+SIG(fmaxf, "ff", 'f', 1)
+SIG(fmin, "dd", 'd', 1)
+SIG(fminf, "ff", 'f', 1)
+SIG(fmod, "dd", 'd', 1)
+SIG(fmodf, "ff", 'f', 1)
+SIG(fopen, "pp", 'F', 1)
+SIG(fopen64, "pp", 'F', 1)
+SIG(fopen_s, "Fpp", 'i', 1)
+SIG(fprintf, "Fp", 'i', 1)
+SIG(fputc, "sF", 'i', 1)
+SIG(fputs, "pF", 'i', 1)
+SIG(fputwc, "iF", 'i', 1)
+SIG(fputws, "pF", 'i', 1)
+SIG(fread, "piiF", 'i', 1)
+SIG(free, "p", 'i', 1)
+SIG(freeaddrinfo, "p", 'i', 0)
+SIG(freopen, "ppF", 'F', 1)
+SIG(frexp, "dp", 'd', 1)
+SIG(fscanf, "Fp", 'i', 1)
+SIG(fseek, "Fss", 'i', 1)
+SIG(fsetpos, "Fp", 'i', 1)
+SIG(ftell, "F", 'i', 1)
+SIG(fwprintf, "Fp", 'i', 1)
+SIG(fwrite, "piiF", 'i', 1)
+SIG(getaddrinfo, "pppP", 'i', 0)
+SIG(getc, "F", 'i', 1)
+SIG(getchar, "", 'i', 1)
+SIG(getcwd, "ps", 'p', 1)
+SIG(getenv, "p", 's', 1)
+SIG(getenv_s, "ppip", 'i', 1)
+SIG(gethostbyname, "p", 'p', 0)
+SIG(gethostname, "ps", 'i', 0)
+SIG(getnameinfo, "pipipis", 'i', 0)
+SIG(getpeername, "hpp", 'i', 0)
+SIG(gets, "p", 'p', 1)
+SIG(getservbyname, "pp", 'p', 0)
+SIG(getsockname, "hpp", 'i', 0)
+SIG(getsockopt, "hsspp", 'i', 0)
+SIG(getwc, "F", 'i', 1)
+SIG(gmtime, "p", 'p', 1)
+SIG(htonl, "i", 'i', 0)
+SIG(htons, "i", 'i', 0)
+SIG(hypot, "dd", 'd', 1)
+SIG(hypotf, "ff", 'f', 1)
+SIG(ilogb, "d", 'i', 1)
+SIG(ilogbf, "f", 'i', 1)
+SIG(inet_addr, "p", 'i', 0)
+SIG(inet_ntoa, "i", 's', 0)
+SIG(inet_ntop, "sppi", 'p', 0)
+SIG(inet_pton, "spp", 'i', 0)
+SIG(ioctlsocket, "hsp", 'i', 0)
+SIG(isalnum, "s", 'i', 1)
+SIG(isalpha, "s", 'i', 1)
+SIG(isatty, "s", 'i', 1)
+SIG(iscntrl, "s", 'i', 1)
+SIG(isdigit, "s", 'i', 1)
+SIG(isgraph, "s", 'i', 1)
+SIG(islower, "s", 'i', 1)
+SIG(isprint, "s", 'i', 1)
+SIG(ispunct, "s", 'i', 1)
+SIG(isspace, "s", 'i', 1)
+SIG(isupper, "s", 'i', 1)
+SIG(iswalnum, "i", 'i', 1)
+SIG(iswalpha, "i", 'i', 1)
+SIG(iswcntrl, "i", 'i', 1)
+SIG(iswctype, "ii", 'i', 1)
+SIG(iswdigit, "i", 'i', 1)
+SIG(iswlower, "i", 'i', 1)
+SIG(iswprint, "i", 'i', 1)
+SIG(iswpunct, "i", 'i', 1)
+SIG(iswspace, "i", 'i', 1)
+SIG(iswupper, "i", 'i', 1)
+SIG(iswxdigit, "i", 'i', 1)
+SIG(isxdigit, "s", 'i', 1)
+SIG(labs, "s", 'i', 1)
+SIG(ldexp, "ds", 'd', 1)
+SIG(ldexpf, "fs", 'f', 1)
+SIG(ldiv, "ss", 'i', 1)
+SIG(lgamma, "d", 'd', 1)
+SIG(lgammaf, "f", 'f', 1)
+SIG(listen, "hs", 'i', 0)
+SIG(llabs, "q", 'q', 1)
+SIG(llrint, "d", 'q', 1)
+SIG(llrintf, "f", 'q', 1)
+SIG(llround, "d", 'q', 1)
+SIG(llroundf, "f", 'q', 1)
+SIG(localeconv, "", 'p', 1)
+SIG(localtime, "p", 'p', 1)
+SIG(log, "d", 'd', 1)
+SIG(log10, "d", 'd', 1)
+SIG(log10f, "f", 'f', 1)
+SIG(log1p, "d", 'd', 1)
+SIG(log1pf, "f", 'f', 1)
+SIG(log2, "d", 'd', 1)
+SIG(log2f, "f", 'f', 1)
+SIG(logb, "d", 'd', 1)
+SIG(logbf, "f", 'f', 1)
+SIG(logf, "f", 'f', 1)
+SIG(longjmp, "ps", 'i', 1)
+SIG(lrint, "d", 'i', 1)
+SIG(lrintf, "f", 'i', 1)
+SIG(lround, "d", 'i', 1)
+SIG(lroundf, "f", 'i', 1)
+SIG(lseek, "sis", 'i', 1)
+SIG(lstrcatW, "pp", 'p', 0)
+SIG(lstrcmpA, "pp", 'i', 0)
+SIG(lstrcmpW, "pp", 'i', 0)
+SIG(lstrcmpiA, "pp", 'i', 0)
+SIG(lstrcmpiW, "pp", 'i', 0)
+SIG(lstrcpyA, "pp", 'p', 0)
+SIG(lstrcpyW, "pp", 'p', 0)
+SIG(lstrcpynA, "pps", 'p', 0)
+SIG(lstrcpynW, "pps", 'p', 0)
+SIG(lstrlenA, "p", 'i', 0)
+SIG(lstrlenW, "p", 'i', 0)
+SIG(malloc, "i", 'p', 1)
+SIG(mbrlen, "pip", 'i', 1)
+SIG(mbrtowc, "ppip", 'i', 1)
+SIG(mbsrtowcs, "pPip", 'i', 1)
+SIG(mbstowcs, "ppi", 'i', 1)
+SIG(mbstowcs_s, "ppipi", 'i', 1)
+SIG(mbtowc, "ppi", 'i', 1)
+SIG(memchr, "psi", 'p', 1)
+SIG(memcmp, "ppi", 'i', 1)
+SIG(memcpy, "ppi", 'p', 1)
+SIG(memcpy_s, "pipi", 'i', 1)
+SIG(memmove, "ppi", 'p', 1)
+SIG(memmove_s, "pipi", 'i', 1)
+SIG(memset, "psi", 'p', 1)
+SIG(mkdir, "p", 'i', 1)
+SIG(mktime, "p", 's', 1)
+SIG(modf, "dp", 'd', 1)
+SIG(modff, "fp", 'f', 1)
+SIG(nan, "p", 'd', 1)
+SIG(nanf, "p", 'f', 1)
+SIG(nearbyint, "d", 'd', 1)
+SIG(nearbyintf, "f", 'f', 1)
+SIG(nextafter, "dd", 'd', 1)
+SIG(nextafterf, "ff", 'f', 1)
+SIG(ntohl, "i", 'i', 0)
+SIG(ntohs, "i", 'i', 0)
+SIG(open, "ps", 'i', 1)
+SIG(perror, "p", 'i', 1)
+SIG(pow, "dd", 'd', 1)
+SIG(powf, "ff", 'f', 1)
+SIG(printf, "p", 'i', 1)
+SIG(putc, "sF", 'i', 1)
+SIG(putchar, "s", 'i', 1)
+SIG(puts, "p", 'i', 1)
+SIG(putwc, "iF", 'i', 1)
+SIG(putwchar, "i", 'i', 1)
+SIG(qsort, "piic", 'i', 1)
+SIG(qsort_s, "piicp", 'i', 1)
+SIG(quick_exit, "s", 'i', 1)
+SIG(raise, "s", 'i', 1)
+SIG(rand, "", 'i', 1)
+SIG(rand_s, "p", 's', 1)
+SIG(read, "spi", 'i', 1)
+SIG(realloc, "pi", 'p', 1)
+SIG(recv, "hpss", 'i', 0)
+SIG(recvfrom, "hpsspp", 'i', 0)
+SIG(remainder, "dd", 'd', 1)
+SIG(remainderf, "ff", 'f', 1)
+SIG(remove, "p", 'i', 1)
+SIG(remquo, "ddp", 'd', 1)
+SIG(remquof, "ffp", 'f', 1)
+SIG(rename, "pp", 'i', 1)
+SIG(rewind, "F", 'i', 1)
+SIG(rint, "d", 'd', 1)
+SIG(rintf, "f", 'f', 1)
+SIG(rmdir, "p", 'i', 1)
+SIG(round, "d", 'd', 1)
+SIG(roundf, "f", 'f', 1)
+SIG(scalbln, "ds", 'd', 1)
+SIG(scalblnf, "fs", 'f', 1)
+SIG(scalbn, "ds", 'd', 1)
+SIG(scalbnf, "fs", 'f', 1)
+SIG(scanf, "p", 'i', 1)
+SIG(select, "spppp", 'i', 0)
+SIG(send, "hpss", 'i', 0)
+SIG(sendto, "hpssps", 'i', 0)
+SIG(setbuf, "Fp", 'i', 1)
+SIG(setjmp, "p", 's', 1)
+SIG(setlocale, "sp", 's', 1)
+SIG(setmode, "ss", 'i', 1)
+SIG(setsockopt, "hssps", 'i', 0)
+SIG(setvbuf, "Fpsi", 'i', 1)
+SIG(shutdown, "hs", 'i', 0)
+SIG(signal, "si", 'i', 1)
+SIG(sin, "d", 'd', 1)
+SIG(sinf, "f", 'f', 1)
+SIG(sinh, "d", 'd', 1)
+SIG(sinhf, "f", 'f', 1)
+SIG(snprintf, "pip", 'i', 1)
+SIG(socket, "sss", 'i', 0)
+SIG(sprintf, "pp", 'i', 1)
+SIG(sqrt, "d", 'd', 1)
+SIG(sqrtf, "f", 'f', 1)
+SIG(srand, "i", 'i', 1)
+SIG(sscanf, "pp", 'i', 1)
+SIG(strcasecmp, "pp", 'i', 1)
+SIG(strcat, "pp", 'p', 1)
+SIG(strcat_s, "pip", 'i', 1)
+SIG(strchr, "ps", 'p', 1)
+SIG(strcmp, "pp", 'i', 1)
+SIG(strcoll, "pp", 'i', 1)
+SIG(strcpy, "pp", 'p', 1)
+SIG(strcpy_s, "pip", 'i', 1)
+SIG(strcspn, "pp", 'i', 1)
+SIG(strdup, "p", 'p', 1)
+SIG(strerror, "s", 's', 1)
+SIG(strerror_s, "pis", 'i', 1)
+SIG(strftime, "pipp", 'i', 1)
+SIG(stricmp, "pp", 'i', 1)
+SIG(strlen, "p", 'i', 1)
+SIG(strncasecmp, "ppi", 'i', 1)
+SIG(strncat, "ppi", 'p', 1)
+SIG(strncmp, "ppi", 'i', 1)
+SIG(strncpy, "ppi", 'p', 1)
+SIG(strncpy_s, "pipi", 'i', 1)
+SIG(strnicmp, "ppi", 'i', 1)
+SIG(strnlen, "pi", 'i', 1)
+SIG(strpbrk, "pp", 'p', 1)
+SIG(strrchr, "ps", 'p', 1)
+SIG(strspn, "pp", 'i', 1)
+SIG(strstr, "pp", 'p', 1)
+SIG(strtod, "pP", 'd', 1)
+SIG(strtof, "pP", 'f', 1)
+SIG(strtok, "pp", 'p', 1)
+SIG(strtok_s, "ppP", 'p', 1)
+SIG(strtol, "pPs", 'i', 1)
+SIG(strtoll, "pPs", 'q', 1)
+SIG(strtoul, "pPs", 'i', 1)
+SIG(strtoull, "pPs", 'q', 1)
+SIG(strxfrm, "ppi", 'i', 1)
+SIG(swscanf, "pp", 'i', 1)
+SIG(system, "p", 'i', 1)
+SIG(tan, "d", 'd', 1)
+SIG(tanf, "f", 'f', 1)
+SIG(tanh, "d", 'd', 1)
+SIG(tanhf, "f", 'f', 1)
+SIG(terminate, "", 'i', 1)
+SIG(tgamma, "d", 'd', 1)
+SIG(tgammaf, "f", 'f', 1)
+SIG(time, "p", 's', 1)
+SIG(timeBeginPeriod, "i", 'i', 0)
+SIG(timeEndPeriod, "i", 'i', 0)
+SIG(timeGetTime, "", 'i', 0)
+SIG(tmpfile, "", 'F', 1)
+SIG(tolower, "s", 'i', 1)
+SIG(toupper, "s", 'i', 1)
+SIG(towlower, "i", 'i', 1)
+SIG(towupper, "i", 'i', 1)
+SIG(trunc, "d", 'd', 1)
+SIG(truncf, "f", 'f', 1)
+SIG(ungetc, "sF", 'i', 1)
+SIG(ungetwc, "iF", 'i', 1)
+SIG(unlink, "p", 'i', 1)
+SIG(vfprintf, "Fpp", 'i', 1)
+SIG(vfwprintf, "Fpp", 'i', 1)
+SIG(vprintf, "pp", 'i', 1)
+SIG(vsnprintf, "pipp", 'i', 1)
+SIG(vsprintf, "ppp", 'i', 1)
+SIG(vwprintf, "pp", 'i', 1)
+SIG(wcrtomb, "pip", 'i', 1)
+SIG(wcscat, "pp", 'p', 1)
+SIG(wcscat_s, "pip", 'i', 1)
+SIG(wcschr, "pi", 'p', 1)
+SIG(wcscmp, "pp", 'i', 1)
+SIG(wcscoll, "pp", 'i', 1)
+SIG(wcscpy, "pp", 'p', 1)
+SIG(wcscpy_s, "pip", 'i', 1)
+SIG(wcscspn, "pp", 'i', 1)
+SIG(wcsftime, "pipp", 'i', 1)
+SIG(wcslen, "p", 'i', 1)
+SIG(wcsncat, "ppi", 'p', 1)
+SIG(wcsncmp, "ppi", 'i', 1)
+SIG(wcsncpy, "ppi", 'p', 1)
+SIG(wcsncpy_s, "pipi", 'i', 1)
+SIG(wcsnlen, "pi", 'i', 1)
+SIG(wcspbrk, "pp", 'p', 1)
+SIG(wcsrchr, "pi", 'p', 1)
+SIG(wcsrtombs, "pPip", 'i', 1)
+SIG(wcsspn, "pp", 'i', 1)
+SIG(wcsstr, "pp", 'p', 1)
+SIG(wcstod, "pP", 'd', 1)
+SIG(wcstok, "ppP", 'p', 1)
+SIG(wcstok_s, "ppP", 'p', 1)
+SIG(wcstol, "pPs", 'i', 1)
+SIG(wcstoll, "pPs", 'q', 1)
+SIG(wcstombs, "ppi", 'i', 1)
+SIG(wcstombs_s, "ppipi", 'i', 1)
+SIG(wcstoul, "pPs", 'i', 1)
+SIG(wcstoull, "pPs", 'q', 1)
+SIG(wcsxfrm, "ppi", 'i', 1)
+SIG(wctob, "i", 'i', 1)
+SIG(wctype, "p", 'i', 1)
+SIG(wmemcpy, "ppi", 'p', 1)
+SIG(wprintf, "p", 'i', 1)
+SIG(write, "spi", 'i', 1)
+SIG(wsprintfA, "pp", 'i', 1)
+SIG(wsprintfW, "pp", 'i', 1)
+SIG(wvsprintfW, "ppp", 'i', 0)

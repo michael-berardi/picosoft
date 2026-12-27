@@ -474,21 +474,19 @@ typedef struct TpWork {
     bool closing;
 } TpWork;
 
-typedef struct TpRunArg {
-    TpWork *w;
-} TpRunArg;
-
 static void *tp_work_thread(void *arg) {
-    TpRunArg *ra = (TpRunArg *)arg;
-    TpWork *w = ra->w;
-    free(ra);
+    TpWork *w = arg;
     Cpu *c = ps_cpu_new(2 << 20);
-    ps_cpu = c;
+    if (!c) ps_fatal(E_MEM, "cannot allocate threadpool worker");
+    Obj *t = thread_new(c, atomic_fetch_add(&g_tid, 4));
+    t->fn = w->cb;
+    c->multi = true;
+    ps_native_enter(c);
     ps_tls_thread(c);
+    ps_attach(c, 2);
     PS_CALL(c, w->cb, (u64)w, w->ctx, (u64)w);
-    ps_tls_free(c);
-    ps_cpu_free(c);
-    ps_cpu = NULL;
+    thread_done(c, 0);
+    thread_free(c);
     pthread_mutex_lock(&w->mu);
     w->pending--;
     bool do_free = (w->closing && w->pending == 0);
@@ -513,14 +511,15 @@ API(SubmitThreadpoolWork) {
     pthread_mutex_lock(&w->mu);
     w->pending++;
     pthread_mutex_unlock(&w->mu);
-    TpRunArg *ra = need(malloc(sizeof *ra));
-    ra->w = w;
+    c->multi = true;
+    atomic_fetch_add(&g_threads, 1);
     pthread_t th;
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    if (pthread_create(&th, &attr, tp_work_thread, ra) != 0) {
-        free(ra);
+    pthread_attr_setstacksize(&attr, 8u << 20);
+    if (pthread_create(&th, &attr, tp_work_thread, w) != 0) {
+        atomic_fetch_sub(&g_threads, 1);
         pthread_mutex_lock(&w->mu); w->pending--; pthread_cond_broadcast(&w->cv); pthread_mutex_unlock(&w->mu);
     }
     pthread_attr_destroy(&attr);

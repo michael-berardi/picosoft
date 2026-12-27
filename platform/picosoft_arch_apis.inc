@@ -93,9 +93,7 @@ API(_get_wenviron) { (void)c; env_blocks(); *P(u64, 0) = (u64)g_wenv; return 0; 
 API(__p___initenv) { (void)c; env_blocks(); return (u64)&g_cenv; }
 API(__p__iob) { (void)c; return (u64)g_iob; }
 static int g_mb_cur_max = 1;
-static long g_timezone_val = 0;
 API(__p___mb_cur_max) { (void)c; return (u64)&g_mb_cur_max; }
-API(__p__timezone) { (void)c; struct timespec t; struct tm l; clock_gettime(CLOCK_REALTIME, &t); localtime_r(&t.tv_sec, &l); g_timezone_val = -(l.tm_gmtoff - (l.tm_isdst > 0 ? 3600 : 0)); return (u64)&g_timezone_val; }
 
 static u64 bstr_alloc(const void *src, u32 bytes) {
     u8 *p = ps_bias ? need(ps_alloc32((u64)bytes + 16)) : need(malloc((size_t)bytes + 16));

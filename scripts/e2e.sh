@@ -21,9 +21,9 @@ fi
 CC32="${MINGW_CC32:-i686-w64-mingw32-gcc}"
 if command -v "$CC32" >/dev/null; then
   "$CC32" -O2 -Wall "$W/wow.c" -o "$T/w/wow.exe" -ladvapi32
-  "$CC32" -O2 -Wall "$W/wow_abi.c" -o "$T/w/wow_abi.exe" -lm
+  "$CC32" -O2 -Wall "$W/wow_abi.c" -o "$T/w/wow_abi.exe" -lm -lwintrust
   "$CC32" -O0 -Wall "$W/wow_seh.c" -o "$T/w/wow_seh.exe"
-  "$CC32" -O0 -Wall -DGUI -mwindows "$W/wow.c" -o "$T/gui/wow.exe" -luser32
+  "$CC32" -O0 -Wall -DGUI -mwindows "$W/wow.c" -o "$T/gui/wow.exe" -luser32 -lcomctl32
   "$PS" run --headless --timeout 5000 "$T/gui/wow.exe"
   echo "ok   wow.exe (headless GUI)"
 else echo "skip PE32: no $CC32"; fi

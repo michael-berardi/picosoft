@@ -1,18 +1,34 @@
 /* PE32 (i686) ABI thunk generator, struct marshalling, memory/stream bridge, and SEH/C++ EH.
- * Uses the generated sorted signature table in picosoft_wow_sigs.inc covering all Win64/CRT APIs. */
+ * Keep signature strings inline in read-only storage. Offsets, rather than
+ * two pointers per signature, avoid thousands of startup relocations. */
 typedef struct {
-    const char *name, *args;
+    u16 offset;
     char ret;
     u8 cc; /* 0 = stdcall, 1 = cdecl */
 } Import32;
 
+typedef struct {
+#define SIG(name, args, ret, cc) char sig_##name[sizeof(#name) + sizeof(args)];
 #include "picosoft_wow_sigs.inc"
+#undef SIG
+} SigPool;
+_Static_assert(sizeof(SigPool) <= UINT16_MAX, "PE32 signature offsets fit");
+static const char sig_pool[] =
+#define SIG(name, args, ret, cc) #name "\0" args "\0"
+#include "picosoft_wow_sigs.inc"
+#undef SIG
+;
+static const Import32 imports32[] = {
+#define SIG(name, args, ret, cc) {offsetof(SigPool, sig_##name), ret, cc},
+#include "picosoft_wow_sigs.inc"
+#undef SIG
+};
 
 static const Import32 *find_import32(const char *name) {
     size_t lo = 0, hi = sizeof imports32 / sizeof *imports32;
     while (lo < hi) {
         size_t mid = lo + (hi - lo) / 2;
-        int cmp = strcmp(imports32[mid].name, name);
+        int cmp = strcmp(sig_pool + imports32[mid].offset, name);
         if (cmp == 0) return imports32 + mid;
         if (cmp < 0) lo = mid + 1;
         else hi = mid;
@@ -990,7 +1006,29 @@ u64 ps_api32(Cpu *c, const char *name, ApiFn fn, u32 *pop) {
         return h;
     }
 
-    /* ---- General Signature-Table Thunk Generator (all 1,687 APIs) ---- */
+    /* MENUITEMINFO has five DWORDs followed by handles, item data,
+     * text and its length. The host only uses the submenu and text. */
+    if (IS(GetMenuItemInfoA) || IS(GetMenuItemInfoW) || IS(SetMenuItemInfoA) || IS(SetMenuItemInfoW) ||
+        IS(InsertMenuItemA) || IS(InsertMenuItemW)) {
+        *pop = 16;
+        u32 *mi = PTR(3);
+        if (!mi || mi[0] < 44) return fail(c, E_PARAM);
+        u64 wide[10] = {0};
+        memcpy(wide, mi, 20);
+        wide[3] = mi[5]; wide[7] = ptr32(mi[9]); wide[8] = mi[10];
+        u64 args[] = {a[0], a[1], a[2], (u64)wide};
+        u64 *prev = c->args32;
+        c->args32 = args;
+        u64 result = fn(c);
+        c->args32 = prev;
+        if (result && (IS(GetMenuItemInfoA) || IS(GetMenuItemInfoW))) {
+            memcpy(mi + 2, (u8 *)wide + 8, 12);
+            mi[5] = (u32)wide[3]; mi[10] = (u32)wide[8];
+        }
+        return result;
+    }
+
+    /* ---- General Signature-Table Thunk Generator ---- */
     const Import32 *imp = find_import32(name);
     if (!imp) ps_fatal(0xc0000139, "no PE32 thunk for %s", name);
 
@@ -1010,8 +1048,9 @@ u64 ps_api32(Cpu *c, const char *name, ApiFn fn, u32 *pop) {
     int fp_n = 0;
     u32 sp_idx = 0;
 
-    for (int j = 0; imp->args[j]; j++) {
-        char k = imp->args[j];
+    const char *signature = sig_pool + imp->offset + strlen(name) + 1;
+    for (int j = 0; signature[j]; j++) {
+        char k = signature[j];
         switch (k) {
         case 'i': args[j] = a[sp_idx++]; break;
         case 's': args[j] = (u64)(i64)(i32)a[sp_idx++]; break;

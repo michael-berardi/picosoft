@@ -12,9 +12,11 @@ typedef struct PsWaiter {
 
 typedef struct PsCond {
     PsWaiter *head, *tail;
+    pthread_cond_t indefinite;
+    unsigned blocked;
 } PsCond;
 
-#define PS_COND_INIT {0, 0}
+#define PS_COND_INIT {NULL, NULL, PTHREAD_COND_INITIALIZER, 0}
 
 static pthread_key_t g_kq_key;
 static pthread_once_t g_kq_once = PTHREAD_ONCE_INIT;
@@ -39,8 +41,12 @@ static int ps_thread_kq(void) {
     return fd;
 }
 
-static inline void ps_cond_init(PsCond *cv) { cv->head = cv->tail = NULL; }
-static inline void ps_cond_destroy(PsCond *cv) { cv->head = cv->tail = NULL; }
+static inline void ps_cond_init(PsCond *cv) {
+    cv->head = cv->tail = NULL;
+    cv->blocked = 0;
+    pthread_cond_init(&cv->indefinite, NULL);
+}
+static inline void ps_cond_destroy(PsCond *cv) { pthread_cond_destroy(&cv->indefinite); }
 
 static inline void ps_kq_wake(int kq) {
     struct kevent64_s ev;
@@ -50,7 +56,10 @@ static inline void ps_kq_wake(int kq) {
 
 static void ps_cond_signal(PsCond *cv) {
     PsWaiter *w = cv->head;
-    if (!w) return;
+    if (!w) {
+        if (cv->blocked) pthread_cond_signal(&cv->indefinite);
+        return;
+    }
     cv->head = w->next;
     if (!cv->head) cv->tail = NULL;
     w->next = NULL;
@@ -59,6 +68,7 @@ static void ps_cond_signal(PsCond *cv) {
 }
 
 static void ps_cond_broadcast(PsCond *cv) {
+    if (cv->blocked) pthread_cond_broadcast(&cv->indefinite);
     PsWaiter *w = cv->head;
     cv->head = cv->tail = NULL;
     while (w) {
@@ -72,6 +82,14 @@ static void ps_cond_broadcast(PsCond *cv) {
 
 static void ps_cond_wait_ns(PsCond *cv, pthread_mutex_t *m, u64 ns) {
     if (ns == 0) return;
+    /* There is no timer to coalesce for infinite waits. Avoid allocating
+     * a kernel queue and a descriptor for each new idle worker. */
+    if (ns == ~0ull) {
+        cv->blocked++;
+        pthread_cond_wait(&cv->indefinite, m);
+        cv->blocked--;
+        return;
+    }
     int kq = ps_thread_kq();
     if (kq < 0) return;
     PsWaiter w = {.kq = kq, .woken = false, .next = NULL};
@@ -81,18 +99,13 @@ static void ps_cond_wait_ns(PsCond *cv, pthread_mutex_t *m, u64 ns) {
 
     struct kevent64_s ch, out;
     memset(&out, 0, sizeof out);
-    bool armed = ns != ~0ull;
     int r;
-    if (armed) {
-        int64_t tns = ns > 86400000000000ull ? 86400000000000ll : (int64_t)ns;
-        EV_SET64(&ch, 2, EVFILT_TIMER, EV_ADD | EV_ONESHOT, NOTE_NSECONDS | NOTE_CRITICAL, tns, 0, 0, 0);
-        do r = kevent64(kq, &ch, 1, &out, 1, 0, NULL); while (r < 0 && errno == EINTR);
-        if (r <= 0 || out.filter != EVFILT_TIMER) {
-            EV_SET64(&ch, 2, EVFILT_TIMER, EV_DELETE, 0, 0, 0, 0, 0);
-            kevent64(kq, &ch, 1, NULL, 0, 0, NULL);
-        }
-    } else {
-        do r = kevent64(kq, NULL, 0, &out, 1, 0, NULL); while (r < 0 && errno == EINTR);
+    int64_t tns = ns > 86400000000000ull ? 86400000000000ll : (int64_t)ns;
+    EV_SET64(&ch, 2, EVFILT_TIMER, EV_ADD | EV_ONESHOT, NOTE_NSECONDS | NOTE_CRITICAL, tns, 0, 0, 0);
+    do r = kevent64(kq, &ch, 1, &out, 1, 0, NULL); while (r < 0 && errno == EINTR);
+    if (r <= 0 || out.filter != EVFILT_TIMER) {
+        EV_SET64(&ch, 2, EVFILT_TIMER, EV_DELETE, 0, 0, 0, 0, 0);
+        kevent64(kq, &ch, 1, NULL, 0, 0, NULL);
     }
 
     pthread_mutex_lock(m);

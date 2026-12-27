@@ -35,6 +35,8 @@
 #endif
 #ifdef __APPLE__
 #include <libkern/OSCacheControl.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
 #include <sys/sysctl.h>
 #endif
 
@@ -43,9 +45,9 @@ typedef unsigned __int128 u128;
 
 _Thread_local Cpu *ps_cpu;
 u64 ps_bias;
-static inline u64 guest(u64 a) { return ps_bias ? (u32)a : a; }
+static inline u64 guest(u64 a) { return PS_UNLIKELY(ps_bias) ? (u32)a : a; }
 static inline u64 host(u64 a) { return ps_bias + guest(a); }
-#define WORD (ps_bias ? 4 : 8)
+#define WORD (PS_UNLIKELY(ps_bias) ? 4 : 8)
 static atomic_uint g_gen = 1;
 static u64 g_thunk_n;
 static const ApiDef *g_api, *g_api_end;
@@ -61,10 +63,12 @@ typedef struct Block {
 } Block;
 typedef struct Op {
     const void *h;
-    i64 disp;
-    u64 imm, rip, tgt;
+    /* Direct branches (including fused register comparisons) never use an EA.
+     * Cached links are signed byte distances within this pool, zero if cold. */
+    union { i64 disp; u64 tgt; };
+    u64 imm, rip;
     union { u64 nxt; void *fn; };
-    Block *l0, *l1;
+    i32 l0, l1;
     u16 id;
     u8 reg, rm, base, idx, scale, seg, sz, cc, rep, mem, lock, a32;
 } Op;
@@ -144,10 +148,27 @@ static inline void set_rco(Cpu *c, u64 r, bool cf, bool of, u32 lg) { c->ccr = r
 static inline u32 lg2(u32 sz) { return (u32)__builtin_ctz(sz); }
 static inline u64 maskof(u32 sz) { return sz == 8 ? ~0ull : (1ull << (sz * 8)) - 1; }
 static inline u64 ea(const Cpu *c, const Op *o) { return host(c->r[o->base] + (c->r[o->idx] << o->scale) + c->r[o->seg] + (u64)o->disp); }
+#define SHARED 0x7FFE0000ull
+static u64 shared_scalar(u64 at, u32 n);
 static inline u64 rdmem(Cpu *c, const Op *o, u64 a, u32 sz) {
     u64 v = 0;
     a = host(a);
     c->cur = o;
+    /* Windows KUSER_SHARED_DATA lives below the Mac's 4 GiB page zero.
+     * Supply scalar reads directly, without a host signal per clock read. */
+    if (PS_UNLIKELY(a - SHARED < 4096) && sz <= 8 && a - SHARED + sz <= 4096) return shared_scalar(a, sz);
+#if defined(__aarch64__)
+    /* Aligned scalar accesses use acquire/release directly.
+     * Unaligned accesses still need fences for multithreaded guests. */
+    if (c->multi && !(a & (sz - 1))) {
+        switch (sz) {
+        case 1: return __atomic_load_n((u8 *)a, __ATOMIC_ACQUIRE);
+        case 2: return __atomic_load_n((u16 *)a, __ATOMIC_ACQUIRE);
+        case 4: return __atomic_load_n((u32 *)a, __ATOMIC_ACQUIRE);
+        case 8: return __atomic_load_n((u64 *)a, __ATOMIC_ACQUIRE);
+        }
+    }
+#endif
     switch (sz) {
     case 1: v = *(volatile u8 *)a; break;
     case 2: { u16 t; memcpy(&t, (void *)a, 2); v = t; break; }
@@ -159,8 +180,19 @@ static inline u64 rdmem(Cpu *c, const Op *o, u64 a, u32 sz) {
 }
 static inline void wrmem(Cpu *c, const Op *o, u64 a, u32 sz, u64 v) {
     c->cur = o;
+    a = host(a);
+#if defined(__aarch64__)
+    if (c->multi && !(a & (sz - 1))) {
+        switch (sz) {
+        case 1: __atomic_store_n((u8 *)a, (u8)v, __ATOMIC_RELEASE); return;
+        case 2: __atomic_store_n((u16 *)a, (u16)v, __ATOMIC_RELEASE); return;
+        case 4: __atomic_store_n((u32 *)a, (u32)v, __ATOMIC_RELEASE); return;
+        case 8: __atomic_store_n((u64 *)a, v, __ATOMIC_RELEASE); return;
+        }
+    }
+#endif
     if (PS_UNLIKELY(c->multi)) FENCE_ST();
-    memcpy((void *)host(a), &v, sz);
+    memcpy((void *)a, &v, sz);
 }
 static inline u64 getr(const Cpu *c, u32 n, u32 sz) {
     switch (sz) {
@@ -1060,6 +1092,9 @@ static __attribute__((noinline)) void interp(Cpu *c) {
     static const void *const labels[] = {OPLIST(LABEL)};
 #undef LABEL
     if (!c) { g_labels = labels; return; }
+    /* The address model is fixed for the entire process. Keep the bias
+     * live across handler calls rather than fetching it on each branch. */
+    const u64 bias = ps_bias;
     u64 *const r = c->r;
     Xmm *const x = c->x;
     const Op *o;
@@ -1068,9 +1103,14 @@ static __attribute__((noinline)) void interp(Cpu *c) {
 #define NEXT do { o++; DISPATCH; } while (0)
 #define GO(link, addr) do { \
         if (PS_UNLIKELY(c->gen != atomic_load_explicit(&g_gen, memory_order_relaxed))) { c->rip = o->addr; goto lookup; } \
-        Block *b_ = atomic_load_explicit((_Atomic(Block *) *)(uintptr_t)&o->link, memory_order_acquire); \
-        if (PS_UNLIKELY(!b_)) { u32 pid_ = c->pool_id; c->cur = o; b_ = find(c, o->addr); if (pid_ == c->pool_id) atomic_store_explicit((_Atomic(Block *) *)(uintptr_t)&o->link, b_, memory_order_release); } \
-        o = b_->ops; DISPATCH; } while (0)
+        i32 delta_ = __atomic_load_n(&o->link, __ATOMIC_ACQUIRE); \
+        if (PS_LIKELY(delta_)) { o = (const Op *)((const u8 *)o + delta_); } \
+        else { \
+            u32 pid_ = c->pool_id; c->cur = o; const Op *dest_ = find(c, o->addr)->ops; \
+            if (pid_ == c->pool_id) __atomic_store_n((i32 *)&o->link, (i32)((const u8 *)dest_ - (const u8 *)o), __ATOMIC_RELEASE); \
+            o = dest_; \
+        } \
+        DISPATCH; } while (0)
 #define GR1(n) (((u8 *)r)[n])
 #define GR2(n) ((u16)r[n])
 #define GR4(n) ((u32)r[n])
@@ -1146,7 +1186,7 @@ static __attribute__((noinline)) void interp(Cpu *c) {
 #define SSEM(S) L(SSE_RM##S): { Xmm t; const Xmm *s = sse_src(c, o, &t, S); ((SseFn)o->fn)(&x[o->reg], s, (u32)o->imm, c); NEXT; }
 
 lookup: {
-        u64 rip = c->rip = host(c->rip);
+        u64 rip = c->rip = bias ? bias + (u32)c->rip : c->rip;
         Block *b = PS_LIKELY(c->gen == atomic_load_explicit(&g_gen, memory_order_relaxed)) ? c->tab[L1HASH(rip)] : NULL;
         if (PS_UNLIKELY(!b || b->rip != rip)) b = find(c, rip);
         o = b->ops;
@@ -1238,8 +1278,7 @@ lookup: {
         if (ps_bias) {
             u32 cleanup = 0;
             const char *name = ps_thunk_name(o->imm);
-            if (!name) ((ApiFn)o->fn)(c);
-            u64 result = ps_api32(c, name, (ApiFn)o->fn, &cleanup);
+            u64 result = name ? ps_api32(c, name, (ApiFn)o->fn, &cleanup) : ((ApiFn)o->fn)(c);
             if (c->mxcsr & 0x6000) set_mxcsr(c,c->mxcsr);
             ps_drop_temps(c,c->frame->temp_floor);
             r[RAX] = (u32)result;
@@ -1621,6 +1660,7 @@ static bool decode_one(Dec *d, Op *o) {
 }
 
 #define ARENA_OPS (512u * 1024)
+_Static_assert(sizeof(Op) == 64 && ARENA_OPS * sizeof(Op) < INT32_MAX, "pool links fit in 32 bits");
 typedef struct CodePool {
     Block **tab;
     Op *arena, *at, *end;
@@ -1672,6 +1712,10 @@ static void pool_release(void *vp) {
 void ps_code_changed(void) { atomic_fetch_add(&g_gen, 1); }
 
 static Block *find(Cpu *c, u64 rip) {
+    /* A new direct edge often targets code already visited through a
+     * different branch. Avoid taking the decoder lock for an L1 hit. */
+    Block *hit = c->tab[L1HASH(rip)];
+    if (hit && hit->rip == rip && c->gen == atomic_load_explicit(&g_gen, memory_order_acquire)) return hit;
     pthread_mutex_lock(&g_cache_mu);
     g_tls_cache_locked = true;
     u32 gen = atomic_load_explicit(&g_gen, memory_order_acquire);
@@ -1779,7 +1823,7 @@ static Block *find(Cpu *c, u64 rip) {
         }
     }
 #if defined(__aarch64__)
-    if (jit_enabled && !ps_bias && o-first>1 && o[-1].tgt==rip && o[-1].id>=OP_CJRR4_0 && o[-1].id<=OP_CJRI8_15) {
+    if (jit_enabled && !ps_bias && o-first>1 && o[-1].id>=OP_CJRR4_0 && o[-1].id<=OP_CJRI8_15 && o[-1].tgt==rip) {
         b->last=o-1;
         first->h=g_labels[OP_HOT];
     }
@@ -1800,10 +1844,15 @@ static atomic_uint g_missing_n;
 static pthread_mutex_t g_missing_lock = PTHREAD_MUTEX_INITIALIZER;
 static ApiFn g_extra[64];
 static u32 g_extra_n;
-static const ApiDef **g_sorted;
+static u16 *g_api_ht;
+static u32 g_api_mask;
 static u8 *g_stubs;                 /* callable code for ARM64 guests */
 
-static int by_name(const void *a, const void *b) { return strcmp((*(const ApiDef *const *)a)->name, (*(const ApiDef *const *)b)->name); }
+static inline u32 api_hash(const char *s) {
+    u32 h = 2166136261u;
+    for (; *s; s++) { h ^= (u8)*s; h *= 16777619u; }
+    return h;
+}
 /* Ids: 0 return-to-host, then 64 internal, the API table, and names that are not implemented. */
 #define API_AT 65u
 static u64 thunk_at(u32 id) { return g_stubs ? (u64)g_stubs + id * 16ull : PS_THUNK_BASE + id * 16ull; }
@@ -1825,9 +1874,14 @@ u64 ps_missing_name(const Cpu *c) {
     return (u64)g_missing[id - API_AT - api_count()];
 }
 static const ApiDef *api_find(const char *name) {
-    ApiDef key = {name, NULL};
-    const ApiDef *k = &key, **r = bsearch(&k, g_sorted, api_count(), sizeof *g_sorted, by_name);
-    return r ? *r : NULL;
+    u32 slot = api_hash(name) & g_api_mask;
+    for (;;) {
+        u16 idx = g_api_ht[slot];
+        if (!idx) return NULL;
+        const ApiDef *d = &g_api[idx - 1];
+        if (!strcmp(d->name, name)) return d;
+        slot = (slot + 1) & g_api_mask;
+    }
 }
 #if defined(__aarch64__)
 extern void ps_arm_save(void), ps_arm_jump(void);
@@ -1844,7 +1898,10 @@ u64 ps_thunk_fn(ApiFn f) {
     pthread_mutex_lock(&g_missing_lock);
     u32 i = 0;
     while (i < g_extra_n && g_extra[i] != f) i++;
-    if (i == g_extra_n && g_extra_n < 64) g_extra[g_extra_n++] = f;
+    if (i == g_extra_n) {
+        if (i == sizeof g_extra / sizeof *g_extra) ps_fatal(1, "internal callback table full");
+        g_extra[g_extra_n++] = f;
+    }
     pthread_mutex_unlock(&g_missing_lock);
     return thunk_at(i + 1);
 }
@@ -1868,13 +1925,19 @@ static u64 missing_thunk(const char *dll, const char *name) {
     return thunk_at(API_AT + api_count() + i);
 }
 static void thunks_init(void) {
-    if (g_sorted) return;
+    if (g_api_ht) return;
     ps_api_table(&g_api, &g_api_end);
-    u32 n = api_count();
-    g_sorted = malloc(n * sizeof *g_sorted);
-    if (!g_sorted) ps_fatal(1, "out of memory");
-    for (u32 i = 0; i < n; i++) g_sorted[i] = &g_api[i];
-    qsort(g_sorted, n, sizeof *g_sorted, by_name);
+    u32 n = api_count(), cap = 256;
+    if (n > UINT16_MAX) ps_fatal(1, "too many builtin APIs");
+    while (cap < n * 2) cap <<= 1;
+    g_api_ht = calloc(cap, sizeof *g_api_ht);
+    if (!g_api_ht) ps_fatal(1, "out of memory");
+    g_api_mask = cap - 1;
+    for (u32 i = 0; i < n; i++) {
+        u32 slot = api_hash(g_api[i].name) & g_api_mask;
+        while (g_api_ht[slot]) slot = (slot + 1) & g_api_mask;
+        g_api_ht[slot] = (u16)(i + 1);
+    }
     g_thunk_n = API_AT + n + MISSING_MAX;
 #if defined(__aarch64__)
     const char *jit=getenv("PICOSOFT_JIT");
@@ -1994,10 +2057,22 @@ static void *map_guest(u64 hint, u64 size) { /* 64 KB aligned, as Windows alloca
     if (!hpg) hpg = 4096;
     size = (size + hpg - 1) & ~(hpg - 1);
     if (ps_bias) return arena_map(hint, size);
-    void *p = mmap((void *)hint, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-    if (p == MAP_FAILED) return NULL;
-    if (((u64)p & (PAGE - 1)) == 0) return p;
-    munmap(p, size);
+    void *p;
+    if (hint) {
+        p = mmap((void *)hint, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (p != MAP_FAILED) {
+            if (((u64)p & (PAGE - 1)) == 0) return p;
+            munmap(p, size);
+        }
+    }
+#ifdef __APPLE__
+    /* Let the kernel align anonymous stacks and images, instead of mapping
+     * an extra 64 KiB and tearing off both ends for every thread. */
+    mach_vm_address_t base = 0;
+    if (mach_vm_map(mach_task_self(), &base, size, PAGE - 1, VM_FLAGS_ANYWHERE,
+                    MEMORY_OBJECT_NULL, 0, FALSE, VM_PROT_READ | VM_PROT_WRITE,
+                    VM_PROT_ALL, VM_INHERIT_DEFAULT) == KERN_SUCCESS) return (void *)base;
+#endif
     p = mmap(NULL, size + PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (p == MAP_FAILED) return NULL;
     u64 a = ((u64)p + PAGE - 1) & ~(PAGE - 1), pre = a - (u64)p, post = PAGE - pre;
@@ -2271,7 +2346,6 @@ static bool native_fault(Cpu *c, u64 *x, u64 *fp, u64 *lr, u64 *sp, u64 *pc, u32
 #else
 u64 ps_arm_pf_mask(void) { return 0; }
 #endif
-#define SHARED 0x7FFE0000ull
 static u8 g_shared[0x1000];
 static atomic_flag g_shared_spin = ATOMIC_FLAG_INIT;
 static void shared_fill(u8 *o) {
@@ -2303,18 +2377,29 @@ static void shared_fill(u8 *o) {
 #endif
     for (int i = 0; i < 64; i++) o[0x274 + i] = i == 6 || i == 8 || i == 10 || i == 12 || i == 13 || i == 14 || i == 23 || i == 36 || i == 37 || i == 38;
 }
+static u64 shared_scalar(u64 at, u32 n) {
+    /* The two frequently read 64-bit clocks need no shared scratch space. */
+    if (n == 8 && (at == SHARED + 8 || at == SHARED + 0x14)) {
+        struct timespec t;
+        bool wall = at == SHARED + 0x14;
+        clock_gettime(wall ? CLOCK_REALTIME : CLOCK_MONOTONIC, &t);
+        return (u64)t.tv_sec * 10000000 + (u64)t.tv_nsec / 100 + (wall ? 116444736000000000ull : 0);
+    }
+    u64 v = 0;
+    while (atomic_flag_test_and_set_explicit(&g_shared_spin, memory_order_acquire)) {}
+    shared_fill(g_shared);
+    memcpy(&v, g_shared + (at - SHARED), n);
+    atomic_flag_clear_explicit(&g_shared_spin, memory_order_release);
+    return v;
+}
 #if defined(__aarch64__)
 static bool shared_read(u32 i, u64 at, u64 *x) { /* the host instruction that faulted, if it is a plain load */
     u32 sz = i >> 30, opc = i >> 22 & 3, d = i & 31;
     bool imm = (i & 0x3F000000) == 0x39000000, near = (i & 0x3F200C00) == 0x38000000, idx = (i & 0x3F200C00) == 0x38200800, acq = (i & 0x3FFFFC00) == 0x08DFFC00, rcpc = (i & 0x3FFFFC00) == 0x38BFC000;
     if (!(imm || near || idx || acq || rcpc) || (!acq && !rcpc && !opc)) return false;
     u32 n = 1u << sz;
-    u64 v = 0;
     if (at - SHARED + n > sizeof g_shared) return false;
-    while (atomic_flag_test_and_set_explicit(&g_shared_spin, memory_order_acquire)) {}
-    shared_fill(g_shared);
-    memcpy(&v, g_shared + (at - SHARED), n);
-    atomic_flag_clear_explicit(&g_shared_spin, memory_order_release);
+    u64 v = shared_scalar(at, n);
     if (!acq && !rcpc && opc >= 2 && sz < 3) { int k = 64 - 8 * (int)n; v = (u64)((i64)(v << k) >> k); if (opc == 3) v = (u32)v; }
     if (d != 31) x[d] = v;
     return true;
@@ -2402,7 +2487,7 @@ static void on_signal(int sig, siginfo_t *si, void *ucv) {
 }
 void ps_signals(void) {
 #if defined(__aarch64__)
-    arm_features_init();
+    if (ps_cpu && ps_cpu->native) arm_features_init();
 #endif
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
@@ -2897,12 +2982,12 @@ _Noreturn void ps_dispatch(Cpu *c, u8 *rec, u8 *ctx) {
     u64 info[5];
     memcpy(info, rec + 24, sizeof info);
     if (!CTXPC(ctx) && ps_not_found[0]) ps_fatal(code, "the program called a function that does not exist; the last one it looked for in vain was %s", ps_not_found);
-    if (code == 0xC0000005 && info[2] < 0x10000 && ps_vm_fail_addr) {
+    if (code == 0xC0000005 && info[2] < 0x10000 && c->failed_reserve) {
         Module *fm = ps_module_at(CTXPC(ctx));
-        if (!ps_vm_fail_mod[0] || (fm && !strcmp(fm->name, ps_vm_fail_mod)))
-            ps_fatal(code, "fixed-address VirtualAlloc(0x%llx, %llu MiB) in %s was refused by the host virtual memory layout (unmappable address range on this OS)",
-                     (unsigned long long)ps_vm_fail_addr, (unsigned long long)(ps_vm_fail_size >> 20),
-                     fm ? fm->name : (ps_vm_fail_mod[0] ? ps_vm_fail_mod : "program"));
+        if (fm && fm == c->reserve_caller)
+            ps_fatal(code, "unhandled exception 0x%08X at %s (address 0x%llx); last fixed-address VirtualAlloc(0x%llx, %llu bytes) in %s failed: host range unavailable",
+                     code, where(CTXPC(ctx), b, sizeof b), (unsigned long long)info[2],
+                     (unsigned long long)c->failed_reserve, (unsigned long long)c->reserve_size, fm->name);
     }
     if (code == 0xC0000005 && info[1] <= 1)
         ps_fatal(code, "unhandled exception 0x%08X at %s: cannot %s address 0x%llx", code, where(CTXPC(ctx), b, sizeof b), info[1] ? "write" : "read", (unsigned long long)info[2]);
@@ -3120,6 +3205,22 @@ static bool native_prepare(Module *m, const u8 *sec, u32 nsec, const u8 *file, s
 static void native_stubs(void);
 #endif
 #define BAD(...) do { snprintf(err, errn, __VA_ARGS__); goto fail; } while (0)
+/* MinGW and Go keep DWARF in read-only discardable sections named via
+ * the COFF string table. Reserve their RVAs but do not copy in debug data. */
+static bool discard_debug(const u8 *co, const u8 *file, size_t len, const u8 *s) {
+    if ((rd32(s + 36) & 0xe2000000u) != 0x42000000u || s[0] != '/') return false;
+    u64 strings = rd32(co + 8) + 18ull * rd32(co + 12);
+    if (!strings || strings + 4 > len) return false;
+    u32 off = 0;
+    for (int i = 1; i < 8 && s[i]; i++) {
+        if (s[i] < '0' || s[i] > '9') return false;
+        off = off * 10 + s[i] - '0';
+    }
+    u32 size = rd32(file + strings);
+    if (off < 4 || off + 8 > size || strings + size > len) return false;
+    const u8 *name = file + strings + off;
+    return !memcmp(name, ".debug_", 7) || !memcmp(name, ".zdebug_", 8);
+}
 Module *ps_load(const char *path, bool exe, char *err, size_t errn) {
     pthread_once(&g_load_once, load_init);
     thunks_init();
@@ -3191,16 +3292,22 @@ Module *ps_load(const char *path, bool exe, char *err, size_t errn) {
     for (u32 i = 0; i < nsec; i++) {
         const u8 *s = sec + 40 * i;
         u32 vs = rd32(s + 8), va = rd32(s + 12), rs = rd32(s + 16), rp = rd32(s + 20);
+        /* Validate the raw range even for discardable debug data. */
+        u32 n = vs && vs < rs ? vs : rs;
+        if (n && (rp > flen || n > flen - rp || !in_image(m, va, n))) BAD("%s is cut short or damaged", path);
+        if (discard_debug(co, f, flen, s)) {
+            bool keep = false;
+            for (u32 j = 0; j < ndir; j++)
+                if (DIR(j,1) && DIR(j,0) >= va && DIR(j,0) - va < (vs > rs ? vs : rs)) keep = true;
+            if (!keep) continue;
+        }
         if ((rd32(s+36) & 0x20000000) && (vs || rs)) {
             u32 len = vs ? vs : rs;
             if (!in_image(m, va, len)) BAD("executable section outside image");
             m->exec[m->exec_n].lo = va;
             m->exec[m->exec_n++].hi = va + len;
         }
-        u32 n = vs && vs < rs ? vs : rs;
-        if (!n) continue;
-        if (rp > flen || n > flen - rp || !in_image(m, va, n)) BAD("%s is cut short or damaged", path);
-        memcpy(m->base + va, f + rp, n);
+        if (n) memcpy(m->base + va, f + rp, n);
     }
     u32 entry = rd32(op + 16);
     if (entry) { if (!in_image(m, entry, 1)) BAD("%s has damaged headers", path); m->entry = (u64)m->base + entry; }
@@ -3594,12 +3701,16 @@ static u8 *arm_reachable(Module *m, const u8 *file, size_t len, u32 section, u32
         }
     }
     while(top) {
-        u32 k=todo[--top], ins=rd32(m->base+va+k*4);
+        /* Fall through straight-line code in place instead of pushing and
+         * immediately popping every single instruction. */
+        u32 k = todo[--top], ins;
+    visit:
+        ins = rd32(m->base + va + k*4);
         if((ins&0x9f000000u)==0x90000000u && k+2<words) {
             u32 rd=ins&31u, ins2=rd32(m->base+va+(k+1)*4), ins3=rd32(m->base+va+(k+2)*4);
             if((ins2&0xffc003ffu)==(0x91000000u|(rd<<5)|rd) && (ins3&0xffdfffffu)==(0xd61f0000u|(rd<<5))) {
                 u32 imm21=(((ins>>5)&0x7ffffu)<<2)|((ins>>29)&3u);
-                i64 target=(i64)((va+k*4)&~4095u)+((i64)((i32)(imm21<<11)>>11)<<12)+((ins2>>10)&0xfffu);
+                i64 target=(i64)((va+k*4)&~4095u)+((i64)((i32)(imm21<<11)>>11)*4096)+((ins2>>10)&0xfffu);
                 if(target>=(i64)va && target<(i64)(va+size)) SEED((u32)(target-va));
             }
         }
@@ -3609,7 +3720,7 @@ static u8 *arm_reachable(Module *m, const u8 *file, size_t len, u32 section, u32
         } else if((ins&0xff000010)==0x54000000 || (ins&0x7e000000)==0x34000000) SEED(k*4+((i32)(ins<<8)>>11));
         else if((ins&0x7e000000)==0x36000000) SEED(k*4+((i32)(ins<<13)>>16));
         else if((ins&0xfffffc1f)==0xd61f0000 || (ins&0xfffffc1f)==0xd65f0000 || !ins)continue;
-        SEED(k*4+4);
+        if (++k < words && !seen[k]) { seen[k] = 1; goto visit; }
     }
 #undef SEED
     free(todo);return seen;
@@ -3628,8 +3739,9 @@ static bool native_prepare(Module *m, const u8 *sec, u32 nsec, const u8 *file, s
         if (!seen) {free(add);snprintf(err,errn,"out of memory");return false;}
         u32 *w = (u32 *)(void *)(m->base + va);
         for (u32 k = 0; k < n / 4; k++) {
-            if (!seen[k]) continue;
             u32 in = w[k];
+            if (((in >> 5) & 31u) != 18 && (in & 0xffffffe0u) != 0xaa1203e0u) continue;
+            if (!seen[k]) continue;
             bool hit = (in & 0xFFFFFFE0) == 0xAA1203E0 || (in & 0xFFC003E0) == (0x91000000u | 18 << 5) || (in & 0xFFC003E0) == (0xF9400000u | 18 << 5)
                 || (in & 0xFFC003E0) == (0xB9400000u | 18 << 5) || (in & 0xFFC003E0) == (0xF9000000u | 18 << 5) || (in & 0xFFC003E0) == (0xB9000000u | 18 << 5);
             if (!hit) continue;

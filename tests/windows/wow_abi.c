@@ -6,6 +6,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <windows.h>
+#include <wintrust.h>
+#include <softpub.h>
 
 static int __cdecl cmp_int(const void *a, const void *b) {
     int x = *(const int *)a, y = *(const int *)b;
@@ -111,5 +113,24 @@ int main(void) {
     CloseHandle(dup);
     CloseHandle(evh);
 
+    WCHAR root[8];
+    if (!GetVolumePathNameW(L"C:\\windows", root, 8) || wcscmp(root, L"C:\\")) return 25;
+    typedef LONG (WINAPI *CreateJob)(HANDLE *, DWORD, void *);
+    CreateJob make_job = (CreateJob)(void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtCreateJobObject");
+    struct { HANDLE job; DWORD sentinel; } state = {NULL, 0x12345678};
+    if (!make_job || make_job(&state.job, JOB_OBJECT_ALL_ACCESS, NULL) ||
+        state.sentinel != 0x12345678 || !CloseHandle(state.job)) return 26;
+
+    /* The file/union pointers and the state handle are four bytes each. */
+    WCHAR exe[MAX_PATH];
+    if (!GetModuleFileNameW(NULL, exe, MAX_PATH)) return 27;
+    WINTRUST_FILE_INFO fi = {.cbStruct = sizeof fi, .pcwszFilePath = exe};
+    WINTRUST_DATA wd = {.cbStruct = sizeof wd, .dwUIChoice = WTD_UI_NONE,
+        .dwUnionChoice = WTD_CHOICE_FILE, .dwStateAction = WTD_STATEACTION_VERIFY};
+    wd.pFile = &fi;
+    GUID action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    if (WinVerifyTrust(NULL, &action, &wd) != TRUST_E_NOSIGNATURE) return 28;
+    wd.dwStateAction = WTD_STATEACTION_CLOSE;
+    if (WinVerifyTrust(NULL, &action, &wd) || wd.hWVTStateData) return 29;
     return 0;
 }

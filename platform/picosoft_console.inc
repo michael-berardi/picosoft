@@ -711,6 +711,7 @@ static void crt_tz_refresh(void) {
 }
 static void crt_tz_init(void) { pthread_once(&g_tz_once, crt_tz_refresh); }
 API(__timezone) { (void)c; crt_tz_init(); return (u64)&g_crt_timezone; }
+ALIAS(__p__timezone, __timezone)
 API(__daylight) { (void)c; crt_tz_init(); return (u64)&g_crt_daylight; }
 API(__tzname) { (void)c; crt_tz_init(); return (u64)g_crt_tzname; }
 API(__p__pgmptr) { (void)c; return (u64)&g_pgmptr; }
@@ -872,20 +873,7 @@ static i64 crt_spawn(Cpu *c, int mode, const char *cmdname, char *const *argv, c
         ev = need(calloc((size_t)n + 1, sizeof *ev));
         for (int i = 0; i < n; i++) ev[i] = envp[i];
     }
-    size_t cf_cap = 4096, cf_pos = 0;
-    char *cf_env = need(malloc(cf_cap));
-    cf_pos = (size_t)snprintf(cf_env, cf_cap, "PICOSOFT_CRT_FDS=");
-    pthread_mutex_lock(&g_lock);
-    for (int i = 3; i < 2048; i++) {
-        if (!g_fd[i].used) continue;
-        Obj *fo = h_raw(g_fd[i].h);
-        if (!fo || !fo->inherit) continue;
-        u32 flb = 1u | (g_fd[i].text ? 0x80u : 0u) | (g_fd[i].append ? 0x20u : 0u);
-        if (cf_pos + 40 > cf_cap) { cf_cap *= 2; cf_env = need(realloc(cf_env, cf_cap)); }
-        cf_pos += (size_t)snprintf(cf_env + cf_pos, cf_cap - cf_pos, "%s%d:%llx:%x", cf_pos > 17 ? "," : "", i, (unsigned long long)g_fd[i].h, flb);
-    }
-    pthread_mutex_unlock(&g_lock);
-    if (cf_pos == 17) { free(cf_env); cf_env = NULL; }
+    char *cf_env = crt_fds_env_build();
     tls_spawn_inherit = true;
     tls_crt_fds = cf_env;
     Obj *o = spawn(c, exe, cmdline, ev, NULL, fds, NULL);

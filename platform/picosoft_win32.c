@@ -322,7 +322,7 @@ static u32 g_hn;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;   /* handles and everything that can be waited for */
 static PsCond g_cond = PS_COND_INIT;
 static u32 g_multi_waiters;
-/* Only mixed socket/object waits need a self-pipe. A private write end for
+/* Mixed and alertable file waits need a self-pipe. A private write end for
  * each waiter avoids losing a broadcast to a different thread. */
 typedef struct PollWait { int fd; struct PollWait *next; } PollWait;
 static PollWait *g_poll_wait;
@@ -348,7 +348,7 @@ static u64 h_add(Obj *o) {
 }
 static Obj *h_raw(u64 h) { u32 i = (u32)h / 4; return h >> 32 || i >= g_hn ? NULL : g_h[i]; } /* the low two bits are the program's to use */
 static Obj *g_self_thread(Cpu *c) { return c->thread; }
-static Obj g_self_proc = {.type = T_PROC, .refs = 1 << 20, .fd = -1, .exit = 259};
+static Obj g_self_proc = {.type = T_PROC, .refs = 1 << 20, .fd = -1, .exit = 259, .cv = PS_COND_INIT};
 static void port_free(void *vp);
 static void reg_flush(void);
 static void h_put(Obj *o);
@@ -1278,12 +1278,13 @@ AW(OpenFileMapping) {
     const char *name = str_in(c, W, A(2));
     return !name || !*name ? fail(c, E_PARAM) : mapping_named(c, name, 0, U(0), false, NULL);
 }
-typedef struct Region { struct Region *next; u64 base, size; u32 prot, type; u16 *commit; Obj *mapping; } Region; /* commit: protection (incl. PAGE_GUARD) per 4 KB, zero if reserved */
+typedef struct Region { struct Region *next; u64 base, size; u32 prot, type; u16 *commit; Obj *mapping; bool had_code; } Region; /* commit: protection (incl. PAGE_GUARD) per 4 KB, zero if reserved */
 static Region *g_regions;
 static pthread_rwlock_t g_rl = PTHREAD_RWLOCK_INITIALIZER;
 static void region_add(u64 b, u64 n, u32 prot, u32 type, bool commit_all, Obj *mapping) {
     Region *r = need(calloc(1, sizeof *r));
     r->mapping = mapping;
+    r->had_code = commit_all && (prot & 0xf0);
     r->base = b; r->size = n; r->prot = prot; r->type = type; r->commit = need(calloc(n / 4096 + 1, sizeof(u16)));
     if (commit_all) { u16 pv = (u16)(prot & 0x3ffu); for (u64 i = 0; i < n / 4096; i++) r->commit[i] = pv; }
     pthread_rwlock_wrlock(&g_rl);
@@ -1313,8 +1314,7 @@ static u64 region_free(u64 a, bool exact) {
     for (Region **p = &g_regions; *p; p = &(*p)->next)
         if (exact ? (*p)->base == a : (a - (*p)->base < (*p)->size)) {
             Region *r = *p; *p = r->next;
-            bool code = false;
-            if (r->commit) { u64 np = r->size / 4096; for (u64 i = 0; i < np; i++) if (r->commit[i] & 0xf0) { code = true; break; } }
+            bool code = r->had_code; /* never scan untouched pages of large reservations */
             pthread_rwlock_unlock(&g_rl);
             if (code) ps_code_changed();
             munmap((void *)r->base, r->size); h_put(r->mapping); free(r->commit); free(r); return 1;
@@ -1441,7 +1441,7 @@ API(OutputDebugStringA) { (void)c; return 0; }
 ALIAS(OutputDebugStringW, OutputDebugStringA)
 
 /* ---- environment and command line ---- */
-static char **g_env;
+static char **g_env, **g_cenv;
 static int g_envn;
 static void env_sync_locked(void);
 static pthread_mutex_t g_env_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -1457,7 +1457,7 @@ static void env_set(const char *k, const char *v) {
         if (i < 0) { g_env = need(realloc(g_env, (size_t)(g_envn + 2) * sizeof *g_env)); i = g_envn++; g_env[g_envn] = NULL; }
         g_env[i] = t; /* the old text may still be in use by the C library's getenv */
     }
-    env_sync_locked();
+    if (g_cenv) env_sync_locked();
     pthread_mutex_unlock(&g_env_lock);
 }
 static const char *env_get(const char *k) { pthread_mutex_lock(&g_env_lock); int i = env_find(k, strlen(k)); const char *v = i < 0 ? NULL : g_env[i] + strlen(k) + 1; pthread_mutex_unlock(&g_env_lock); return v; }
@@ -1468,9 +1468,15 @@ AW(GetEnvironmentStrings) {
     size_t n = 1, at = 0;
     pthread_mutex_lock(&g_env_lock);
     if (g_envn) qsort(g_env, (size_t)g_envn, sizeof *g_env, env_cmp);
-    for (int i = 0; i < g_envn; i++) n += str_units(W, g_env[i]);
+    /* UTF-16 never needs more units than the UTF-8 input has bytes. */
+    for (int i = 0; i < g_envn; i++) n += strlen(g_env[i]) + 1;
     u8 *b = need(calloc(n + 1, W ? 2 : 1));
-    for (int i = 0; i < g_envn; i++) { u32 k = str_units(W, g_env[i]); if (W) ps_utf8_to_16(g_env[i], -1, (u16 *)(void *)b + at, k); else memcpy(b + at, g_env[i], k); at += k; }
+    for (int i = 0; i < g_envn; i++) {
+        u32 k = (u32)strlen(g_env[i]) + 1;
+        if (W) k = ps_utf8_to_16(g_env[i], -1, (u16 *)(void *)b + at, k);
+        else memcpy(b + at, g_env[i], k);
+        at += k;
+    }
     pthread_mutex_unlock(&g_env_lock);
     return (u64)b;
 }
@@ -1607,6 +1613,7 @@ static void protect(u64 a, u64 n, int prot) { /* whole host pages only; a shared
 /* macOS may group four guest pages into one hardware page. Apply the
  * union of their permissions; instruction fetch still checks each page. */
 static bool region_protect(Region *r, u64 lo, u64 hi, u16 prot) {
+    if (prot & 0xf0) r->had_code = true;
     u64 page = lo & ~(g_pg-1);
     while (page < hi) {
         int perms = 0;
@@ -1651,7 +1658,7 @@ API(VirtualAlloc) {
         /* Non-executable heap commits (common in Go) do not invalidate
          * the process-wide translated code pool. Check both directions. */
         bool code = prot & 0xf0;
-        for (u64 p=lo; !code && p<hi; p+=4096) code = r->commit[(p-r->base)/4096] & 0xf0;
+        for (u64 p=lo; r->had_code && !code && p<hi; p+=4096) code = r->commit[(p-r->base)/4096] & 0xf0;
         bool ok = region_protect(r,lo,hi,(u16)(prot & 0x3ffu));
         pthread_rwlock_unlock(&g_rl);
         if (!ok) return fail_errno(c);
@@ -1670,36 +1677,49 @@ API(VirtualAlloc) {
         if (mach_vm_allocate(mach_task_self(), &ma, (mach_vm_size_t)n, VM_FLAGS_FIXED) == KERN_SUCCESS) {
             p = (u8 *)ma;
             if (mprotect(p, n, pr) != 0) {
-                if ((pr & (PROT_WRITE | PROT_EXEC)) == (PROT_WRITE | PROT_EXEC)) mprotect(p, n, PROT_READ | PROT_WRITE);
-                else { munmap(p, n); p = MAP_FAILED; }
+                if ((pr & (PROT_WRITE | PROT_EXEC)) != (PROT_WRITE | PROT_EXEC) || mprotect(p, n, PROT_READ | PROT_WRITE)) {
+                    munmap(p, n); p = MAP_FAILED;
+                }
             }
         }
-        if (p == MAP_FAILED) {
-            ps_vm_fail_addr = a; ps_vm_fail_size = n; ps_vm_fail_mod[0] = 0;
-            if (!c->native && !ps_bias && c->r[RSP]) { Module *cm = ps_module_at(*(u64 *)c->r[RSP]); if (cm) snprintf(ps_vm_fail_mod, sizeof ps_vm_fail_mod, "%s", cm->name); }
-            return fail(c, 487);
-        }
+        u32 error = 487;
 #elif defined(MAP_FIXED_NOREPLACE)
         p = mmap((void *)a, n, pr, mflags | MAP_FIXED_NOREPLACE, -1, 0);
         if (p == MAP_FAILED && (pr & (PROT_WRITE | PROT_EXEC)) == (PROT_WRITE | PROT_EXEC))
             p = mmap((void *)a, n, PROT_READ | PROT_WRITE, mflags | MAP_FIXED_NOREPLACE, -1, 0);
-        if (p == MAP_FAILED) {
-            ps_vm_fail_addr = a; ps_vm_fail_size = n; ps_vm_fail_mod[0] = 0;
-            if (!c->native && !ps_bias && c->r[RSP]) { Module *cm = ps_module_at(*(u64 *)c->r[RSP]); if (cm) snprintf(ps_vm_fail_mod, sizeof ps_vm_fail_mod, "%s", cm->name); }
-            return fail(c, errno == EEXIST ? 487 : E_MEM);
-        }
+        u32 error = errno == EEXIST ? 487 : E_MEM;
 #else
         p = mmap((void *)a, n, pr, mflags, -1, 0);
-        if (p == MAP_FAILED) return fail(c, E_MEM);
-        if ((u64)p != a) {
-            munmap(p, n);
-            ps_vm_fail_addr = a; ps_vm_fail_size = n; ps_vm_fail_mod[0] = 0;
-            if (!c->native && !ps_bias && c->r[RSP]) { Module *cm = ps_module_at(*(u64 *)c->r[RSP]); if (cm) snprintf(ps_vm_fail_mod, sizeof ps_vm_fail_mod, "%s", cm->name); }
-            return fail(c, 487);
+        u32 error = E_MEM;
+#endif
+        if (p == MAP_FAILED || (u64)p != a) {
+            if (p != MAP_FAILED) { munmap(p, n); error = 487; }
+            /* Failed probes are normal. Report one only as context for a
+             * subsequent unhandled null dereference in the same module. */
+            u64 sp = c->r[RSP];
+            if (!c->native && !ps_bias && sp >= c->stack_lo && sp <= c->stack_hi - 8) {
+                u64 ret;
+                memcpy(&ret, (void *)sp, 8);
+                c->reserve_caller = ps_module_at(ret);
+                c->failed_reserve = a;
+                c->reserve_size = n;
+            }
+            return fail(c, error);
+        }
+        if (a == c->failed_reserve) c->failed_reserve = 0;
+    } else {
+#ifdef __APPLE__
+        /* A single aligned reservation rather than mmap and two unmaps.
+         * Keep executable allocations on the existing MAP_JIT path. */
+        if (!(pr & PROT_EXEC)) {
+            mach_vm_address_t base = 0;
+            if (mach_vm_map(mach_task_self(), &base, n, 65535, VM_FLAGS_ANYWHERE,
+                            MEMORY_OBJECT_NULL, 0, FALSE, pr, VM_PROT_ALL, VM_INHERIT_DEFAULT) == KERN_SUCCESS) {
+                region_add(base, n, prot, 0x20000, (t & 0x1000) != 0, NULL);
+                return base;
+            }
         }
 #endif
-        if (a == ps_vm_fail_addr) { ps_vm_fail_addr = 0; ps_vm_fail_size = 0; ps_vm_fail_mod[0] = 0; }
-    } else {
         p = mmap(NULL, n + 65536, pr, mflags, -1, 0);
         if (p == MAP_FAILED && (pr & (PROT_WRITE | PROT_EXEC)) == (PROT_WRITE | PROT_EXEC)) {
 #if defined(__APPLE__) && defined(MAP_JIT)
@@ -1728,7 +1748,7 @@ API(VirtualFree) {
     if (a < r->base || n > r->base + r->size - a) { pthread_rwlock_unlock(&g_rl); return fail(c, 487); }
     u64 lo = a & ~4095ull, hi = (a+n+4095) & ~4095ull;
     bool code = false;
-    for (u64 p=lo; !code && p<hi; p+=4096) code = (r->commit[(p-r->base)/4096] & 0xf0) != 0;
+    for (u64 p=lo; r->had_code && !code && p<hi; p+=4096) code = (r->commit[(p-r->base)/4096] & 0xf0) != 0;
     u64 full = (lo+g_pg-1) & ~(g_pg-1), last = hi & ~(g_pg-1);
     bool fail_map = last > full && mmap((void *)full, last-full, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_FIXED | MAP_NORESERVE, -1, 0) == MAP_FAILED;
     /* Zero partial host pages without discarding committed neighbours. */
@@ -1842,7 +1862,6 @@ static bool apc_push_obj(Obj *t, u64 fn, int nargs, u64 a0, u64 a1, u64 a2) {
     if (t->apc_tail) t->apc_tail->next = ap; else t->apc_head = ap;
     t->apc_tail = ap;
     wake_obj(t, true);
-    wake_waiters();
     pthread_mutex_unlock(&g_lock);
     return true;
 }
@@ -1883,7 +1902,7 @@ static u32 wait_objs_ex(Cpu *c, Obj **o, u32 n, bool all, u32 ms, bool alertable
              * Do not poll already-ready descriptors or consume signals. */
             nf = 0;
             if (k < n && o[k]->type == T_FILE) fds[nf++] = (struct pollfd){o[k]->fd,POLLIN,0};
-            if (k < n && o[k]->shared && o[k]->type != T_MUTEX) {
+            if (!alertable && k < n && o[k]->shared && o[k]->type != T_MUTEX) {
                 u64 now = now_ns();
                 if (now < end && shared_park(o[k],end == ~0ull ? end : end-now)) continue;
             }
@@ -1903,7 +1922,7 @@ static u32 wait_objs_ex(Cpu *c, Obj **o, u32 n, bool all, u32 ms, bool alertable
         }
         u64 t = now_ns();
         if (end != ~0ull && t >= end) break;
-        if (n == 1 && o[0]->shared && shared_park(o[0], end == ~0ull ? end : end - t)) continue;
+        if (!alertable && n == 1 && o[0]->shared && shared_park(o[0], end == ~0ull ? end : end - t)) continue;
         u64 ns = due == ~0ull ? due : due > t ? due - t : 1;
         if (!nf) {
             if (!alertable && n == 1 && !o[0]->shared && o[0]->type != T_QUEUE) {
@@ -1920,16 +1939,17 @@ static u32 wait_objs_ex(Cpu *c, Obj **o, u32 n, bool all, u32 ms, bool alertable
         } else {
             int p[2] = {-1,-1};
             PollWait w = {.next = g_poll_wait};
-            if (nf != n) {
+            bool interruptible = alertable || nf != n;
+            if (interruptible) {
                 if (pipe(p)) { fail_errno(c); r = 0xffffffff; break; }
                 for (int j = 0; j < 2; j++) fcntl(p[j], F_SETFD, FD_CLOEXEC);
                 fcntl(p[1], F_SETFL, O_NONBLOCK);
                 fds[nf] = (struct pollfd){p[0], POLLIN, 0}; w.fd = p[1]; g_poll_wait = &w;
             }
             pthread_mutex_unlock(&g_lock);
-            poll(fds, nf + (nf != n), ns == ~0ull ? -1 : ns > 2147483647000000ull ? INT_MAX : (int)((ns+999999)/1000000));
+            poll(fds, nf + interruptible, ns == ~0ull ? -1 : ns > 2147483647000000ull ? INT_MAX : (int)((ns+999999)/1000000));
             pthread_mutex_lock(&g_lock);
-            if (nf != n) {
+            if (interruptible) {
                 PollWait **link = &g_poll_wait; while (*link != &w) link = &(*link)->next;
                 *link = w.next; close(p[0]); close(p[1]);
             }
@@ -1949,7 +1969,7 @@ static u32 wait_objs_ex(Cpu *c, Obj **o, u32 n, bool all, u32 ms, bool alertable
 static u32 wait_objs(Cpu *c, Obj **o, u32 n, bool all, u32 ms) { return wait_objs_ex(c, o, n, all, ms, false); }
 API(WaitForSingleObject) { HOBJ o = h_get(c, A(0), 0); if (!o) return 0xffffffff; return wait_objs_ex(c, &o, 1, false, U(1), false); }
 API(WaitForSingleObjectEx) { HOBJ o = h_get(c, A(0), 0); if (!o) return 0xffffffff; return wait_objs_ex(c, &o, 1, false, U(1), I(2) != 0); }
-API(WaitForMultipleObjects) {
+static u64 wait_many(Cpu *c, bool alertable) {
     Obj *o[64];
     u32 n = U(0);
     if (!n || n > 64) { fail(c, E_PARAM); return 0xffffffff; }
@@ -1959,24 +1979,12 @@ API(WaitForMultipleObjects) {
             return 0xffffffff;
         }
     }
-    u32 r = wait_objs_ex(c, o, n, I(2), U(3), false);
+    u32 r = wait_objs_ex(c, o, n, I(2), U(3), alertable);
     for (u32 i = 0; i < n; i++) h_put(o[i]);
     return r;
 }
-API(WaitForMultipleObjectsEx) {
-    Obj *o[64];
-    u32 n = U(0);
-    if (!n || n > 64) { fail(c, E_PARAM); return 0xffffffff; }
-    for (u32 i = 0; i < n; i++) {
-        if (!(o[i] = h_get(c, P(u64, 1)[i], 0))) {
-            while (i--) h_put(o[i]);
-            return 0xffffffff;
-        }
-    }
-    u32 r = wait_objs_ex(c, o, n, I(2), U(3), I(4) != 0);
-    for (u32 i = 0; i < n; i++) h_put(o[i]);
-    return r;
-}
+API(WaitForMultipleObjects) { return wait_many(c, false); }
+API(WaitForMultipleObjectsEx) { return wait_many(c, I(4) != 0); }
 /* ---- who runs the program, and who may use what it makes ---- */
 /* The user and group are the host's: S-1-22-1-uid and S-1-22-2-gid, the way Samba writes Unix accounts. A program is an ordinary user
  * unless the host runs it as root. Everything here only tells; what the user may do is up to the host. */
@@ -2997,14 +3005,22 @@ AW(CreateProcess) {
     u64 envp = A(6);
     u8 *si = P(u8, 8);
     if (!app && !cmd) return fail(c, E_PARAM);
-    if (!cmd) { cmd = tmp(c, strlen(app) + 3); sprintf(cmd, "\"%s\"", app); }
+    if (!app && !*cmd) return fail(c, E_NOFILE);
+    if (!cmd || !*cmd) { cmd = tmp(c, strlen(app) + 3); sprintf(cmd, "\"%s\"", app); }
     int n;
     char *first;
     if (app) first = app; else { char **v = split_args(cmd, &n); first = tmp(c, strlen(v[0])); strcpy(first, v[0]); free(v[0]); free(v); }
     const char *base = first;
     for (const char *p = first; *p; p++) if (*p == '\\' || *p == '/') base = p + 1;
     bool shell = !strcasecmp(base, "cmd.exe") || !strcasecmp(base, "cmd");
-    if (!shell && !(exe = exe_search(c, first))) return fail(c, E_NOFILE);
+    /* An explicit lpApplicationName is a filename, not a PATH search.
+     * Neither form changes argv[0] of a supplied nonempty command line. */
+    if (!shell) {
+        if (!*first) return fail(c, E_NOFILE);
+        if (app) exe = host_path(c, app[0] == '/' && app[1] != '/' ? full_path(c, app) : app);
+        else exe = exe_search(c, first);
+        if (!exe) return fail(c, E_NOFILE);
+    }
     if (cwd) { struct stat st; if (stat(host_path(c, cwd), &st) || !S_ISDIR(st.st_mode)) return fail(c, E_DIR); }
     if (shell) { const char *a = after_first(cmd); cmd = tmp(c, strlen(a) + 1); strcpy(cmd, a); }
     else if (is_batch(exe)) { /* the system gives a batch file to cmd.exe */
@@ -3229,8 +3245,6 @@ AW(LoadLibraryEx) { return load_dll(c, str_in(c, W, A(0))); }
 API(FreeLibrary) { Module *m = mod_of(A(0)); if (!m) return fail(c, E_MOD); ps_unload(m); return 1; }
 CONST(DisableThreadLibraryCalls, 1) CONST(SetDllDirectoryW, 1) CONST(SetDllDirectoryA, 1) CONST(SetDefaultDllDirectories, 1) CONST(AddDllDirectory, 1)
 char ps_not_found[128];
-_Thread_local u64 ps_vm_fail_addr, ps_vm_fail_size;
-_Thread_local char ps_vm_fail_mod[64];
 API(GetProcAddress) { Module *m = mod_of(A(0)); if (!m) return fail(c, E_MOD); u64 v = A(1) < 65536 ? ps_proc(m, NULL, U(1)) : ps_proc(m, P(char, 1), 0); if (!v && A(1) >= 65536) snprintf(ps_not_found, sizeof ps_not_found, "%s from %s", P(char, 1), m->name); return v ? v : fail(c, E_PROC); }
 API(RtlGetCurrentPeb) { u64 p; memcpy(&p, c->teb + 0x60, 8); return p; }
 
@@ -4508,7 +4522,7 @@ API(bsearch) { u64 k = A(0), b = A(1), lo = 0, hi = A(2), w = A(3), fn = A(4); w
 static u64 g_exitfn[1024];
 static int g_exitn;
 static int g_argc;
-static char **g_argv, **g_cenv;
+static char **g_argv;
 static u16 **g_wargv, **g_wenv;
 static u32 g_fmode, g_commode;
 static int *argc_p(void) { return &g_argc; }
@@ -4534,18 +4548,13 @@ ALIAS(_invalid_parameter_noinfo_noreturn, terminate)
 API(_initterm) { for (u64 *p = P(u64, 0), *e = P(u64, 1); p < e; p++) if (*p) PS_CALL(c, *p, 0); return 0; }
 API(_initterm_e) { for (u64 *p = P(u64, 0), *e = P(u64, 1); p < e; p++) if (*p) { u32 r = (u32)PS_CALL(c, *p, 0); if (r) return r; } return 0; }
 static void env_sync_locked(void) {
-    if (!g_cenv && !g_wenv) return;
     g_cenv = need(calloc((size_t)g_envn + 1, sizeof *g_cenv));
     g_wenv = need(calloc((size_t)g_envn + 1, sizeof *g_wenv));
     for (int i = 0; i < g_envn; i++) { g_cenv[i] = g_env[i]; g_wenv[i] = wide_dup(g_env[i]); }
 }
 static void env_blocks(void) {
     pthread_mutex_lock(&g_env_lock);
-    if (!g_cenv) {
-        g_cenv = need(calloc((size_t)g_envn + 1, sizeof *g_cenv));
-        g_wenv = need(calloc((size_t)g_envn + 1, sizeof *g_wenv));
-        for (int i = 0; i < g_envn; i++) { g_cenv[i] = g_env[i]; g_wenv[i] = wide_dup(g_env[i]); }
-    }
+    if (!g_cenv) env_sync_locked();
     pthread_mutex_unlock(&g_env_lock);
 }
 CONST(_set_app_type, 0) CONST(__set_app_type, 0) CONST(_configure_narrow_argv, 0) CONST(_configure_wide_argv, 0) CONST(_set_invalid_parameter_handler, 0) CONST(_set_thread_local_invalid_parameter_handler, 0) CONST(_controlfp_s, 0) CONST(_controlfp, 0x9001F) CONST(_control87, 0x9001F)
@@ -4575,7 +4584,6 @@ CONST(_ismbblead, 0)
 static u64 api___timezone(Cpu *c); static u64 api___daylight(Cpu *c); static u64 api___tzname(Cpu *c);
 u64 ps_data_export(const char *n) {
     if (ps_bias) return data32(n);
-    static u64 iob;
     static u16 ctab[257];
     static u64 ctp;
     if (n[0] != '_') return 0;
@@ -4595,7 +4603,6 @@ u64 ps_data_export(const char *n) {
     if (!strcmp(n, "_pgmptr")) return (u64)&g_pgmptr;
     if (!strcmp(n, "_wpgmptr")) return (u64)&g_wpgmptr;
     if (!strcmp(n, "_pctype")) { for (u32 i = 0; i < 128; i++) ctab[i + 1] = (u16)ctype16(i); ctp = (u64)(ctab + 1); return (u64)&ctp; }
-    (void)iob;
     return 0;
 }
 API(getenv) { return (u64)env_get(P(char, 0)); }
@@ -4750,7 +4757,7 @@ static int af_host(u32 a) { return a == 23 ? AF_INET6 : a == 1 ? AF_UNIX : (int)
 static u16 af_win(int a) { return a == AF_INET6 ? 23 : (u16)a; }
 static socklen_t sa_in(u64 p, i32 n, struct sockaddr_storage *o) {
     memset(o, 0, sizeof *o);
-    if (n < 2 || n > (i32)sizeof *o) return 0;
+    if (!p || n < 2 || n > (i32)sizeof *o) return 0;
     u16 f;
     memcpy(&f, (void *)p, 2);
     memcpy((u8 *)o + 2, (u8 *)p + 2, (size_t)n - 2);
@@ -4794,8 +4801,8 @@ static u32 adapters(u32 family,u32 flags,u8 *dst,u32 *size,bool old) {
             if (old) {
                 snprintf((char *)p+12,260,"%s",a->ifa_name); snprintf((char *)p+272,132,"%s",a->ifa_name);
                 memcpy(p+416,&index,4); memcpy(p+420,&type,4);
-                inet_ntop(AF_INET,&((struct sockaddr_in *)a->ifa_addr)->sin_addr,p+448,16);
-                if (a->ifa_netmask) inet_ntop(AF_INET,&((struct sockaddr_in *)a->ifa_netmask)->sin_addr,p+464,16);
+                inet_ntop(AF_INET,&((struct sockaddr_in *)a->ifa_addr)->sin_addr,(char *)p+448,16);
+                if (a->ifa_netmask) inet_ntop(AF_INET,&((struct sockaddr_in *)a->ifa_netmask)->sin_addr,(char *)p+464,16);
             } else {
                 u32 *u=(u32 *)p; u64 *v=(u64 *)p;
                 u[0]=448; u[1]=index; v[2]=(u64)(p+448); snprintf((char *)p+448,32,"%s",a->ifa_name);
@@ -4836,7 +4843,7 @@ API(GetNetworkParams) {
     if (f) {
         char line[256],addr[64]; struct in_addr ip;
         while (fgets(line,sizeof line,f)) if (sscanf(line," nameserver %63s",addr)==1 && inet_pton(AF_INET,addr,&ip)==1) {
-            inet_ntop(AF_INET,&ip,p+280,16); break;
+            inet_ntop(AF_INET,&ip,(char *)p+280,16); break;
         }
         fclose(f);
     }
@@ -5108,7 +5115,7 @@ API(htons) { return htons((u16)A(0)); }
 API(htonl) { return htonl(U(0)); }
 ALIAS(ntohs, htons) ALIAS(ntohl, htonl)
 API(WSACreateEvent) { Obj *o = obj_new(T_EVENT); o->manual = true; return h_add(o); }
-ALIAS(WSACloseEvent, CloseHandle) ALIAS(WSASetEvent, SetEvent) ALIAS(WSAResetEvent, ResetEvent) ALIAS(WSAWaitForMultipleEvents, WaitForMultipleObjects)
+ALIAS(WSACloseEvent, CloseHandle) ALIAS(WSASetEvent, SetEvent) ALIAS(WSAResetEvent, ResetEvent) ALIAS(WSAWaitForMultipleEvents, WaitForMultipleObjectsEx)
 
 /* ==== completion ports and overlapped socket calls ==== */
 /* A call that cannot finish at once waits in g_pend; one helper thread polls for all of them. */
@@ -8696,7 +8703,19 @@ static bool post(Cpu *owner, Msg m) {
     wake_gui_waiters();
     return ok;
 }
-static u64 call_proc(Cpu *c, u64 proc, u64 h, u32 m, u64 w, u64 l) { return PS_CALL(c, proc, h, m, w, l); }
+static u64 call_proc(Cpu *c, u64 proc, u64 h, u32 m, u64 w, u64 l) {
+    /* Built-in window procedures are host callbacks, not PE32 imports.
+     * Supply the four arguments explicitly rather than reusing the active
+     * import's unrelated (possibly shorter) array. */
+    if (ps_bias && proc >= PS_THUNK_BASE) {
+        u64 *saved = c->args32, args[] = {h, m, w, l};
+        c->args32 = args;
+        u64 result = PS_CALL(c, proc, h, m, w, l);
+        c->args32 = saved;
+        return result;
+    }
+    return PS_CALL(c, proc, h, m, w, l);
+}
 static u64 send_msg(Cpu *c, Wnd *w, u32 m, u64 wp, u64 lp) {
     if (!w) return 0;
     if (w->owner == c) return call_proc(c, w->proc, w->h, m, wp, lp);
@@ -8804,18 +8823,18 @@ static bool message_ready(Cpu *c, u32 mask, u64 *due) {
     pthread_mutex_unlock(&g_ul);
     return ok;
 }
-static u64 wait_messages(Cpu *c, bool all, u32 ms, u32 mask) {
+static u64 wait_messages(Cpu *c, bool all, u32 ms, u32 mask, bool alertable) {
     u32 n = U(0), i = 0;
     if (n >= 64) { fail(c,E_PARAM); return 0xffffffff; }
     Obj msg = {.type=T_QUEUE,.id=mask,.refs=1}, *objs[64];
     for (; i<n; i++) if (!(objs[i] = h_get(c,P(u64,1)[i],0))) break;
     objs[i] = &msg;
-    u32 result = i == n ? wait_objs(c,objs,n+1,all,ms) : 0xffffffff;
+    u32 result = i == n ? wait_objs_ex(c,objs,n+1,all,ms,alertable) : 0xffffffff;
     while (i) h_put(objs[--i]);
     return result;
 }
-API(MsgWaitForMultipleObjects) { return wait_messages(c,I(2)!=0,U(3),U(4)); }
-API(MsgWaitForMultipleObjectsEx) { return wait_messages(c,U(4)&1,U(2),U(3)); }
+API(MsgWaitForMultipleObjects) { return wait_messages(c,I(2)!=0,U(3),U(4),false); }
+API(MsgWaitForMultipleObjectsEx) { return wait_messages(c,U(4)&1,U(2),U(3),U(4)&2); }
 API(TranslateMessage) { return P(Msg, 0)->m == 0x100; }
 static u64 dispatch(Cpu *c, const Msg *m) { if (m->m == 0x113 && m->l) { PS_CALL(c, m->l, m->h, 0x113, m->w, m->time); return 0; } Wnd *w = wnd(m->h); return w ? call_proc(c, w->proc, w->h, m->m, m->w, m->l) : 0; }
 API(DispatchMessageW) { return dispatch(c, P(Msg, 0)); }
@@ -8855,10 +8874,25 @@ static void cls_builtin(void) {
 }
 static u64 cls_add(Cpu *c, bool w, const u8 *p, bool ex) { /* WNDCLASSEX has a size first and a small icon last */
     static u32 atom = 0xC000;
+    if (!p) return fail(c, E_PARAM);
+    u64 native[10] = {0};
+    if (ps_bias) {
+        /* WNDCLASS32 has ten DWORD fields. EX adds a size and small icon. */
+        const u32 *fields = (const u32 *)p + ex;
+        if (ex && ((const u32 *)p)[0] != 48) return fail(c, E_PARAM);
+        native[0] = (u64)fields[0] << (ex ? 32 : 0);
+        native[1] = ptr32(fields[1]);
+        native[2] = fields[2] | ((u64)fields[3] << 32);
+        native[3] = ptr32(fields[4]);
+        native[4] = fields[5]; native[5] = fields[6]; native[6] = fields[7];
+        native[7] = fields[8] > 65535 ? ptr32(fields[8]) : fields[8];
+        native[8] = ptr32(fields[9]);
+        p = (u8 *)native;
+    }
     const u8 *b = ex ? p + 4 : p;
     u64 name, menu;
     cls_builtin();
-    memcpy(&name, p + (ex ? 64 : 64), 8);
+    memcpy(&name, p + 64, 8);
     memcpy(&menu, p + 56, 8);
     char *n = name > 65535 ? str_in(c, w, name) : NULL;
     if (!n) return fail(c, E_PARAM);
@@ -8877,8 +8911,28 @@ static u64 cls_add(Cpu *c, bool w, const u8 *p, bool ex) { /* WNDCLASSEX has a s
 AW(RegisterClass) { return cls_add(c, W, P(u8, 0), false); }
 AW(RegisterClassEx) { return cls_add(c, W, P(u8, 0), true); }
 AW(UnregisterClass) { char *n = A(0) > 65535 ? str_in(c, W, A(0)) : NULL; for (Class **k = &g_classes; *k; k = &(*k)->next) if (!(*k)->ctl && (n ? !strcasecmp((*k)->name, n) : (*k)->atom == A(0))) { Class *d = *k; *k = d->next; free(d->name); free(d); return 1; } return fail(c, 1411); }
-AW(GetClassInfoEx) { cls_builtin(); Class *k = cls_find(A(1) > 65535 ? str_in(c, W, A(1)) : NULL, A(1)); u8 *o = P(u8, 2); if (!k) return fail(c, 1411); memset(o + 4, 0, 76); memcpy(o + 4, &k->style, 4); memcpy(o + 8, &k->proc, 8); memcpy(o + 20, &k->extra, 4); memcpy(o + 24, &k->inst, 8); memcpy(o + 40, &k->cursor, 8); memcpy(o + 48, &k->brush, 8); u64 n = A(1); memcpy(o + 64, &n, 8); return k->atom; }
-AW(GetClassInfo) { cls_builtin(); Class *k = cls_find(A(1) > 65535 ? str_in(c, W, A(1)) : NULL, A(1)); u8 *o = P(u8, 2); if (!k) return fail(c, 1411); memset(o, 0, 72); memcpy(o, &k->style, 4); memcpy(o + 8, &k->proc, 8); memcpy(o + 20, &k->extra, 4); memcpy(o + 48, &k->brush, 8); u64 n = A(1); memcpy(o + 64, &n, 8); return k->atom; }
+static u64 class_info(Cpu *c, bool wide, bool ex) {
+    cls_builtin();
+    u64 name = A(1);
+    if (ps_bias && (u32)name <= 65535) name = (u32)name;
+    Class *k = cls_find(name > 65535 ? str_in(c, wide, name) : NULL, name);
+    u8 *out = P(u8, 2);
+    if (!k) return fail(c, 1411);
+    if (!out) return fail(c, E_PARAM);
+    if (ps_bias) {
+        u32 fields[] = {k->style, (u32)k->proc, k->cextra, k->extra, (u32)k->inst,
+                        (u32)k->icon, (u32)k->cursor, (u32)k->brush, (u32)k->menu, (u32)name, 0};
+        memcpy(out + (ex ? 4 : 0), fields, ex ? 44 : 40);
+    } else {
+        u64 fields[] = {(u64)k->style << (ex ? 32 : 0), k->proc, k->cextra | ((u64)k->extra << 32),
+                        k->inst, k->icon, k->cursor, k->brush, k->menu, name, 0};
+        u32 skip = ex ? 4 : 0;
+        memcpy(out + skip, (u8 *)fields + skip, ex ? 76 : 72);
+    }
+    return k->atom;
+}
+AW(GetClassInfoEx) { return class_info(c, W, true); }
+AW(GetClassInfo) { return class_info(c, W, false); }
 static void mark(Wnd *w, bool erase) { w->dirty = true; w->erase |= erase; for (int i = 0; i < MAXW; i++) if (g_wnd[i] && !g_wnd[i]->dead && g_wnd[i]->parent == w) mark(g_wnd[i], true); }
 static u64 xy(int x, int y) { return (u32)(u16)x | (u32)(u16)y << 16; }
 static void size_msgs(Cpu *c, Wnd *w, bool moved, bool sized) { int cw, ch; client(w, &cw, &ch); if (!w->parent) surface_fit(w); if (sized) send_msg(c, w, 5, (u64)w->state, xy(cw, ch)); if (moved && !w->dead) send_msg(c, w, 3, 0, xy(w->x, w->y)); if (sized) mark(w, true); }
@@ -8898,8 +8952,10 @@ static void minmax(Cpu *c, Wnd *w, i32 m[10]) {
     bool cap = (w->style & 0x00C00000) == 0x00C00000;
     i32 v[10] = {0, 0, 1920 + l + r, (cap ? 1040 : 1080) + l + b, -l, -l, 136, 39, 1940, 1100};
     if (w->parent) { int cw, ch; client(w->parent, &cw, &ch); v[2] = cw + l + r; v[3] = ch + l + b; }
-    memcpy(m, v, sizeof v);
-    send_msg(c, w, 0x24, 0, (u64)m);
+    i32 *arg = ps_bias ? need(ps_alloc32(sizeof v)) : m;
+    memcpy(arg, v, sizeof v);
+    send_msg(c, w, 0x24, 0, (u64)arg);
+    if (ps_bias) { memcpy(m, arg, sizeof v); ps_free32(arg); }
 }
 static void set_state(Cpu *c, Wnd *w, int st) { /* 0 normal, 1 minimized, 2 maximized */
     i32 m[10];
@@ -8931,6 +8987,7 @@ static void show_cmd(Cpu *c, Wnd *w, u32 k) {
 }
 static u64 create(Cpu *c, bool wide, u32 ex, u64 cn, u64 name, u32 style, int x, int y, int cw, int ch, u64 parent, u64 menu, u64 inst, u64 param) {
     cls_builtin();
+    if (ps_bias && (u32)cn <= 65535) cn = (u32)cn;
     Class *k = cls_find(cn > 65535 ? str_in(c, wide, cn) : NULL, cn);
     if (!k) return fail(c, 1407);
     Wnd *w = need(calloc(1, sizeof *w));
@@ -8960,8 +9017,18 @@ static u64 create(Cpu *c, bool wide, u32 ex, u64 cn, u64 name, u32 style, int x,
     /* CREATESTRUCT: param, instance, menu, parent, cy, cx, y, x, style, name, class, exstyle */
     i32 mm[10];
     minmax(c, w, mm);
-    if (!send_msg(c, w, 0x81, 0, (u64)cs) || w->dead) { w->dead = true; return 0; }
-    if ((i32)send_msg(c, w, 1, 0, (u64)cs) == -1) { w->dead = true; if (ps_opt.gui && !w->parent) ps_gui_close(h); return 0; }
+    u32 *cs32 = NULL;
+    if (ps_bias) {
+        u32 fields[] = {(u32)param, (u32)inst, (u32)menu, (u32)parent,
+                        (u32)geo[0], (u32)geo[1], (u32)geo[2], (u32)geo[3],
+                        style, (u32)name, (u32)cn, ex};
+        cs32 = memcpy(need(ps_alloc32(sizeof fields)), fields, sizeof fields);
+    }
+    u64 arg = cs32 ? (u64)cs32 : (u64)cs;
+    bool created = send_msg(c, w, 0x81, 0, arg) && !w->dead;
+    if (created) created = (i32)send_msg(c, w, 1, 0, arg) != -1;
+    if (cs32) ps_free32(cs32);
+    if (!created) { w->dead = true; if (ps_opt.gui && !w->parent) ps_gui_close(h); return 0; }
     if (w->dead) return 0;
     if (w->w || w->hgt) size_msgs(c, w, true, true);
     if (w->parent && !(ex & 4)) send_msg(c, w->parent, 0x210, 1 | (menu & 0xffff) << 16, h);
@@ -11048,11 +11115,11 @@ static _Noreturn void start(void) {
     thread_new(c, g_tid);
     atomic_fetch_add(&g_tid, 4);
     ((Obj *)c->thread)->refs = 1 << 20;
-    char exe_abs[PATH_MAX];
-    char *exe = win_path(c, own_path(ps_opt.exe, exe_abs) ? exe_abs : ps_opt.exe);
+    char *exe = win_path(c, ps_opt.exe); /* locate() has already resolved this absolute path. */
     g_pgmptr = strdup(exe); g_wpgmptr = wide_dup(exe);
     if (ps_opt.cmdline) g_cmd = ps_opt.cmdline;
     else { Out o = {0}; if (strchr(exe, ' ')) quote_arg(&o, exe); else out_text(&o, exe, strlen(exe)); for (int i = 0; i < ps_opt.argc; i++) { out_ch(&o, ' '); quote_arg(&o, ps_opt.argv[i]); } out_ch(&o, 0); g_cmd = (char *)o.p; }
+    ps_opt.cmdline = g_cmd; /* PEB and GetCommandLine must agree. */
     g_cmdw = wide_dup(g_cmd);
     g_argv = split_args(g_cmd, &g_argc);
     g_wargv = need(calloc((size_t)g_argc + 1, sizeof *g_wargv));

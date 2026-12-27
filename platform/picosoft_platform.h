@@ -76,6 +76,8 @@ typedef struct Cpu {
     u32 fcode; u64 faddr; int fwrite;
     u8 *teb;
     u64 stack_lo, stack_hi, stack_map, stack_len;
+    u64 failed_reserve, reserve_size;  /* diagnostic only; never relocate a fixed reservation */
+    struct Module *reserve_caller;
     void *altstack;
     void *thread;           /* the Win32 thread object */
     void *user;             /* per-thread window state */
@@ -147,8 +149,6 @@ u64 ps_data_export(const char *name);   /* variables exported by the C library, 
 u64 ps_missing_name(const Cpu *c);       /* name of the unimplemented function being called */
 const char *ps_thunk_name(u64 addr);
 extern char ps_not_found[128];        /* the last function that GetProcAddress did not find */
-extern _Thread_local u64 ps_vm_fail_addr, ps_vm_fail_size;
-extern _Thread_local char ps_vm_fail_mod[64];
 void ps_run_exe(Cpu *c);
 void ps_native_enter(Cpu *c);
 

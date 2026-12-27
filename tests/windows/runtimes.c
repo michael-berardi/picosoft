@@ -206,7 +206,21 @@ int main(void) {
         CHECK(WaitForSingleObjectEx(ev, 5000, TRUE) == WAIT_IO_COMPLETION, "WaitForSingleObjectEx alertable");
         CHECK(g_apc_sum == 42, "cross-thread APC ran");
         WaitForSingleObject(sender, 5000);
-        CloseHandle(sender); CloseHandle(ready); CloseHandle(self_dup);
+        CloseHandle(sender);
+        HANDLE rd, wr;
+        CHECK(CreatePipe(&rd, &wr, NULL, 0), "create APC pipe");
+        sender = CreateThread(NULL, 0, apc_sender, &at, 0, NULL);
+        CHECK(WaitForSingleObjectEx(rd, 2000, TRUE) == WAIT_IO_COMPLETION, "APC interrupts file poll");
+        WaitForSingleObject(sender, 5000);
+        CloseHandle(sender); CloseHandle(rd); CloseHandle(wr);
+        HANDLE named = CreateEventW(NULL, TRUE, FALSE, L"Local\\PicoSoftApcTest");
+        sender = CreateThread(NULL, 0, apc_sender, &at, 0, NULL);
+        CHECK(WaitForMultipleObjectsEx(1, &named, TRUE, 2000, TRUE) == WAIT_IO_COMPLETION, "APC interrupts named wait-all");
+        WaitForSingleObject(sender, 5000);
+        CloseHandle(sender); CloseHandle(named); CloseHandle(ready); CloseHandle(self_dup);
+        CHECK(QueueUserAPC(apc_proc, GetCurrentThread(), 1), "message APC");
+        CHECK(MsgWaitForMultipleObjectsEx(0, NULL, 0, 0, MWMO_ALERTABLE) == WAIT_IO_COMPLETION, "message APC ran");
+        CHECK(g_apc_sum == 103, "multiple APCs ran");
 
         /* QueueUserWorkItem */
         ResetEvent(ev);
@@ -259,6 +273,14 @@ int main(void) {
         DWORD sbuflen = 64;
         CHECK(WSAAddressToStringW((struct sockaddr *)&sa, sizeof sa, NULL, sbuf, &sbuflen) == 0, "WSAAddressToStringW");
         CHECK(wcscmp(sbuf, L"127.0.0.1:8080") == 0, "WSAAddressToStringW match");
+
+        struct sockaddr_in6 v6 = {0};
+        int v6len = sizeof v6;
+        CHECK(WSAStringToAddressW(L"[fe80::1%3]:99", AF_INET6, NULL, (struct sockaddr *)&v6, &v6len) == 0, "scoped IPv6 parse");
+        sbuflen = sizeof sbuf / sizeof *sbuf;
+        CHECK(WSAAddressToStringW((struct sockaddr *)&v6, v6len, NULL, sbuf, &sbuflen) == 0 &&
+              !wcscmp(sbuf, L"[fe80::1%3]:99"), "scoped IPv6 format");
+        CHECK(WSAAddressToStringW(NULL, 16, NULL, sbuf, &sbuflen) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT, "null address");
 
         /* 0-byte overlapped TCP WSARecv + shutdown after peer close */
         struct sockaddr_in bind_sa = {0};

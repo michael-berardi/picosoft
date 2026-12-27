@@ -46,6 +46,13 @@ int main(void) {
     }
     PCCERT_CONTEXT peer=NULL;
     CHECK(!QueryContextAttributesW(&ctx,SECPKG_ATTR_REMOTE_CERT_CONTEXT,&peer) && peer && peer->hCertStore);
+    DWORD bytes = 0;
+    CHECK(CertGetEnhancedKeyUsage(peer, CERT_FIND_EXT_ONLY_ENHKEY_USAGE_FLAG, NULL, &bytes));
+    CHECK(bytes > sizeof(CERT_ENHKEY_USAGE));
+    CERT_ENHKEY_USAGE *eku = malloc(bytes);
+    CHECK(eku && CertGetEnhancedKeyUsage(peer, 0, eku, &bytes));
+    CHECK(eku->cUsageIdentifier == 1 && !strcmp(eku->rgpszUsageIdentifier[0], szOID_PKIX_KP_SERVER_AUTH));
+    free(eku);
     CertFreeCertificateContext(peer);
     SecPkgContext_StreamSizes sizes;
     CHECK(!QueryContextAttributesA(&ctx,SECPKG_ATTR_STREAM_SIZES,&sizes));

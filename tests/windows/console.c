@@ -272,6 +272,9 @@ int main(int argc, char **argv) {
     CHECK(WSAEventSelect(ls, ev, FD_ACCEPT) == 0);
     SOCKET cs = socket(AF_INET, SOCK_STREAM, 0);
     CHECK(connect(cs, (struct sockaddr *)&sin, sizeof sin) == 0);
+    CHECK(QueueUserAPC(my_apc, GetCurrentThread(), 3));
+    CHECK(WSAWaitForMultipleEvents(1, &ev, FALSE, 5000, TRUE) == WSA_WAIT_IO_COMPLETION);
+    CHECK(g_apc_hits == 10);
     CHECK(WSAWaitForMultipleEvents(1, &ev, FALSE, 5000, FALSE) == WSA_WAIT_EVENT_0);
     WSANETWORKEVENTS ne = {0};
     CHECK(WSAEnumNetworkEvents(ls, ev, &ne) == 0 && (ne.lNetworkEvents & FD_ACCEPT));

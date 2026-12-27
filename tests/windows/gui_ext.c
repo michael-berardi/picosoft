@@ -25,7 +25,7 @@ static LRESULT CALLBACK my_subclass(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR
 static volatile LONG g_tp_ran = 0;
 static VOID CALLBACK tp_cb(PTP_CALLBACK_INSTANCE inst, PVOID ctx, PTP_WORK work) {
     (void)inst; (void)work;
-    if ((ULONG_PTR)ctx == 0xCAFE) InterlockedIncrement(&g_tp_ran);
+    if ((ULONG_PTR)ctx == 0xCAFE && GetCurrentThreadId() && GetThreadId(GetCurrentThread()) == GetCurrentThreadId()) InterlockedIncrement(&g_tp_ran);
 }
 
 static INT_PTR CALLBACK test_dlg_proc(HWND h, UINT m, WPARAM w, LPARAM l) {

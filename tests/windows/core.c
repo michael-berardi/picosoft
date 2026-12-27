@@ -15,8 +15,30 @@ static int api_fault(void) {
     /* The abandoned getenv call must not leave the environment locked. */
     return SetEnvironmentVariableA("PS_TEST", "ok") && getenv("PS_TEST") ? 0 : 2;
 }
+static int epilogue(void) {
+    /* push r12; push rbx; sub rsp,32 ... add rsp,32; pop rbx; pop r12; ret */
+    struct { BYTE code[16], unwind[16]; } body = {
+        {0x41,0x54,0x53,0x48,0x83,0xec,32,0x90,0x48,0x83,0xc4,32,0x5b,0x41,0x5c,0xc3},
+        {9,7,3,0,7,0x32,3,0x30,2,0xc0,0,0,1}
+    };
+    RUNTIME_FUNCTION fn = {0,16,16};
+    DWORD64 stack[20] = {0,0,0,0,11,22,33};
+    DWORD64 base = (DWORD64)&body, frame;
+    PVOID data;
+    for (int i = 0; i < 4; i++) {
+        int pc[] = {8,12,13,15};
+        CONTEXT ctx = {0};
+        ctx.Rsp = (DWORD64)&stack[i ? i+3 : 0];
+        if (RtlVirtualUnwind(1,base,base+pc[i],&fn,&ctx,&data,&frame,NULL)) return 3;
+        if (ctx.Rip != 33 || ctx.Rsp != (DWORD64)&stack[7] || ctx.Rbx != (i < 2 ? 11 : 0) || ctx.R12 != (i < 3 ? 22 : 0)) return 4;
+    }
+    return 0;
+}
+
 int main(void) {
     int rc = api_fault();
+    if (rc) return rc;
+    rc = epilogue();
     if (rc) return rc;
     return 0;
 }

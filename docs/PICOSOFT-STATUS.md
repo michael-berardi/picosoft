@@ -1,6 +1,6 @@
 # PicoSoft compatibility audit disposition
 
-Unreleased. **16 fixed, 33 left.** Each numbered row tracks one finding or related group from the full audit, including earlier fixes. **Left** includes partial work and unverified claims; it does not mean no progress. Counts are groups, not APIs. Roadmap and performance recommendations refer back to the same rows rather than counting a finding twice.
+Unreleased. **17 fixed, 32 left.** Each numbered row tracks one finding or related group from the full audit, including earlier fixes. **Left** includes partial work and unverified claims; it does not mean no progress. Counts are groups, not APIs. Roadmap and performance recommendations refer back to the same rows rather than counting a finding twice.
 
 ## CPU, faults and loader
 
@@ -8,7 +8,7 @@ Unreleased. **16 fixed, 33 left.** Each numbered row tracks one finding or relat
 02. Fixed — split atomic and decoder cache locks released on fault.
 03. Left — Interpreter fault recovery unwinds host mutex and rwlock acquisitions to the callback boundary (getenv regression). Resource cleanup, partial mutations and native API faults still need safe marshalling.
 04. Fixed — UWOP_EPILOG slot length and dynamic x64 function tables.
-05. Left — x64 fault inside epilogue: prologue reversal is not epilogue emulation.
+05. Fixed — x64 virtual unwind recognizes epilogue suffixes, applies remaining stack adjustment/pops/return and skips handlers. Tested at every instruction of an add/pop/pop/ret epilogue.
 06. Fixed — guest mapping trims use actual host pages; linked jumps and compiled loops check generation.
 07. Left — 15-byte and page checks added; exact executable section boundaries and cross-page decode faults need more work.
 08. Fixed — LOCK CMP, operand-size MOVSXD, address-size LOOP/JECXZ, signed divide overflow and REX.W string lengths.

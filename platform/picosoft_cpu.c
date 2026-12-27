@@ -2382,6 +2382,69 @@ u64 ps_lookup_entry(u64 pc, u64 *base) {
 }
 #include "picosoft_arm_unwind.inc"
 
+/* x64 epilogues (PE exception handling): recognize the whole suffix before
+ * touching the saved stack. A tail call unwinds to our caller, not its target. */
+static bool unwind_epilogue(u64 pc, u64 begin, u64 end, u32 fr, u8 *ctx) {
+    if (pc < begin || pc >= end) return false;
+    const u8 *p = (void *)pc;
+    u64 *r = CTXR(ctx), sp = r[RSP];
+    u8 pops[16];
+    unsigned n = 0;
+#define LEFT (end - (u64)p)
+    if (LEFT >= 4 && p[0] == 0x48 && p[2] == 0xc4 && (p[1] == 0x83 || p[1] == 0x81)) {
+        Dec d = {.p = p+3};
+        unsigned len = p[1] == 0x83 ? 1 : 4;
+        if (LEFT < len+3) return false;
+        sp += imms(&d, len);
+        p = d.p;
+    } else if (fr && LEFT >= 4 && (p[0] & 0xfe) == 0x48 && p[1] == 0x8d && (p[2] & 0x38) == 0x20) {
+        u32 base = (p[2]&7) + 8*(p[0]&1), mod = p[2]>>6;
+        if (base != fr || !mod || mod == 3) return false;
+        p += 3;
+        if ((base & 7) == 4 && *p++ != 0x24) return false;
+        unsigned len = mod == 1 ? 1 : 4;
+        if (LEFT < len) return false;
+        Dec d = {.p = p};
+        sp = r[fr] + imms(&d, len);
+        p = d.p;
+    }
+    unsigned skip = 0;
+    for (;;) {
+        if (!LEFT) return false;
+        unsigned rex = (*p & 0xf0) == 0x40 ? *p++ : 0;
+        if (!LEFT) return false;
+        if ((*p & 0xf8) == 0x58) {
+            unsigned reg = (*p++ & 7) + 8*(rex & 1);
+            if (reg == RSP || n == sizeof pops) return false;
+            pops[n++] = reg;
+            continue;
+        }
+        if (*p == 0xc3 || (LEFT >= 2 && p[0] == 0xf3 && p[1] == 0xc3)) break;
+        if (*p == 0xc2 && LEFT >= 3) { skip = p[1] | (p[2]<<8); break; }
+        if (*p == 0xe9 || *p == 0xeb) {
+            unsigned len = *p == 0xe9 ? 4 : 1;
+            if (LEFT <= len) return false;
+            Dec d = {.p = p+1};
+            u64 target = (u64)p+1+len+imms(&d,len);
+            if (target >= begin && target < end) return false;
+            break;
+        }
+        if (*p == 0xff && LEFT >= 2 && (p[1]&0xf8) == 0x20) {
+            unsigned rm = p[1]&7;
+            if (rm == 4 && LEFT < 3) return false;
+            unsigned disp = (rm == 5 || (rm == 4 && (p[2]&7) == 5)) ? 4 : 0;
+            if (LEFT < 2+(rm == 4)+disp) return false;
+            break;
+        }
+        return false;
+    }
+#undef LEFT
+    for (unsigned i = 0; i < n; i++, sp += 8) memcpy(&r[pops[i]], (void *)sp, 8);
+    memcpy(ctx + CTX_RIP, (void *)sp, 8);
+    r[RSP] = sp + 8 + skip;
+    return true;
+}
+
 /* Undoes one function's frame in ctx. Returns its handler for `type` (1 exception, 2 termination). */
 u64 ps_virtual_unwind(u32 type, u64 base, u64 pc, u64 fe, u8 *ctx, u64 *data, u64 *frame) {
     if (ps_exe && ps_exe->machine==0xaa64) {
@@ -2402,6 +2465,7 @@ u64 ps_virtual_unwind(u32 type, u64 base, u64 pc, u64 fe, u8 *ctx, u64 *data, u6
             bool set = fr != 0 && at >= u[1];
             if (fr && !set) for (u32 i = 0; i < n; i++) if ((code[i] >> 8 & 15) == 3 && at >= (code[i] & 255u)) set = true;
             *frame = set ? r[fr] - off : r[RSP];
+            if (at >= u[1] && unwind_epilogue(pc, base+e[0], base+e[1], fr, ctx)) return 0;
         }
         u64 fbase = *frame;
         for (u32 i = 0; i < n;) {

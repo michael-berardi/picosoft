@@ -1534,10 +1534,14 @@ API(VirtualAlloc) {
         if (!r) { pthread_rwlock_unlock(&g_rl); return fail(c, 487); }
         u64 lo = a & ~4095ull, hi = (a + n + 4095) & ~4095ull;
         if (hi < lo || hi > r->base + r->size) { pthread_rwlock_unlock(&g_rl); return fail(c, 487); }
+        /* Non-executable heap commits (common in Go) do not invalidate
+         * the process-wide translated code pool. Check both directions. */
+        bool code = prot & 0xf0;
+        for (u64 p=lo; !code && p<hi; p+=4096) code = r->commit[(p-r->base)/4096] & 0xf0;
         bool ok = region_protect(r,lo,hi,prot);
         pthread_rwlock_unlock(&g_rl);
         if (!ok) return fail_errno(c);
-        ps_code_changed();
+        if (code) ps_code_changed();
         return lo;
     }
     n = (n + (a & 0xffff) + 65535) & ~65535ull;

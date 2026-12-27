@@ -308,8 +308,8 @@ static bool apc_drain(Cpu *c) {
     while (list) {
         ApcItem *it = list;
         list = it->next;
-        if (it->nargs == 1) PS_CALL(c, it->fn, 1, it->a0);
-        else PS_CALL(c, it->fn, 3, it->a0, it->a1, it->a2);
+        if (it->nargs == 1) PS_CALL(c, it->fn, it->a0);
+        else PS_CALL(c, it->fn, it->a0, it->a1, it->a2);
         free(it);
     }
     return true;

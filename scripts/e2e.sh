@@ -53,6 +53,7 @@ walk=-mcrtdll=ucrt; [ "$(uname -s)" = Darwin ] && walk=-DHEAPWALK # glibc cannot
 "$CC" -O2 -Wall "$W/overlapped.c" -o "$T/w/overlapped.exe"
 "$CC" -O2 -Wall "$W/vectors.c" -o "$T/w/vectors.exe"
 "$CC" -O2 -Wall -fno-builtin "$W/core.c" -o "$T/w/core.exe"
+"$CC" -O2 -Wall -Wextra "$W/console.c" -o "$T/w/console.exe" -lws2_32 -loleaut32 -ladvapi32 -lsecur32 -lcrypt32
 "$CXX" -O2 -msse4.2 -static "$W/cpu.cpp" -o "$T/w/cpu.exe"
 "$CXX" -O0 -msse4.2 -static "$W/cpu.cpp" -o "$T/w/cpu_o0.exe"
 "$CC" -O2 -Wall -municode -mwindows "$W/window.c" -o "$T/gui/window.exe" -lgdi32

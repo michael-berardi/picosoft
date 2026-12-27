@@ -2773,7 +2773,7 @@ API(IsWow64Process) { PUT(u32, 1, !!ps_bias); return 1; }
 API(IsProcessorFeaturePresent) {
     u32 f = U(0);
     if (c->native) return f == 12 || f == 23 || f == 29 || f == 30 || f == 31 || f == 34;
-    return f == 6 || f == 8 || f == 10 || f == 12 || f == 13 || f == 14 || f == 23 || f == 36 || f == 37 || f == 38;
+    return f == 2 || f == 28 || f == 32 || f == 42 || f == 6 || f == 8 || f == 10 || f == 12 || f == 13 || f == 14 || f == 23 || f == 36 || f == 37 || f == 38;
 }
 /* A snapshot shows the program itself; processes of the host are not its business. */
 API(CreateToolhelp32Snapshot) { return h_add(obj_new(T_SNAP)); }
@@ -4237,14 +4237,14 @@ API(_rotl) { u32 n = U(1) & 31; return n ? (U(0) << n | U(0) >> (32 - n)) & 0xff
 API(_rotr) { u32 n = U(1) & 31; return n ? (U(0) >> n | U(0) << (32 - n)) & 0xffffffff : U(0); }
 API(srand) { crt(c)->rand = U(0); return 0; }
 API(rand) { Crt *t = crt(c); if (!t->rand) t->rand = 1; t->rand = (u32)(t->rand * 214013 + 2531011); return (u64)(t->rand >> 16 & 0x7fff); }
-static void host_random(void *p, size_t n) {
+void ps_random(void *p, size_t n) {
 #ifdef __APPLE__
     arc4random_buf(p, n);
 #else
     for (size_t at = 0; at < n;) { ssize_t k = getrandom((u8 *)p + at, n - at, 0); if (k < 0) { if (errno == EINTR) continue; ps_fatal(1, "the system gave no random numbers"); } at += (size_t)k; }
 #endif
 }
-API(rand_s) { host_random(P(void, 0), 4); return 0; }
+API(rand_s) { ps_random(P(void, 0), 4); return 0; }
 
 /* ---- dates ---- */
 API(_time64) { i64 t = time(NULL); PUT(i64, 0, t); return (u64)t; }
@@ -5241,12 +5241,12 @@ static bool aes_run(AesKey *k, bool enc, const u8 *iv, u32 ivn, const u8 *aad, u
 }
 
 enum { ST_HANDLE = 0xC0000008, ST_PARAM = 0xC000000D, ST_NOTFOUND = 0xC0000225, ST_SMALL = 0xC0000023, ST_NOTSUP = 0xC00000BB, ST_TAGFAIL = 0xC000A002 };
-API(BCryptGenRandom) { if (A(1)) host_random(P(void, 1), U(2)); return 0; }
-API(SystemFunction036) { host_random(P(void, 0), U(1)); return 1; }
-API(ProcessPrng) { host_random(P(void, 0), A(1)); return 1; }
+API(BCryptGenRandom) { if (A(1)) ps_random(P(void, 1), U(2)); return 0; }
+API(SystemFunction036) { ps_random(P(void, 0), U(1)); return 1; }
+API(ProcessPrng) { ps_random(P(void, 0), A(1)); return 1; }
 CONST(CryptReleaseContext, 1)
 AW(CryptAcquireContext) { PUT(u64, 0, 1); return 1; }
-API(CryptGenRandom) { host_random(P(void, 2), U(1)); return 1; }
+API(CryptGenRandom) { ps_random(P(void, 2), U(1)); return 1; }
 API(BCryptOpenAlgorithmProvider) {
     char *n = str_in(c, true, A(1));
     if (!n || !A(0)) return ST_PARAM;
@@ -8998,7 +8998,7 @@ CONST(CoInitializeEx, 0) CONST(CoInitialize, 0) CONST(OleInitialize, 0) CONST(Co
 API(CoTaskMemAlloc) { return (u64)malloc(A(0) ? A(0) : 1); }
 API(CoTaskMemRealloc) { return (u64)realloc(P(void, 0), A(1) ? A(1) : 1); }
 API(CoTaskMemFree) { free(P(void, 0)); return 0; }
-API(CoCreateGuid) { u8 *g = P(u8, 0); host_random(g, 16); g[7] = (u8)((g[7] & 15) | 0x40); g[8] = (u8)((g[8] & 63) | 0x80); return 0; }
+API(CoCreateGuid) { u8 *g = P(u8, 0); ps_random(g, 16); g[7] = (u8)((g[7] & 15) | 0x40); g[8] = (u8)((g[8] & 63) | 0x80); return 0; }
 ALIAS(UuidCreate, CoCreateGuid)
 API(StringFromGUID2) { u8 *g = P(u8, 0); u32 a; u16 b, d; char t[48]; memcpy(&a, g, 4); memcpy(&b, g + 4, 2); memcpy(&d, g + 6, 2); snprintf(t, sizeof t, "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}", a, b, d, g[8], g[9], g[10], g[11], g[12], g[13], g[14], g[15]); if (I(2) < 39) return 0; str_cut(true, A(1), U(2), t); return 39; }
 static u64 bstr(const u16 *s, u32 n) { u8 *p = need(malloc(n * 2 + 8)); u32 b = n * 2; memcpy(p + 2, &b, 4); p = (u8 *)need(realloc(p, n * 2 + 16)); memcpy(p + 4, &b, 4); if (s) memcpy(p + 8, s, b); memset(p + 8 + b, 0, 2); return (u64)(p + 8); }

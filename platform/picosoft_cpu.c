@@ -11,6 +11,10 @@
 #define _DARWIN_C_SOURCE
 #endif
 #include "picosoft_platform.h"
+#if defined(__linux__) && defined(__aarch64__)
+#include <sys/auxv.h>
+#include <asm/hwcap.h>
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <fenv.h>
@@ -520,6 +524,15 @@ static void f_string(Cpu *c, const Op *o) { /* cc: opcode & 0xFE; rep: 0, 2 (F2)
     }
     }
 }
+static bool host_aes(void) {
+#if defined(__linux__) && defined(__aarch64__)
+    return getauxval(AT_HWCAP) & HWCAP_AES;
+#elif defined(__aarch64__)
+    return true;
+#else
+    return __builtin_cpu_supports("aes");
+#endif
+}
 static void f_cpuid(Cpu *c, const Op *o) {
     (void)o;
     u32 a = 0, b = 0, cx = 0, d = 0, leaf = (u32)c->r[RAX];
@@ -530,11 +543,11 @@ static void f_cpuid(Cpu *c, const Op *o) {
         long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
         if (ncpu < 1) ncpu = 1;
         if (ncpu > 255) ncpu = 255;
-        a = 0x000306A9; b = ((u32)ncpu << 16) | 0x0800u; cx = 1u | 1u << 9 | 1u << 13 | 1u << 19 | 1u << 20 | 1u << 22 | 1u << 23;
+        a = 0x000306A9; b = ((u32)ncpu << 16) | 0x0800u; cx = 1u | 1u << 1 | (host_aes() ? 1u << 25 : 0) | 1u << 30 | 1u << 9 | 1u << 13 | 1u << 19 | 1u << 20 | 1u << 22 | 1u << 23;
         d = 1u | 1u << 4 | 1u << 8 | 1u << 15 | 1u << 24 | 1u << 25 | 1u << 26 | (ncpu > 1 ? 1u << 28 : 0);
         break;
     }
-    case 7: if ((u32)c->r[RCX] == 0) b = 1u << 9; break;
+    case 7: if ((u32)c->r[RCX] == 0) b = 1u << 3 | 1u << 8 | 1u << 9; break;
     case 0x80000000: a = 0x80000008; break;
     case 0x80000001: cx = 1u | 1u << 5; d = 1u << 11 | 1u << 20 | 1u << 27 | 1u << 29; break;
     case 0x80000002: case 0x80000003: case 0x80000004: {
@@ -1230,6 +1243,8 @@ static const SseFn sse5x[16][4] = { /* 0F 5x by prefix: none, 66, F3, F2 */
 
 static void bad_op(Op *o) { trap(o, 0xC000001D); }
 
+#include "picosoft_vex.inc"
+
 /* 0F-prefixed instructions; returns true when the block ends. */
 static bool decode_0f(Dec *d, Op *o, u32 sz) {
     u8 op = *d->p++;
@@ -1243,6 +1258,7 @@ static bool decode_0f(Dec *d, Op *o, u32 sz) {
             else { o->sz = sz; o->cc = op & 1; fn(o, f_movbe); }
             return false;
         }
+        if (pfx==1 && op>=0xdb && op<=0xdf) {o->cc=op; o->rep=2; o->imm=o->reg<<8; fn(o,crypto_op); return false;}
         if (op >= 0x42 || !sse38[op] || pfx != 1) { bad_op(o); return true; }
         static const u8 hadd[8] = {0, 1, 2, 3, 0, 5, 6, 7};
         if (op < 8) o->imm = hadd[op];
@@ -1256,6 +1272,7 @@ static bool decode_0f(Dec *d, Op *o, u32 sz) {
         o->imm = (u8)imms(d, 1);
         if (pfx != 1) { bad_op(o); return true; }
         switch (op) {
+        case 0xdf: case 0x44: o->cc=op; o->rep=3; o->imm|=o->reg<<8; fn(o,crypto_op); return false;
         case 0x08: sse(o, s_roundps, 16); return false;
         case 0x09: sse(o, s_roundpd, 16); return false;
         case 0x0A: sse(o, s_roundss, 4); return false;
@@ -1380,7 +1397,7 @@ static bool decode_0f(Dec *d, Op *o, u32 sz) {
         break;
     case 0xB0: case 0xC0: o->sz = 1; bregs(d, o); fn(o, op == 0xB0 ? f_cmpxchg : f_xadd); return false;
     case 0xB1: case 0xC1: fn(o, op == 0xB1 ? f_cmpxchg : f_xadd); return false;
-    case 0xC7: if ((o->reg & 7) != 1 || !o->mem) break; o->sz = d->rex & 8 ? 8 : 4; fn(o, f_cx16); return false;
+    case 0xC7: if (!o->mem && (o->reg & 7)==6 && !d->lock && !d->f3 && !d->f2) {fn(o,random_word); return false;} if ((o->reg & 7) != 1 || !o->mem) break; o->sz = d->rex & 8 ? 8 : 4; fn(o, f_cx16); return false;
     }
     bad_op(o);
     return true;
@@ -1405,6 +1422,7 @@ static bool decode_one(Dec *d, Op *o) {
     if (d->p - start >= 15) { bad_op(o); return true; }
     u8 op = *d->p++;
     u32 sz = d->rex & 8 ? 8 : d->osz ? 2 : 4, bsz = op & 1 ? sz : 1, izs = sz == 8 ? 4 : sz;
+    if (op==0xc4 || op==0xc5) return decode_vex(d,o,op);
     if (op == 0x0F) return decode_0f(d, o, sz);
     if (op < 0x40 && (op & 7) < 6) {
         u32 k = op >> 3, base = OP_ADD_RR1 + k * 20;

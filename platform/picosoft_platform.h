@@ -47,7 +47,7 @@ enum { RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI, R8, R9, R10, R11, R12, R13, R14, 
 
 typedef struct Cpu {
     u64 r[20];              /* 0-15 general, then zero, GS base, FS base, scratch address */
-    Xmm x[16];
+    Xmm x[16], y[16];
     u64 cca, ccb, ccr;      /* operands and result of the last flag-setting operation */
     u32 cck, fl;            /* its kind and size; flags once worked out */
     u32 mxcsr;
@@ -86,6 +86,7 @@ void ps_cpu_free(Cpu *c);
 u64 ps_call(Cpu *c, u64 fn, int n, const u64 *args);
 #define PS_CALL(c, fn, ...) ps_call((c), (fn), sizeof((u64[]){__VA_ARGS__}) / 8, (u64[]){__VA_ARGS__})
 void ps_code_changed(void);
+void ps_random(void *p, size_t n);
 _Noreturn void ps_throw(Cpu *c, u32 code, u64 addr, int write);
 void ps_signals(void);
 u32 ps_flags(Cpu *c);

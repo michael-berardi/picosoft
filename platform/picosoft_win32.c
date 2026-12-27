@@ -573,7 +573,7 @@ bool ps_dll_path(const char *name, char *out, size_t n) {
 }
 bool ps_system_dll(const char *name) {
     static const char *const k[] = {"kernel32", "kernelbase", "ntdll", "msvcrt", "ucrtbase", "user32", "gdi32", "advapi32", "shell32", "shlwapi", "ole32", "oleaut32", "comdlg32", "comctl32", "dwmapi", "version",
-        "ws2_32", "wsock32", "bcrypt", "bcryptprimitives", "winhttp", "uxtheme", "userenv", "psapi", "winmm", "secur32", "imm32", "shcore", "rpcrt4", "mswsock", "wer", "iphlpapi", "dbghelp", "crypt32", "wintrust", "ucrtbased", NULL};
+        "ws2_32", "wsock32", "bcrypt", "bcryptprimitives", "winhttp", "uxtheme", "userenv", "psapi", "winmm", "secur32", "imm32", "shcore", "rpcrt4", "mswsock", "wer", "iphlpapi", "dbghelp", "crypt32", "wintrust", "sensapi", "wininet", "msimg32", "ucrtbased", NULL};
     char b[64];
     snprintf(b, sizeof b, "%s", name);
     char *dot = strrchr(b, '.');
@@ -9761,6 +9761,8 @@ API(CoCreateInstance) {
     hr=PS_CALL(c,vt[3],factory,outer,iid,out);
     PS_CALL(c,vt[2],factory); return hr;
 }
+
+#include "picosoft_win32_ext.inc"
 
 /* ==== HTTP through the host's libcurl, loaded when first used ====
  * A request is driven by whoever waits for it: the calling thread, or for an asynchronous session a thread of the request, which

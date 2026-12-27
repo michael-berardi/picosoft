@@ -393,6 +393,7 @@ static u64 dib_to_bitmap(const u8 *dib, size_t len, bool is_icon) {
     g->bm.w = w; g->bm.h = ah; g->bm.stride = w;
     g->bpp = 32; g->pitch = w * 4;
     g->bm.px = need(calloc((size_t)w * (size_t)ah, 4));
+    g->bits = (u8 *)g->bm.px;
     for (int y = 0; y < ah; y++) {
         int sy = top_down ? y : (ah - 1 - y);
         if (bits_off + (size_t)(sy + 1) * pitch > len) continue;
@@ -529,6 +530,7 @@ API(CopyImage) {
         int dw = I(2) > 0 ? I(2) : src->bm.w, dh = I(3) > 0 ? I(3) : src->bm.h;
         dst->bm.w = dw; dst->bm.h = dh; dst->bm.stride = dw;
         dst->bm.px = need(malloc((size_t)dw * (size_t)dh * 4));
+        dst->bits = (u8 *)dst->bm.px;
         for (int y = 0; y < dh; y++) {
             int sy = y * src->bm.h / dh;
             for (int x = 0; x < dw; x++) {
@@ -1406,15 +1408,19 @@ static u64 create_dialog_from_tpl(Cpu *c, u64 hinst, const u8 *tpl, u64 owner, u
     int px_y = (dy * 14 + 4) / 8;
     if (px_x < 0 || px_x > 1600) px_x = 80;
     if (px_y < 0 || px_y > 900) px_y = 80;
-    u64 dh = create(c, true, exstyle, (u64)u"#32770", (u64)wide_dup(title_s),
+    u16 *dcls_w = wide_dup(cls_s[0] ? cls_s : "#32770");
+    u16 *dtit_w = wide_dup(title_s);
+    u64 dh = create(c, true, exstyle, (u64)dcls_w, (u64)dtit_w,
                     (style & ~0x10000000u) | ((style & 0x40000000u) ? 0 : 0x00C80000u),
                     px_x, px_y, px_w, px_h, (style & 0x40000000u) ? owner : 0, 0, hinst, 0);
+    free(dcls_w); free(dtit_w);
     Wnd *dw = wnd(dh);
     if (!dw) return 0;
     WndExt *de = wext(dw);
     de->is_dlg = true;
     de->dlg_proc = dlg_proc;
     de->dlg_owner = owner;
+    if (dw->extran >= 16) memcpy(dw->extra + 8, &dlg_proc, 8);
     dw->proc = ps_thunk_fn(dlg_wrapper_proc);
     dw->unicode = wide;
     u64 dfnt = font_new(c, true, -(font_pt * 96 / 72), 400, false, false, false, (u64)wide_dup(font_face));
@@ -1894,6 +1900,34 @@ static bool ctl_ext_proc(Cpu *c, Wnd *w, u32 m, u64 wp, u64 lp, u64 *out_r) {
             memcpy(&s->lparams[idx], ti + 32, 8);
             s->n++; mark(w, true); *out_r = (u64)idx; return true;
         }
+        if (m == 0x1305 || m == 0x133C) { /* TCM_GETITEMA / W */
+            int idx = (int)wp; u8 *ti = (u8 *)lp;
+            if (!ti || idx < 0 || idx >= s->n) { *out_r = 0; return true; }
+            u32 mask = 0; memcpy(&mask, ti, 4);
+            if (mask & 1) { /* TCIF_TEXT */
+                u64 tp = 0; u32 cch = 0; memcpy(&tp, ti + 16, 8); memcpy(&cch, ti + 24, 4);
+                if (tp && cch) str_cut(m == 0x133C, tp, cch, s->labels[idx] ? s->labels[idx] : "");
+            }
+            if (mask & 2) memcpy(ti + 28, &s->img[idx], 4); /* TCIF_IMAGE */
+            if (mask & 8) memcpy(ti + 32, &s->lparams[idx], 8); /* TCIF_PARAM */
+            *out_r = 1; return true;
+        }
+        if (m == 0x1306 || m == 0x133D) { /* TCM_SETITEMA / W */
+            int idx = (int)wp; const u8 *ti = (const u8 *)lp;
+            if (!ti || idx < 0 || idx >= s->n) { *out_r = 0; return true; }
+            u32 mask = 0; memcpy(&mask, ti, 4);
+            if (mask & 1) {
+                u64 tp = 0; memcpy(&tp, ti + 16, 8);
+                char *t = tp ? str_in(c, m == 0x133D, tp) : "";
+                free(s->labels[idx]); s->labels[idx] = strdup(t ? t : "");
+            }
+            if (mask & 2) memcpy(&s->img[idx], ti + 28, 4);
+            if (mask & 8) memcpy(&s->lparams[idx], ti + 32, 8);
+            mark(w, true); *out_r = 1; return true;
+        }
+        if (m == 0x132C) { *out_r = s->n ? 1 : 0; return true; } /* TCM_GETROWCOUNT */
+        if (m == 0x1329) { *out_r = (22u << 16) | 100u; return true; } /* TCM_SETITEMSIZE */
+        if (m == 0x130D) { *out_r = (u64)-1; return true; } /* TCM_HITTEST */
         if (m == 0x1308) { /* TCM_DELETEITEM */
             int idx = (int)wp;
             if (idx >= 0 && idx < s->n) {

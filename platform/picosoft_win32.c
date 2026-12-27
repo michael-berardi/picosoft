@@ -8494,7 +8494,7 @@ static void cls_builtin(void) {
     static bool done;
     if (done) return;
     done = true;
-    for (size_t i = 0; i < sizeof n / sizeof *n; i++) { Class *k = need(calloc(1, sizeof *k)); k->name = strdup(n[i]); k->proc = ps_thunk_fn(ctl_proc); k->atom = 0x8000 + (u32)i; k->ctl = true; k->brush = 16; k->next = g_classes; g_classes = k; }
+    for (size_t i = 0; i < sizeof n / sizeof *n; i++) { Class *k = need(calloc(1, sizeof *k)); k->name = strdup(n[i]); k->proc = ps_thunk_fn(ctl_proc); k->atom = 0x8000 + (u32)i; k->ctl = true; k->brush = 16; if (!strcmp(n[i], "#32770")) k->extra = 48; k->next = g_classes; g_classes = k; }
 }
 static u64 cls_add(Cpu *c, bool w, const u8 *p, bool ex) { /* WNDCLASSEX has a size first and a small icon last */
     static u32 atom = 0xC000;

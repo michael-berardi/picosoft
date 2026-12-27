@@ -1440,3 +1440,105 @@ API(SHFileOperationW) {
     }
     return 0;
 }
+
+/* ---- SList (kernel32.dll) ---- */
+static pthread_mutex_t g_slist_mu = PTHREAD_MUTEX_INITIALIZER;
+API(InterlockedPushEntrySList) {
+    u64 *head = P(u64, 0), *ent = P(u64, 1);
+    if (!head || !ent) return 0;
+    pthread_mutex_lock(&g_slist_mu);
+    u64 old = head[0];
+    ent[0] = old;
+    head[0] = (u64)ent;
+    head[1]++;
+    pthread_mutex_unlock(&g_slist_mu);
+    return old;
+}
+API(InterlockedPopEntrySList) {
+    u64 *head = P(u64, 0);
+    if (!head) return 0;
+    pthread_mutex_lock(&g_slist_mu);
+    u64 first = head[0];
+    if (first) { head[0] = *(u64 *)first; if (head[1]) head[1]--; }
+    pthread_mutex_unlock(&g_slist_mu);
+    return first;
+}
+API(InterlockedFlushSList) {
+    u64 *head = P(u64, 0);
+    if (!head) return 0;
+    pthread_mutex_lock(&g_slist_mu);
+    u64 first = head[0];
+    head[0] = 0; head[1] = 0;
+    pthread_mutex_unlock(&g_slist_mu);
+    return first;
+}
+API(QueryDepthSList) { u64 *head = P(u64, 0); return head ? (u16)head[1] : 0; }
+
+/* ---- Additional kernel32 / advapi32 APIs for 7-Zip File Manager & PuTTY ---- */
+API(GetLargePageMinimum) { return 2u << 20; }
+API(GlobalMemoryStatus) {
+    u8 *ms = P(u8, 0);
+    if (!ms) return 0;
+    memset(ms, 0, 56);
+    u32 sz = 56, load = 25; u64 tot = 8ULL << 30, avail = 4ULL << 30;
+    memcpy(ms, &sz, 4); memcpy(ms + 4, &load, 4);
+    memcpy(ms + 8, &tot, 8); memcpy(ms + 16, &avail, 8);
+    memcpy(ms + 24, &tot, 8); memcpy(ms + 32, &avail, 8);
+    memcpy(ms + 40, &tot, 8); memcpy(ms + 48, &avail, 8);
+    return 0;
+}
+API(GetLogicalDriveStringsW) {
+    u32 cap = U(0); u64 dst = A(1);
+    static const u16 drv[] = {67, 58, 92, 0, 90, 58, 92, 0, 0};
+    u32 need_n = 8;
+    if (!dst || cap <= need_n) return need_n;
+    memcpy((void *)dst, drv, sizeof drv);
+    return need_n;
+}
+API(GetDiskFreeSpaceW) {
+    PUT(u32, 1, 8);        /* sectors per cluster */
+    PUT(u32, 2, 512);      /* bytes per sector */
+    PUT(u32, 3, 1000000);  /* free clusters */
+    PUT(u32, 4, 2000000);  /* total clusters */
+    return 1;
+}
+API(GetCompressedFileSizeW) {
+    char *hp = host_path(c, str_in(c, true, A(0)));
+    struct stat st;
+    if (!hp || stat(hp, &st)) { set_err(c, E_NOFILE); return 0xFFFFFFFFu; }
+    if (A(1)) *P(u32, 1) = (u32)((u64)st.st_size >> 32);
+    set_err(c, 0);
+    return (u32)st.st_size;
+}
+API(FileTimeToDosDateTime) {
+    const u32 *ft = P(u32, 0);
+    if (!ft) return fail(c, E_PARAM);
+    u64 v = (u64)ft[0] | ((u64)ft[1] << 32);
+    time_t sec = (time_t)((i64)(v - EPOCH_DIFF) / 10000000LL);
+    struct tm tm; localtime_r(&sec, &tm);
+    int yr = tm.tm_year + 1900 - 1980; if (yr < 0) yr = 0; if (yr > 127) yr = 127;
+    u16 date = (u16)((yr << 9) | ((tm.tm_mon + 1) << 5) | tm.tm_mday);
+    u16 tim  = (u16)((tm.tm_hour << 11) | (tm.tm_min << 5) | (tm.tm_sec / 2));
+    PUT(u16, 1, date); PUT(u16, 2, tim);
+    return 1;
+}
+API(MoveFileWithProgressW) {
+    char *src = host_path(c, str_in(c, true, A(0)));
+    char *dst = host_path(c, str_in(c, true, A(1)));
+    if (!src || !dst) return fail(c, E_PARAM);
+    if (rename(src, dst)) return fail_errno(c);
+    return 1;
+}
+API(GetCommState) { return fail(c, E_HANDLE); }
+API(SetCommState) { return fail(c, E_HANDLE); }
+API(SetCommTimeouts) { return fail(c, E_HANDLE); }
+API(SetCommBreak) { return fail(c, E_HANDLE); }
+API(ClearCommBreak) { return fail(c, E_HANDLE); }
+
+/* LSA & File Security (advapi32.dll) */
+API(LsaOpenPolicy) { PUT(u64, 3, 0x08000001u); return 0; }
+API(LsaAddAccountRights) { return 0xC0000022u; } /* STATUS_ACCESS_DENIED */
+API(LsaClose) { return 0; }
+API(LookupAccountNameW) { return fail(c, 1332); } /* ERROR_NONE_MAPPED */
+API(GetFileSecurityW) { return fail(c, E_UNSUP); }
+API(SetFileSecurityW) { return fail(c, E_UNSUP); }

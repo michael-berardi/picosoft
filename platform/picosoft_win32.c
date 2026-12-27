@@ -98,8 +98,8 @@ void ps_api_table(const ApiDef **b, const ApiDef **e) { *b = api_begin; *e = api
 enum { E_OK = 0, E_FUNC = 1, E_NOFILE = 2, E_NOPATH = 3, E_ACCESS = 5, E_HANDLE = 6, E_MEM = 8, E_NOMORE = 18, E_SHARE = 32, E_EOF = 38, E_UNSUP = 50, E_EXISTS = 80, E_PARAM = 87, E_PIPE = 109,
     E_BUF = 122, E_NAME = 123, E_MOD = 126, E_PROC = 127, E_NOTEMPTY = 145, E_AEXISTS = 183, E_MORE = 234, E_NOITEMS = 259, E_DIR = 267, E_NOTFOUND = 1168, E_TIMEOUT = 1460 };
 
-static void set_err(Cpu *c, u32 e) { memcpy(c->teb + 0x68, &e, 4); }
-static u32 get_err(Cpu *c) { u32 e; memcpy(&e, c->teb + 0x68, 4); return e; }
+static void set_err(Cpu *c, u32 e) { memcpy((ps_bias ? (u8 *)ptr32(c->r[RFS])+0x34 : c->teb + 0x68), &e, 4); }
+static u32 get_err(Cpu *c) { u32 e; memcpy(&e, ps_bias ? (u8 *)ptr32(c->r[RFS])+0x34 : c->teb + 0x68, 4); return e; }
 static u64 fail(Cpu *c, u32 e) { set_err(c, e); return 0; }
 static u32 err_of(int e) {
     switch (e) {
@@ -466,6 +466,10 @@ static char *host_path(Cpu *c, const char *w) {
     for (size_t i = 0; t[i]; i++) { char ch = t[i] == '\\' ? '/' : t[i]; if (ch == '/' && o && t[o - 1] == '/') continue; t[o++] = ch; }
     t[o] = 0;
     while (o > 1 && t[o - 1] == '/') t[--o] = 0;
+    if (ps_bias && !strncmp(t,g_c,strlen(g_c))) {
+        char *path=t+strlen(g_c);
+        if (!strncasecmp(path,"/windows/system32",17) && (!path[17] || path[17]=='/')) memcpy(path+9,"syswow64",8);
+    }
     return fold(c, t);
 }
 static char *win_path(Cpu *c, const char *h) { /* absolute host path as a Windows path */
@@ -540,7 +544,7 @@ bool ps_dll_path(const char *name, char *out, size_t n) {
     snprintf(dir, sizeof dir, "%s", ps_opt.exe);
     char *s = strrchr(dir, '/');
     if (s) *s = 0; else strcpy(dir, ".");
-    snprintf(sys, sizeof sys, "%s/windows/system32", g_c);
+    snprintf(sys, sizeof sys, "%s/windows/%s", g_c, ps_bias ? "syswow64" : "system32");
     const char *dirs[] = {dir, sys, "."};
     for (int i = 0; i < 3; i++) {
         snprintf(out, n, "%s/%s", dirs[i], f);
@@ -1119,7 +1123,8 @@ AW(GetTempFileName) {
     return res ? res : fail(c, E_EXISTS);
 }
 AW(GetWindowsDirectory) { return str_out(W, A(0), U(1), "C:\\windows"); }
-AW(GetSystemDirectory) { return str_out(W, A(0), U(1), "C:\\windows\\system32"); }
+AW(GetSystemWow64Directory) { return str_out(W, A(0), U(1), "C:\\windows\\SysWOW64"); }
+AW(GetSystemDirectory) { return str_out(W, A(0), U(1), ps_bias ? "C:\\windows\\SysWOW64" : "C:\\windows\\system32"); }
 ALIAS(GetSystemWindowsDirectoryW, GetWindowsDirectoryW)
 API(GetLogicalDrives) { return 1u << 2 | 1u << 25; }
 AW(GetDriveType) { char *p = str_in(c, W, A(0)); u32 d = p ? up((u8)p[0]) : 'C'; return d == 'C' || d == 'Z' ? 3 : 1; }
@@ -2322,7 +2327,7 @@ static void *thread_main(void *a) {
     thread_free(c);
     return NULL;
 }
-static Obj *thread_new(Cpu *c, u32 id) { Obj *o = obj_new(T_THREAD); o->id = id; o->exit = 259; o->cpu = c; c->thread = o; u64 t = id; memcpy(c->teb + 0x48, &t, 8); pthread_mutex_lock(&g_lock); o->next = g_running; g_running = o; pthread_mutex_unlock(&g_lock); return o; }
+static Obj *thread_new(Cpu *c, u32 id) { Obj *o = obj_new(T_THREAD); o->id = id; o->exit = 259; o->cpu = c; c->thread = o; u64 t = id; if (ps_bias) ((u32 *)ptr32(c->r[RFS]))[9]=id; memcpy(c->teb + 0x48, &t, 8); pthread_mutex_lock(&g_lock); o->next = g_running; g_running = o; pthread_mutex_unlock(&g_lock); return o; }
 static u64 thread_start(Cpu *c, u64 stack, u64 fn, u64 arg, u32 flags, u32 *id) {
     if (!(flags & 0x10000) || !stack) stack = stack > ps_exe->stack_reserve ? stack : ps_exe->stack_reserve;
     if (stack > 256u << 20) stack = 256u << 20;
@@ -2764,7 +2769,7 @@ API(IsProcessInJob) {
 }
 API(InitializeProcThreadAttributeList) { u64 *n = P(u64, 3); if (!A(0) || *n < 64) { *n = 64; return fail(c, E_BUF); } memset(P(void, 0), 0, 64); return 1; }
 CONST(UpdateProcThreadAttribute, 1) CONST(DeleteProcThreadAttributeList, 0)
-API(IsWow64Process) { PUT(u32, 1, 0); return 1; }
+API(IsWow64Process) { PUT(u32, 1, !!ps_bias); return 1; }
 API(IsProcessorFeaturePresent) {
     u32 f = U(0);
     if (c->native) return f == 12 || f == 23 || f == 29 || f == 30 || f == 31 || f == 34;
@@ -3575,6 +3580,10 @@ static void out_text(Out *o, const char *s, size_t n) { for (size_t i = 0; i < n
 static void out_pad(Out *o, i64 n, u32 ch) { while (n-- > 0) out_ch(o, ch); }
 #define FCH(i) (w ? (u32)((const u16 *)fmt)[i] : (u32)((const u8 *)fmt)[i])
 /* args: eight-byte slots. wide_s: %s in a wide format means wide text. */
+static u64 fmt_arg(const u64 **ap, bool wide) {
+    u64 v=0; size_t width=ps_bias && !wide ? 4 : 8;
+    memcpy(&v,*ap,width); *ap=(const void *)((const u8 *)*ap+width); return v;
+}
 static void format(Cpu *c, Out *o, u64 fmt, bool w, const u64 *ap, bool wide_s) {
     for (size_t i = 0; FCH(i); i++) {
         u32 ch = FCH(i);
@@ -3584,8 +3593,8 @@ static void format(Cpu *c, Out *o, u64 fmt, bool w, const u64 *ap, bool wide_s) 
         bool left = false, plus = false, sp = false, alt = false, zero = false;
         for (;; ch = FCH(++i)) { if (ch == '-') left = true; else if (ch == '+') plus = true; else if (ch == ' ') sp = true; else if (ch == '#') alt = true; else if (ch == '0') zero = true; else break; }
         i64 width = 0, prec = -1;
-        if (ch == '*') { width = (i32)*ap++; if (width < 0) { left = true; width = -width; } ch = FCH(++i); } else while (ch >= '0' && ch <= '9') { width = width * 10 + ch - '0'; ch = FCH(++i); }
-        if (ch == '.') { prec = 0; ch = FCH(++i); if (ch == '*') { prec = (i32)*ap++; ch = FCH(++i); } else while (ch >= '0' && ch <= '9') { prec = prec * 10 + ch - '0'; ch = FCH(++i); } }
+        if (ch == '*') { width = (i32)fmt_arg(&ap,false); if (width < 0) { left = true; width = -width; } ch = FCH(++i); } else while (ch >= '0' && ch <= '9') { width = width * 10 + ch - '0'; ch = FCH(++i); }
+        if (ch == '.') { prec = 0; ch = FCH(++i); if (ch == '*') { prec = (i32)fmt_arg(&ap,false); ch = FCH(++i); } else while (ch >= '0' && ch <= '9') { prec = prec * 10 + ch - '0'; ch = FCH(++i); } }
         int size = 4, lng = 0, sh = 0;
         for (;; ch = FCH(++i)) {
             if (ch == 'l') { if (++lng > 1) size = 8; } else if (ch == 'h') { size = ++sh > 1 ? 1 : 2; } else if (ch == 'z' || ch == 'j' || ch == 't') size = 8; else if (ch == 'w') lng = 1; else if (ch == 'L') {}
@@ -3596,7 +3605,7 @@ static void format(Cpu *c, Out *o, u64 fmt, bool w, const u64 *ap, bool wide_s) 
         char b[512], pre[4] = "";
         size_t n = 0;
         if (strchr("diuoxXpbB", (int)ch)) {
-            u64 v = *ap++;
+            u64 v = fmt_arg(&ap,size == 8);
             bool neg = false;
             if (ch == 'p') { size = 8; prec = 16; ch = 'X'; }
             if (ch == 'd' || ch == 'i') { i64 s = size == 8 ? (i64)v : size == 4 ? (i32)v : size == 2 ? (i16)v : (i8)v; neg = s < 0; v = neg ? 0 - (u64)s : (u64)s; }
@@ -3645,11 +3654,11 @@ static void format(Cpu *c, Out *o, u64 fmt, bool w, const u64 *ap, bool wide_s) 
             if (big != b) free(big);
             continue;
         }
-        if (ch == 'n') { ap++; continue; } /* writing through the format is refused, as Windows does */
+        if (ch == 'n') { fmt_arg(&ap,false); continue; } /* writing through the format is refused, as Windows does */
         if (ch == 'c' || ch == 'C' || ch == 's' || ch == 'S') {
             bool ws = lng || (!sh && ((ch == 'S' || ch == 'C') ? !(w && wide_s) : w && wide_s));
             if (sh) ws = false;
-            u64 a = *ap++;
+            u64 a = fmt_arg(&ap,false); if (ps_bias && (ch=='s' || ch=='S')) a=ptr32(a);
             u16 one[2] = {(u16)a, 0};
             char s1[2] = {(char)a, 0};
             bool chr = ch == 'c' || ch == 'C';
@@ -4107,7 +4116,9 @@ API(_get_wide_winmain_command_line) { (void)c; u16 *p = g_cmdw; bool q = false; 
 API(__getmainargs) { env_blocks(); PUT(i32, 0, g_argc); *P(u64, 1) = (u64)g_argv; *P(u64, 2) = (u64)g_cenv; return 0; }
 API(__wgetmainargs) { env_blocks(); PUT(i32, 0, g_argc); *P(u64, 1) = (u64)g_wargv; *P(u64, 2) = (u64)g_wenv; return 0; }
 API(_get_pgmptr) { *P(u64, 0) = (u64)g_argv[0]; return 0; }
+#include "picosoft_wow.inc"
 u64 ps_data_export(const char *n) {
+    if (ps_bias) return data32(n);
     static u64 iob;
     static u16 ctab[257];
     static u64 ctp;
@@ -7422,9 +7433,14 @@ static char *reg_path(Cpu *c, u64 h, const char *sub) { /* full path of a key be
 }
 static u64 key_handle(const char *p) { Obj *o = obj_new(T_KEY); o->path = strdup(p); return h_add(o); }
 static bool is_root(const char *p) { return !strchr(p, '\\'); }
-static u32 reg_open(Cpu *c, bool w, u64 out, bool create, u64 disp) {
+static u32 reg_open(Cpu *c, bool w, u64 out, bool create, u64 disp, u32 access) {
     char *p = reg_path(c, A(0), str_in(c, w, A(1)));
     if (!p) return E_HANDLE;
+    if ((access & 0x300) == 0x300) return E_PARAM;
+    if (((access & 0x200) || (ps_bias && !(access & 0x100))) && (u32)A(0)==0x80000002 && !strncasecmp(p,"HKLM\\Software\\",14)) {
+        char *q=tmp(c,strlen(p)+16);
+        sprintf(q,"HKLM\\Software\\Wow6432Node\\%s",p+14); p=q;
+    }
     if (create) {
         reg_begin(true);
         bool had = reg_key_view(p) || is_root(p);
@@ -7435,13 +7451,13 @@ static u32 reg_open(Cpu *c, bool w, u64 out, bool create, u64 disp) {
         if (r) return r;
         if (disp) *(u32 *)disp = had ? 2 : 1;
     } else { reg_begin(false); bool had = reg_key_view(p) || is_root(p); reg_end(0, false); if (!had) return E_NOFILE; }
-    *(u64 *)out = key_handle(p);
+    if (ps_bias) *(u32 *)out = (u32)key_handle(p); else *(u64 *)out = key_handle(p);
     return 0;
 }
-AW(RegCreateKeyEx) { return reg_open(c, W, A(7), true, A(8)); }
-AW(RegCreateKey) { return reg_open(c, W, A(2), true, 0); }
-AW(RegOpenKeyEx) { return reg_open(c, W, A(4), false, 0); }
-AW(RegOpenKey) { return reg_open(c, W, A(2), false, 0); }
+AW(RegCreateKeyEx) { return reg_open(c, W, A(7), true, A(8), U(5)); }
+AW(RegCreateKey) { return reg_open(c, W, A(2), true, 0, 0); }
+AW(RegOpenKeyEx) { return reg_open(c, W, A(4), false, 0, U(3)); }
+AW(RegOpenKey) { return reg_open(c, W, A(2), false, 0, 0); }
 API(RegCloseKey) { if ((u32)A(0) >= 0x80000000u) return 0; return h_close(A(0)) ? 0 : E_HANDLE; }
 API(RegFlushKey) { (void)c; reg_flush(); return 0; }
 CONST(RegNotifyChangeKeyValue, 0)
@@ -10326,6 +10342,7 @@ static _Noreturn void start(void) {
     g_argv = split_args(g_cmd, &g_argc);
     g_wargv = need(calloc((size_t)g_argc + 1, sizeof *g_wargv));
     for (int i = 0; i < g_argc; i++) g_wargv[i] = wide_dup(g_argv[i]);
+    if (ps_bias) init32();
     bool win = m->subsystem == 2;
     if (win && !ps_opt.headless && !ps_opt.screenshot && ps_gui_available()) ps_opt.gui = true;
     if (!ps_opt.gui) ps_opt.headless = true;

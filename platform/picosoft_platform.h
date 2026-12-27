@@ -15,7 +15,15 @@ typedef int16_t i16;
 typedef int32_t i32;
 typedef int64_t i64;
 
-#define PS_THUNK_BASE 0x7FFE00000000ULL
+/* PE32 addresses are offsets in a sparse, 4 GiB aligned host mapping. */
+struct Cpu;
+extern u64 ps_bias;
+#define PS_THUNK_BASE (ps_bias ? ps_bias + 0xfff00000 : 0x7FFE00000000ULL)
+static inline u64 ptr32(u32 v) { return v ? ps_bias + v : 0; }
+void *ps_alloc32(u64 n);
+void ps_free32(void *p);
+u64 ps_api32(struct Cpu *c, const char *name, u64 (*fn)(struct Cpu *), u32 *pop);
+_Noreturn void ps_except32(struct Cpu *c, u32 code, u32 flags, u32 n, const u32 *args);
 #define PS_LIKELY(x) __builtin_expect(!!(x), 1)
 #define PS_UNLIKELY(x) __builtin_expect(!!(x), 0)
 
@@ -46,6 +54,7 @@ typedef struct Cpu {
     u16 fcw, fsw;
     X87 st[8];
     u8 top, ftag;
+    u64 *args32;
     bool multi, native;     /* native: ARM64 guest code runs directly */
     u64 rip;
     const struct Op *volatile cur;
@@ -82,6 +91,7 @@ void ps_signals(void);
 u32 ps_flags(Cpu *c);
 /* Argument n of the running API call (Win64 convention). */
 static inline u64 ps_arg(const Cpu *c, int n) {
+    if (ps_bias) return c->args32[n];
     static const u8 regs[4] = {RCX, RDX, R8, R9};
     return n < 4 ? c->r[regs[n]] : *(const u64 *)(c->r[RSP] + 8 + 8 * (u64)n);
 }

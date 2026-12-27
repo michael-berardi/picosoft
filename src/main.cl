@@ -161,7 +161,7 @@ fn myself() -> Result<String, String> {
 }
 
 fn native_runs(machine: u64) -> bool {
-    machine == pe::X64 || (machine == pe::ARM64 && unsafe { ps_can_run_arm64() } == 1)
+    machine == pe::X86 || machine == pe::X64 || (machine == pe::ARM64 && unsafe { ps_can_run_arm64() } == 1)
 }
 
 fn run(args: &[String]) -> Result<i32, String> {
@@ -214,7 +214,7 @@ fn inspect(args: &[String]) -> Result<i32, String> {
     if files.len() != 1 || files[0].starts_with("-") { return Err("usage: picosoft inspect [--json] <file>".to_string()); }
     let image = pe::load(files[0].as_str())?;
     let missing = missing_functions(&image);
-    let runs = if image.machine == "x86_64" || (image.machine == "arm64" && unsafe { ps_can_run_arm64() } == 1) { "native" } else { "linack" };
+    let runs = if image.machine == "x86" || image.machine == "x86_64" || (image.machine == "arm64" && unsafe { ps_can_run_arm64() } == 1) { "native" } else { "linack" };
     if as_json {
         let mut v = pe::to_json(&image);
         v["file"] = json!(files[0]);
@@ -367,12 +367,13 @@ fn doctor(args: &[String]) -> Result<i32, String> {
     let ok = opened.is_ok();
     if as_json {
         println!("{}", serde_json::to_string_pretty(&json!({
-            "version": update::VERSION, "os": std::env::consts::OS, "arch": std::env::consts::ARCH, "runs_x86_64": true, "runs_arm64": arm, "host_windows": windows,
+            "version": update::VERSION, "os": std::env::consts::OS, "arch": std::env::consts::ARCH, "runs_x86": true, "runs_x86_64": true, "runs_arm64": arm, "host_windows": windows,
             "functions": functions, "default_bottle": match &opened { Ok(d) => d.clone(), Err(e) => e.clone() }, "linack": match &linack { None => "ready".to_string(), Some(w) => w.clone() }, "ok": ok,
         })).unwrap_or(String::new()));
         return Ok(if ok { 0 } else { 1 });
     }
     println!("picosoft {} on {} {}", update::VERSION, std::env::consts::OS, std::env::consts::ARCH);
+    println!("  programs for x86:     experimental");
     println!("  programs for x86_64:  yes");
     println!("  programs for arm64:   {}", if arm { "yes" } else { "no" });
     println!("  windows on screen:    {}", if windows { "yes" } else { "no, drawing in memory only" });

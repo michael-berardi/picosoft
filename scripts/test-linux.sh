@@ -22,7 +22,7 @@ if [ "$(uname -s)" != Linux ]; then
   cat > "$CTX/Dockerfile" <<'D'
 FROM debian:13
 ENV DEBIAN_FRONTEND=noninteractive
-RUN apt-get update && apt-get install -y --no-install-recommends build-essential ca-certificates openssl libcurl4-openssl-dev python3 gcc-mingw-w64-x86-64-posix g++-mingw-w64-x86-64-posix golang-go && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential ca-certificates openssl libcurl4-openssl-dev python3 gcc-mingw-w64-i686-posix gcc-mingw-w64-x86-64-posix g++-mingw-w64-x86-64-posix golang-go && rm -rf /var/lib/apt/lists/*
 COPY clack.tar /tmp/clack.tar
 RUN tar -xf /tmp/clack.tar -C /opt && rm /tmp/clack.tar && cd /opt/clack && ./build.sh && ln -s /opt/clack/build/clack /usr/local/bin/clack
 D

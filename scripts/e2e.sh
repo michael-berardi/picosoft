@@ -11,6 +11,13 @@ trap 'if [ -n "${TLS_PID:-}" ]; then kill "$TLS_PID" 2>/dev/null || :; fi; rm -r
 export PICOSOFT_HOME="$T/home" PICOSOFT_NO_UPDATE_CHECK=1
 W="$ROOT/tests/windows"
 mkdir "$T/w" "$T/gui" "$T/batch"
+CC32="${MINGW_CC32:-i686-w64-mingw32-gcc}"
+if command -v "$CC32" >/dev/null; then
+  "$CC32" -O2 -Wall "$W/wow.c" -o "$T/w/wow.exe" -ladvapi32
+  "$CC32" -O0 -Wall -DGUI -mwindows "$W/wow.c" -o "$T/gui/wow.exe" -luser32
+  "$PS" run --headless --timeout 5000 "$T/gui/wow.exe"
+  echo "ok   wow.exe (headless GUI)"
+else echo "skip PE32: no $CC32"; fi
 "$CC" -O2 -Wall -Wextra "$W/crypto.c" -o "$T/w/crypto.exe" -lcrypt32 -lbcrypt
 "$CC" -O2 -Wall -Wextra "$W/schannel.c" -o "$T/schannel.exe" -lsecur32 -lcrypt32 -lws2_32
 "$CC" -O2 -Wall -Wextra "$W/dialogs.c" -o "$T/w/dialogs.exe" -lcomdlg32 -lole32 -luuid -lshell32

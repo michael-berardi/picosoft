@@ -38,6 +38,10 @@ typedef __int128 i128;
 typedef unsigned __int128 u128;
 
 _Thread_local Cpu *ps_cpu;
+u64 ps_bias;
+static inline u64 guest(u64 a) { return ps_bias ? (u32)a : a; }
+static inline u64 host(u64 a) { return ps_bias + guest(a); }
+#define WORD (ps_bias ? 4 : 8)
 static atomic_uint g_gen = 1;
 static u64 g_thunk_n;
 static const ApiDef *g_api, *g_api_end;
@@ -127,9 +131,10 @@ static inline void set_rco(Cpu *c, u64 r, bool cf, bool of, u32 lg) { c->ccr = r
 /* ---- operands ---- */
 static inline u32 lg2(u32 sz) { return (u32)__builtin_ctz(sz); }
 static inline u64 maskof(u32 sz) { return sz == 8 ? ~0ull : (1ull << (sz * 8)) - 1; }
-static inline u64 ea(const Cpu *c, const Op *o) { return c->r[o->base] + (c->r[o->idx] << o->scale) + c->r[o->seg] + (u64)o->disp; }
+static inline u64 ea(const Cpu *c, const Op *o) { return host(c->r[o->base] + (c->r[o->idx] << o->scale) + c->r[o->seg] + (u64)o->disp); }
 static inline u64 rdmem(Cpu *c, const Op *o, u64 a, u32 sz) {
     u64 v = 0;
+    a = host(a);
     c->cur = o;
     switch (sz) {
     case 1: v = *(volatile u8 *)a; break;
@@ -143,7 +148,7 @@ static inline u64 rdmem(Cpu *c, const Op *o, u64 a, u32 sz) {
 static inline void wrmem(Cpu *c, const Op *o, u64 a, u32 sz, u64 v) {
     c->cur = o;
     if (PS_UNLIKELY(c->multi)) FENCE_ST();
-    memcpy((void *)a, &v, sz);
+    memcpy((void *)host(a), &v, sz);
 }
 static inline u64 getr(const Cpu *c, u32 n, u32 sz) {
     switch (sz) {
@@ -443,20 +448,20 @@ static void f_flagop(Cpu *c, const Op *o) {
     }
     c->fl = f & (F_CF | F_PF | F_AF | F_ZF | F_SF | F_DF | F_OF);
 }
-static void push(Cpu *c, const Op *o, u64 v) { wrmem(c, o, c->r[RSP] - 8, 8, v); c->r[RSP] -= 8; }
-static u64 pop(Cpu *c, const Op *o) { u64 v = rdmem(c, o, c->r[RSP], 8); c->r[RSP] += 8; return v; }
+static void push(Cpu *c, const Op *o, u64 v) { wrmem(c, o, c->r[RSP] - WORD, WORD, v); c->r[RSP] -= WORD; }
+static u64 pop(Cpu *c, const Op *o) { u64 v = rdmem(c, o, c->r[RSP], WORD); c->r[RSP] += WORD; return v; }
 static void f_pushf(Cpu *c, const Op *o) { push(c, o, ps_flags(c)); }
 static void f_popf(Cpu *c, const Op *o) { u64 v = pop(c, o); c->fl = (u32)v & (F_CF | F_PF | F_AF | F_ZF | F_SF | F_DF | F_OF); c->cck = K_FL; }
 static void f_pushm(Cpu *c, const Op *o) {
     if (o->sz == 2) { u64 v = o->rep ? o->imm : rrm(c, o, 2); wrmem(c, o, c->r[RSP] - 2, 2, v); c->r[RSP] -= 2; }
-    else push(c, o, rrm(c, o, 8));
+    else push(c, o, rrm(c, o, WORD));
 }
 static void f_popm(Cpu *c, const Op *o) {
     u64 v = rdmem(c, o, c->r[RSP], o->sz);
     c->r[RSP] += o->sz;
     wrm(c, o, o->sz, v);
 }
-static void f_leave(Cpu *c, const Op *o) { u64 v = rdmem(c, o, c->r[RBP], 8); c->r[RSP] = c->r[RBP] + 8; c->r[RBP] = v; }
+static void f_leave(Cpu *c, const Op *o) { u64 v = rdmem(c, o, c->r[RBP], WORD); c->r[RSP] = c->r[RBP] + WORD; c->r[RBP] = v; }
 static void f_enter(Cpu *c, const Op *o) { push(c, o, c->r[RBP]); c->r[RBP] = c->r[RSP]; c->r[RSP] -= o->imm; }
 static void f_movx(Cpu *c, const Op *o) { u64 v = rrm(c, o, o->cc & 15); setr(c, o->reg, o->sz, o->cc & 16 ? (u64)sext(v, o->cc & 15) : v); }
 static void f_cmov16(Cpu *c, const Op *o) { u64 v = rrm(c, o, 2); if (cond(c, o->cc)) setr(c, o->reg, 2, v); }
@@ -480,7 +485,7 @@ static void f_string(Cpu *c, const Op *o) { /* cc: opcode & 0xFE; rep: 0, 2 (F2)
         u64 s = r[RSI] + r[o->seg], t = r[RDI], len = n * sz;
         if (d > 0 && (t <= s || t - s >= len)) {
             if (c->multi) FENCE_ST();
-            memmove((void *)t, (void *)s, len);
+            memmove((void *)host(t), (void *)host(s), len);
             if (c->multi) FENCE_LD();
             r[RSI] += len; r[RDI] += len; if (o->rep) r[RCX] = 0;
             return;
@@ -489,7 +494,7 @@ static void f_string(Cpu *c, const Op *o) { /* cc: opcode & 0xFE; rep: 0, 2 (F2)
         return;
     }
     case 0xAA:
-        if (d > 0 && sz == 1) { if (c->multi) FENCE_ST(); memset((void *)r[RDI], (int)a, n); r[RDI] += n; if (o->rep) r[RCX] = 0; return; }
+        if (d > 0 && sz == 1) { if (c->multi) FENCE_ST(); memset((void *)host(r[RDI]), (int)a, n); r[RDI] += n; if (o->rep) r[RCX] = 0; return; }
         for (; n; n--) { wrmem(c, o, r[RDI], sz, a); r[RDI] += (u64)d; if (o->rep) r[RCX]--; }
         return;
     case 0xAC:
@@ -1061,7 +1066,7 @@ static __attribute__((noinline)) void interp(Cpu *c) {
 #define SSEM(S) L(SSE_RM##S): { Xmm t; const Xmm *s = sse_src(c, o, &t, S); ((SseFn)o->fn)(&x[o->reg], s, (u32)o->imm, c); NEXT; }
 
 lookup: {
-        u64 rip = c->rip;
+        u64 rip = c->rip = host(c->rip);
         Block *b = PS_LIKELY(c->gen == atomic_load_explicit(&g_gen, memory_order_relaxed)) ? c->tab[L1HASH(rip)] : NULL;
         if (PS_UNLIKELY(!b || b->rip != rip)) b = find(c, rip);
         o = b->ops;
@@ -1095,9 +1100,9 @@ lookup: {
     L(IMUL_RM8): { u64 m = rdmem(c, o, ea(c, o), 8); IMUL8(o->reg, r[o->reg], m) NEXT; }
     L(IMUL_RI4): IMUL4(o->reg, r[o->rm], o->imm) NEXT;
     L(IMUL_RI8): IMUL8(o->reg, r[o->rm], o->imm) NEXT;
-    L(PUSH_R): wrmem(c, o, r[RSP] - 8, 8, r[o->reg]); r[RSP] -= 8; NEXT;
-    L(PUSH_I): wrmem(c, o, r[RSP] - 8, 8, o->imm); r[RSP] -= 8; NEXT;
-    L(POP_R): { u64 v = rdmem(c, o, r[RSP], 8); r[RSP] += 8; r[o->reg] = v; NEXT; }
+    L(PUSH_R): wrmem(c, o, r[RSP] - WORD, WORD, r[o->reg]); r[RSP] -= WORD; NEXT;
+    L(PUSH_I): wrmem(c, o, r[RSP] - WORD, WORD, o->imm); r[RSP] -= WORD; NEXT;
+    L(POP_R): { u64 v = rdmem(c, o, r[RSP], WORD); r[RSP] += WORD; r[o->reg] = v; NEXT; }
     L(CMOV_RR4): r[o->reg] = (u32)r[cond(c, o->cc) ? o->rm : o->reg]; NEXT;
     L(CMOV_RR8): if (cond(c, o->cc)) r[o->reg] = r[o->rm]; NEXT;
     L(CMOV_RM4): { u64 v = rdmem(c, o, ea(c, o), 4); r[o->reg] = cond(c, o->cc) ? v : (u32)r[o->reg]; NEXT; }
@@ -1106,13 +1111,13 @@ lookup: {
     L(SETCC_M): wrmem(c, o, ea(c, o), 1, cond(c, o->cc)); NEXT;
     CJ1(0) CJ1(1) CJ1(2) CJ1(3) CJ1(4) CJ1(5) CJ1(6) CJ1(7) CJ1(8) CJ1(9) CJ1(10) CJ1(11) CJ1(12) CJ1(13) CJ1(14) CJ1(15)
     L(JMP): GO(l0, tgt);
-    L(CALL): wrmem(c, o, r[RSP] - 8, 8, o->nxt); r[RSP] -= 8; GO(l0, tgt);
-    L(CALL_R): { u64 t = r[o->rm]; wrmem(c, o, r[RSP] - 8, 8, o->nxt); r[RSP] -= 8; c->rip = t; goto lookup; }
-    L(CALL_M): { u64 t = rdmem(c, o, ea(c, o), 8); wrmem(c, o, r[RSP] - 8, 8, o->nxt); r[RSP] -= 8; c->rip = t; goto lookup; }
+    L(CALL): wrmem(c, o, r[RSP] - WORD, WORD, o->nxt); r[RSP] -= WORD; GO(l0, tgt);
+    L(CALL_R): { u64 t = r[o->rm]; wrmem(c, o, r[RSP] - WORD, WORD, o->nxt); r[RSP] -= WORD; c->rip = t; goto lookup; }
+    L(CALL_M): { u64 t = rdmem(c, o, ea(c, o), WORD); wrmem(c, o, r[RSP] - WORD, WORD, o->nxt); r[RSP] -= WORD; c->rip = t; goto lookup; }
     L(JMP_R): c->rip = r[o->rm]; c->cur = o; goto lookup;
-    L(JMP_M): c->rip = rdmem(c, o, ea(c, o), 8); goto lookup;
-    L(RET): c->rip = rdmem(c, o, r[RSP], 8); r[RSP] += 8; goto lookup;
-    L(RETI): c->rip = rdmem(c, o, r[RSP], 8); r[RSP] += 8 + o->imm; goto lookup;
+    L(JMP_M): c->rip = rdmem(c, o, ea(c, o), WORD); goto lookup;
+    L(RET): c->rip = rdmem(c, o, r[RSP], WORD); r[RSP] += WORD; goto lookup;
+    L(RETI): c->rip = rdmem(c, o, r[RSP], WORD); r[RSP] += WORD + o->imm; goto lookup;
     L(JLOOP): { /* cc: 0 loopne, 1 loope, 2 loop, 3 jrcxz/jecxz */
         bool t;
         if (o->a32) {
@@ -1142,6 +1147,16 @@ lookup: {
     L(NOP): NEXT;
     L(THUNK): {
         c->cur = o;
+        if (ps_bias) {
+            u32 cleanup = 0;
+            const char *name = ps_thunk_name(o->imm);
+            if (!name) ((ApiFn)o->fn)(c);
+            u64 result = ps_api32(c, name, (ApiFn)o->fn, &cleanup);
+            r[RAX] = (u32)result;
+            c->rip = pop(c, o);
+            r[RSP] += cleanup;
+            goto lookup;
+        }
         u64 v = ((ApiFn)o->fn)(c);
         r[RAX] = v;
         c->rip = *(u64 *)r[RSP];
@@ -1176,7 +1191,7 @@ static void modrm(Dec *d, Op *o) {
         o->scale = s >> 6;
         if ((s & 7) == 5 && d->mod == 0) { o->base = RZERO; o->disp = imms(d, 4); }
         else o->base = (s & 7) | (d->rex & 1) << 3;
-    } else if (rm == 5 && d->mod == 0) { d->riprel = 1; o->base = RZERO; o->disp = imms(d, 4); }
+    } else if (rm == 5 && d->mod == 0) { d->riprel = !ps_bias; o->base = RZERO; o->disp = imms(d, 4); }
     else o->base = rm | (d->rex & 1) << 3;
     if (d->mod == 1) o->disp = imms(d, 1);
     else if (d->mod == 2) o->disp = imms(d, 4);
@@ -1386,7 +1401,7 @@ static bool decode_one(Dec *d, Op *o) {
         else if (b != 0x2E && b != 0x36 && b != 0x3E && b != 0x26) break;
     }
     if (d->p - start >= 15) { bad_op(o); return true; }
-    if ((*d->p & 0xF0) == 0x40) d->rex = *d->p++;
+    if (!ps_bias && (*d->p & 0xF0) == 0x40) d->rex = *d->p++;
     if (d->p - start >= 15) { bad_op(o); return true; }
     u8 op = *d->p++;
     u32 sz = d->rex & 8 ? 8 : d->osz ? 2 : 4, bsz = op & 1 ? sz : 1, izs = sz == 8 ? 4 : sz;
@@ -1404,6 +1419,7 @@ static bool decode_one(Dec *d, Op *o) {
     }
     u8 lowr = (op & 7) | (d->rex & 1) << 3;
     switch (op) {
+    case 0x40 ... 0x4f: o->reg = lowr; o->id = ((op & 8) ? OP_DEC1 : OP_INC1) + lg2(sz); return false;
     case 0x50 ... 0x57: if (d->osz) { o->sz = 2; o->rm = lowr; fn(o, f_pushm); } else { o->reg = lowr; o->id = OP_PUSH_R; } return false;
     case 0x58 ... 0x5F: if (d->osz) { o->sz = 2; o->rm = lowr; fn(o, f_popm); } else { o->reg = lowr; o->id = OP_POP_R; } return false;
     case 0x63: modrm(d, o); if (sz == 8) o->id = o->mem ? OP_SX48_M : OP_SX48_R; else if (sz == 2) o->id = o->mem ? OP_MOV_RM2 : OP_MOV_RR2; else o->id = o->mem ? OP_MOV_RM4 : OP_MOV_RR4; return false;
@@ -1428,7 +1444,7 @@ static bool decode_one(Dec *d, Op *o) {
     case 0x88: case 0x89: modrm(d, o); if (bsz == 1) bregs(d, o); if (!o->mem) { swap(o); o->id = (u16)(OP_MOV_RR1 + lg2(bsz)); } else o->id = (u16)(OP_MOV_MR1 + lg2(bsz)); return false;
     case 0x8A: case 0x8B: modrm(d, o); if (bsz == 1) bregs(d, o); o->id = (u16)((o->mem ? OP_MOV_RM1 : OP_MOV_RR1) + lg2(bsz)); return false;
     case 0x8D: modrm(d, o); if (!o->mem) break; o->seg = RZERO; o->id = sz == 2 ? OP_LEA2 : sz == 4 || d->a32 ? OP_LEA4 : OP_LEA8; if (d->a32) { d->a32 = 0; } return false;
-    case 0x8F: modrm(d, o); o->sz = d->osz ? 2 : 8; fn(o, f_popm); return false;
+    case 0x8F: modrm(d, o); o->sz = d->osz ? 2 : WORD; fn(o, f_popm); return false;
     case 0x90: if (!(d->rex & 1)) { o->id = OP_NOP; return false; } /* fall through */
     case 0x91 ... 0x97: o->reg = RAX; o->rm = lowr; o->sz = sz; fn(o, f_xchg); return false;
     case 0x98: o->sz = sz; fn(o, f_cbw); return false;
@@ -1439,7 +1455,7 @@ static bool decode_one(Dec *d, Op *o) {
     case 0x9E: o->cc = 6; fn(o, f_flagop); return false;
     case 0x9F: o->cc = 5; fn(o, f_flagop); return false;
     case 0xA0: case 0xA1: case 0xA2: case 0xA3:
-        o->mem = 1; o->base = RZERO; o->seg = d->seg; o->reg = RAX; o->disp = d->a32 ? (i64)(u32)imms(d, 4) : imms(d, 8); d->a32 = 0;
+        o->mem = 1; o->base = RZERO; o->seg = d->seg; o->reg = RAX; o->disp = ps_bias || d->a32 ? (i64)(u32)imms(d, 4) : imms(d, 8); d->a32 = 0;
         o->id = (u16)((op & 2 ? OP_MOV_MR1 : OP_MOV_RM1) + lg2(bsz)); return false;
     case 0xA4: case 0xA5: case 0xA6: case 0xA7: case 0xAA: case 0xAB: case 0xAC: case 0xAD: case 0xAE: case 0xAF:
         if (d->a32) break;
@@ -1472,7 +1488,7 @@ static bool decode_one(Dec *d, Op *o) {
     case 0xCD: trap(o, (u8)imms(d, 1) == 0x29 ? 0xC0000409 : 0xC0000005); return true;
     case 0xD7: o->seg = d->seg; fn(o, f_xlat); return false;
     case 0xD8 ... 0xDF: modrm(d, o); o->cc = op & 7; o->reg &= 7; if (!o->mem) o->rm &= 7; o->imm = d->m; fn(o, f_x87); return false;
-    case 0xE0: case 0xE1: case 0xE2: case 0xE3: { i64 rel = imms(d, 1); o->tgt = (u64)d->p + (u64)rel; o->nxt = (u64)d->p; o->cc = op & 3; o->a32 = d->a32; d->a32 = 0; o->id = OP_JLOOP; return true; }
+    case 0xE0: case 0xE1: case 0xE2: case 0xE3: { i64 rel = imms(d, 1); o->tgt = (u64)d->p + (u64)rel; o->nxt = (u64)d->p; o->cc = op & 3; o->a32 = ps_bias || d->a32; d->a32 = 0; o->id = OP_JLOOP; return true; }
     case 0xE8: { i64 rel = imms(d, 4); o->tgt = (u64)d->p + (u64)rel; o->nxt = (u64)d->p; o->id = OP_CALL; return true; }
     case 0xE9: case 0xEB: { i64 rel = imms(d, op == 0xEB ? 1 : 4); o->tgt = (u64)d->p + (u64)rel; o->id = OP_JMP; return true; }
     case 0xF4: trap(o, 0xC0000096); return true;
@@ -1500,7 +1516,7 @@ static bool decode_one(Dec *d, Op *o) {
         o->nxt = (u64)d->p;
         if (o->cc == 2) { o->id = o->mem ? OP_CALL_M : OP_CALL_R; return true; }
         if (o->cc == 4) { o->id = o->mem ? OP_JMP_M : OP_JMP_R; return true; }
-        if (o->cc == 6) { if (o->mem || d->osz) { o->sz = d->osz ? 2 : 8; fn(o, f_pushm); } else { o->reg = o->rm; o->id = OP_PUSH_R; } return false; }
+        if (o->cc == 6) { if (o->mem || d->osz) { o->sz = d->osz ? 2 : WORD; fn(o, f_pushm); } else { o->reg = o->rm; o->id = OP_PUSH_R; } return false; }
         break;
     }
     bad_op(o);
@@ -1620,7 +1636,7 @@ static Block *find(Cpu *c, u64 rip) {
             if (n == 120) { o->tgt = (u64)p; o->id = OP_JMP; o->h = g_labels[OP_JMP]; o++; break; }
             c->cur = o;
             bool end = decode_one(&d, o);
-            if (d.p - p > 15) { bad_op(o); end = true; }
+            if ((ps_bias && d.a32) || d.p - p > 15) { bad_op(o); end = true; }
             if (d.riprel) o->disp += (i64)d.p;
             if (d.a32 && o->mem) {
                 Op e = *o;
@@ -1754,10 +1770,66 @@ __attribute__((constructor)) static void low_addresses(void) {
 }
 #endif
 #define PAGE 65536ull
+/* Never map over host memory or request a smaller Mach-O PAGEZERO. Reserve
+ * once and commit on demand. The top MiB is reserved for API addresses. */
+static pthread_mutex_t arena_lock = PTHREAD_MUTEX_INITIALIZER;
+static u32 arena_next = 0x10000000;
+static bool arena_init(void) {
+    const u64 span = 1ull << 32;
+    u64 a = (u64)mmap(NULL, span * 2, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (a == (u64)MAP_FAILED) return false;
+    ps_bias = (a + span - 1) & ~(span - 1);
+    if (a < ps_bias) munmap((void *)a, ps_bias - a);
+    munmap((void *)(ps_bias + span), a + span - ps_bias);
+    return true;
+}
+static void *arena_map(u64 hint, u64 n) {
+    pthread_mutex_lock(&arena_lock);
+    u64 v = hint >= PAGE && hint + n <= 0x10000000 ? hint : arena_next;
+    void *p = NULL;
+    if (v + n <= 0xfff00000 && !mprotect((void *)host(v), n, PROT_READ | PROT_WRITE)) {
+        p = (void *)host(v);
+        if (v == arena_next) arena_next = (u32)((v + n + PAGE - 1) & ~(PAGE - 1));
+    }
+    pthread_mutex_unlock(&arena_lock);
+    return p;
+}
+typedef struct Chunk32 { struct Chunk32 *next; size_t size; } Chunk32;
+static Chunk32 *free32;
+static pthread_mutex_t heap32_lock = PTHREAD_MUTEX_INITIALIZER;
+void *ps_alloc32(u64 n) {
+    if (n > 0x7fffffff) return NULL;
+    size_t len = (n + 31) & ~15ull;
+    if (len < 32) len = 32;
+    pthread_mutex_lock(&heap32_lock);
+    Chunk32 **f = &free32;
+    while (*f && (*f)->size < len) f = &(*f)->next;
+    if (!*f) {
+        size_t size = (len + PAGE - 1) & ~(PAGE - 1);
+        *f = arena_map(0, size);
+        if (!*f) { pthread_mutex_unlock(&heap32_lock); return NULL; }
+        (*f)->size = size;
+    }
+    Chunk32 *h = *f;
+    if (h->size >= len + 32) {
+        Chunk32 *tail = (void *)((u8 *)h + len);
+        tail->size = h->size - len; tail->next = h->next; *f = tail; h->size = len;
+    } else *f = h->next;
+    pthread_mutex_unlock(&heap32_lock);
+    return memset(h + 1, 0, h->size - sizeof *h);
+}
+void ps_free32(void *p) {
+    if (!p) return;
+    Chunk32 *h = (Chunk32 *)p - 1;
+    pthread_mutex_lock(&heap32_lock);
+    h->next = free32; free32 = h;
+    pthread_mutex_unlock(&heap32_lock);
+}
 static void *map_guest(u64 hint, u64 size) { /* 64 KB aligned, as Windows allocates */
     u64 hpg = (u64)sysconf(_SC_PAGESIZE);
     if (!hpg) hpg = 4096;
     size = (size + hpg - 1) & ~(hpg - 1);
+    if (ps_bias) return arena_map(hint, size);
     void *p = mmap((void *)hint, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (p == MAP_FAILED) return NULL;
     if (((u64)p & (PAGE - 1)) == 0) return p;
@@ -1818,7 +1890,7 @@ Cpu *ps_cpu_new(u64 stack_size) {
     c->gen = 0;
     c->mxcsr = 0x1f80;
     c->fcw = 0x37f;
-    c->r[RSP] = c->stack_hi - 0x100;
+    c->r[RSP] = guest(c->stack_hi - 0x100);
     memset(c->teb, 0, 0x2000);
     u64 *t = (u64 *)(void *)c->teb;
     t[0] = ~0ull;                    /* no exception list */
@@ -1830,6 +1902,13 @@ Cpu *ps_cpu_new(u64 stack_size) {
     t[12] = (u64)g_peb;              /* 0x60 */
     memcpy(c->teb + 0x1478, &c->stack_map, 8);
     c->r[RGS] = (u64)t;
+    if (ps_bias) {
+        u32 *fs = ps_alloc32(8192);
+        if (!fs) ps_fatal(1, "out of memory for TEB32");
+        fs[0] = 0xffffffff; fs[1] = (u32)c->stack_hi; fs[2] = (u32)c->stack_lo;
+        fs[6] = (u32)(u64)fs; fs[8] = (u32)getpid(); fs[11] = fs[6] + 0x1000; fs[12] = (u32)(u64)g_peb;
+        c->r[RFS] = fs[6];
+    }
     pthread_mutex_lock(&g_cpus_mu);
     c->next_cpu = g_cpus;
     if (g_cpus) g_cpus->prev_cpu = c;
@@ -1852,9 +1931,10 @@ void ps_cpu_free(Cpu *c) {
         free(ext);
         u64 *tls_vec = NULL;
         memcpy(&tls_vec, c->teb + 0x58, 8);
-        if (tls_vec) { for (int i = 0; i < 512; i++) free((void *)tls_vec[i]); free(tls_vec); }
+        if (tls_vec) { for (int i = 0; i < 512; i++) (ps_bias ? ps_free32 : free)((void *)tls_vec[i]); free(tls_vec); }
     }
-    munmap((void *)c->stack_map, c->stack_len);
+    if (ps_bias) { ps_free32((void *)host(c->r[RFS])); mprotect((void *)c->stack_map, c->stack_len, PROT_NONE); }
+    else munmap((void *)c->stack_map, c->stack_len);
     free(c->tab);
     free(c->altstack);
     free(c->teb);
@@ -1895,12 +1975,19 @@ u64 ps_call(Cpu *c, u64 fn, int n, const u64 *args) {
     c->link = &link;
     u64 sp = ((keep - 128) & ~15ull) - 8ull * (u64)((n > 4 ? n + 1 : 4) & ~1) - 16;
     sp &= ~15ull;
+    if (ps_bias) {
+        u32 *stack = (void *)host(sp);
+        for (int i = 0; i < n; i++) stack[i] = (u32)args[i];
+        stack[-1] = (u32)PS_THUNK_BASE;
+        sp -= 4;
+    } else {
     for (int i = 0; i < n; i++) {
         if (i < 4) c->r[regs[i]] = args[i];
         else ((u64 *)sp)[i] = args[i];
     }
     sp -= 8;
     *(u64 *)sp = PS_THUNK_BASE;
+    }
     c->r[RSP] = sp;
     c->rip = fn;
     run(c);
@@ -2148,6 +2235,11 @@ static void on_fault(Cpu *c) {
     u8 ctx[CTX_SIZE] __attribute__((aligned(16)));
     u64 rec[19] = {0};
     const Op *o = c->cur;
+    if (ps_bias) {
+        if (o) c->rip = o->id == OP_THUNK ? pop(c,o) : o->rip;
+        u32 args[] = {c->fwrite, (u32)c->faddr};
+        ps_except32(c, c->fcode, 0, c->fcode == 0xc0000005 ? 2 : 0, args);
+    }
     if (o && o->id == OP_THUNK) { c->rip = *(u64 *)c->r[RSP]; c->r[RSP] += 8; } /* bad pointer given to an API: reported at the call */
     else if (o) c->rip = o->rip;
     if (c->fcode == 0xC0000005 && c->faddr >= c->stack_map && c->faddr < c->stack_lo) {
@@ -2299,6 +2391,34 @@ static int veh_snapshot(u64 *out, int cap) {
     pthread_mutex_unlock(&g_veh_mu);
     return n;
 }
+_Noreturn void ps_except32(Cpu *c, u32 code, u32 flags, u32 n, const u32 *args) {
+    u32 *ctx = ps_alloc32(716 + 88);
+    if (!ctx) ps_fatal(1, "out of memory for exception");
+    u32 *rec = ctx + 179, *ep = rec + 20;
+    ep[0] = (u32)(u64)rec; ep[1] = (u32)(u64)ctx;
+    rec[0] = code; rec[1] = flags; rec[3] = (u32)c->rip; rec[4] = n > 15 ? 15 : n;
+    if (args) memcpy(rec + 5, args, 4 * rec[4]);
+    static const int regs[] = {RDI, RSI, RBX, RDX, RCX, RAX, RBP};
+    ctx[0] = 0x10003;
+    for (int i=0;i<7;i++) ctx[39+i] = (u32)c->r[regs[i]];
+    ctx[46] = rec[3]; ctx[48] = ps_flags(c); ctx[49] = (u32)c->r[RSP];
+    u64 snap[VEH_MAX]; int count = veh_snapshot(snap, VEH_MAX);
+    for (int i=0;i<count;i++) if ((i32)PS_CALL(c,snap[i],(u64)ep) == -1) goto resume;
+    u32 chain = *(u32 *)host(c->r[RFS]);
+    while (host(chain) >= c->stack_map && host(chain) <= c->stack_hi-8) {
+        u32 *node = (void *)host(chain);
+        if (!(i32)PS_CALL(c,node[1],(u64)rec,chain,(u64)ctx,0)) goto resume;
+        if (node[0] <= chain) break;
+        chain = node[0];
+    }
+    if (!ps_unhandled_filter || (i32)PS_CALL(c,ps_unhandled_filter,(u64)ep) != -1)
+        ps_fatal(code, "unhandled x86 exception 0x%08x at 0x%08x (address 0x%08x)", code, rec[3], rec[6]);
+resume:
+    for (int i=0;i<7;i++) c->r[regs[i]] = ctx[39+i];
+    c->rip = ctx[46]; set_fl(c,ctx[48]); c->r[RSP] = ctx[49];
+    ps_free32(ctx);
+    _longjmp(c->frame->jb, 1);
+}
 /* DISPATCHER_CONTEXT, by index: pc, base, entry, frame, target, context, handler, data, history, scope */
 static u64 call_handler(Cpu *c, u64 h, u8 *rec, u64 frame, u8 *ctx, u64 *dc, const u8 *walk) { c->walk = walk; return (u32)PS_CALL(c, h, (u64)rec, frame, (u64)ctx, (u64)dc); }
 /* Moves a walk from the start of a callback to the code that caused it. */
@@ -2436,7 +2556,7 @@ static void module_link(Module *m) { /* programs expect the executable first */
     Module **p = &ps_modules;
     while (*p) p = &(*p)->next;
     *p = m;
-    if (g_peb) ldr_add(m);
+    if (g_peb && !ps_bias) ldr_add(m);
 }
 static Module *load_builtin(const char *key) {
     Module *m = calloc(1, sizeof *m);
@@ -2449,10 +2569,10 @@ static Module *load_builtin(const char *key) {
     if (!m->base) { free(m); return NULL; }
     memcpy(m->base, "MZ", 2);        /* enough of a header for programs that look */
     m->base[0x3C] = 0x80;
-    u16 mach = (ps_exe && ps_exe->machine == 0xAA64) ? 0xAA64 : 0x8664;
+    u16 mach = ps_exe ? ps_exe->machine : 0x8664;
     memcpy(m->base + 0x80, "PE\0\0", 4);
     memcpy(m->base + 0x84, &mach, 2);
-    m->base[0x98] = 0x0b; m->base[0x99] = 0x02;
+    m->base[0x98] = 0x0b; m->base[0x99] = ps_bias ? 1 : 2;
     module_link(m);
     return m;
 }
@@ -2514,12 +2634,13 @@ static bool bind_imports(Module *m, u32 dir, char *err, size_t errn) {
         Module *t = ps_load_name(dn, err, errn);
         if (!t) return false;
         if (!names) names = iat;
-        for (u32 i = 0; in_image(m, names + 8ull * i, 8) && in_image(m, iat + 8ull * i, 8); i++) {
-            u64 v = rd64(m->base + names + 8 * i), to;
+        for (u64 i = 0; in_image(m, names + i, WORD) && in_image(m, iat + i, WORD); i += WORD) {
+            u64 v = 0, to;
+            memcpy(&v, m->base + names + i, WORD);
             char ord[24];
             const char *n;
             if (!v) break;
-            if (v >> 63) {
+            if (v >> (WORD * 8 - 1)) {
                 u32 k = (u32)v & 0xffff;
                 snprintf(ord, sizeof ord, "#%u", k);
                 n = t->builtin ? ordinal_name(t->name, k) : NULL;
@@ -2534,7 +2655,7 @@ static bool bind_imports(Module *m, u32 dir, char *err, size_t errn) {
                 if (!t->builtin) { snprintf(err, errn, "%s needs %s from %s, which does not have it", m->name, n, t->name); return false; }
                 to = missing_thunk(t->name, n);
             }
-            memcpy(m->base + iat + 8 * i, &to, 8);
+            memcpy(m->base + iat + i, &to, WORD);
         }
     }
     return true;
@@ -2583,13 +2704,16 @@ Module *ps_load(const char *path, bool exe, char *err, size_t errn) {
     const u8 *co = f + pe + 4, *op = co + 20;
     u16 machine = rd16(co), nsec = rd16(co + 2), opsz = rd16(co + 16);
     const u8 *sec = op + opsz;
-    if (rd16(op) != 0x20b) BAD("%s is a 32-bit program, which the native engine does not run", path);
+    bool pe32 = machine == 0x14c;
+    u32 dirs = pe32 ? 96 : 112;
+    if (rd16(op) != (pe32 ? 0x10b : 0x20b)) BAD("%s has invalid optional header", path);
+    if (exe && pe32 && !arena_init()) BAD("cannot reserve 32-bit address space");
 #if defined(__aarch64__)
-    if (machine != 0x8664 && machine != 0xAA64) BAD("%s is for an unknown processor (0x%04x)", path, machine);
+    if (!pe32 && machine != 0x8664 && machine != 0xAA64) BAD("%s is for an unknown processor (0x%04x)", path, machine);
 #else
-    if (machine != 0x8664) BAD("%s is for another processor (0x%04x)", path, machine);
+    if (!pe32 && machine != 0x8664) BAD("%s is for another processor (0x%04x)", path, machine);
 #endif
-    if (opsz < 112 || (u64)(sec - f) + nsec * 40ull > flen || nsec > 96) BAD("%s has damaged headers", path);
+    if (opsz < dirs || (u64)(sec - f) + nsec * 40ull > flen || nsec > 96) BAD("%s has damaged headers", path);
     if (!exe && ps_exe && ps_exe->machine != machine) BAD("%s is for another processor than %s", path, ps_exe->name);
     m = calloc(1, sizeof *m);
     if (!m) BAD("out of memory");
@@ -2598,16 +2722,16 @@ Module *ps_load(const char *path, bool exe, char *err, size_t errn) {
     m->machine = machine;
     m->path = strdup(path);
     dll_name(m->name, path, sizeof m->name);
-    m->pref = rd64(op + 24);
+    m->pref = pe32 ? rd32(op + 28) : rd64(op + 24);
     m->size = ((u64)rd32(op + 56) + 0x3fff) & ~0x3fffull;
     m->subsystem = rd16(op + 68);
-    m->stack_reserve = rd64(op + 72);
-    u32 hdr = rd32(op + 60), ndir = rd32(op + 108);
+    m->stack_reserve = pe32 ? rd32(op + 72) : rd64(op + 72);
+    u32 hdr = rd32(op + 60), ndir = rd32(op + dirs - 4);
     if (m->size < 0x1000 || m->size > 1ull << 31 || hdr > flen || hdr > m->size) BAD("%s has damaged headers", path);
     if (ndir > 16) ndir = 16;
-    if (112 + ndir * 8 > opsz) BAD("%s has damaged headers", path);
-#define DIR(i, k) ((i) < ndir ? rd32(op + 112 + 8 * (i) + 4 * (k)) : 0)
-    m->base = map_guest(m->pref, m->size);
+    if (dirs + ndir * 8 > opsz) BAD("%s has damaged headers", path);
+#define DIR(i, k) ((i) < ndir ? rd32(op + dirs + 8 * (i) + 4 * (k)) : 0)
+    m->base = map_guest(pe32 && !exe ? 0 : m->pref, m->size);
     if (!m->base) BAD("cannot find %llu MB of memory for %s", (unsigned long long)(m->size >> 20), path);
     memcpy(m->base, f, hdr);
     for (u32 i = 0; i < nsec; i++) {
@@ -2620,18 +2744,18 @@ Module *ps_load(const char *path, bool exe, char *err, size_t errn) {
     }
     u32 entry = rd32(op + 16);
     if (entry) { if (!in_image(m, entry, 1)) BAD("%s has damaged headers", path); m->entry = (u64)m->base + entry; }
-    if ((u64)m->base != m->pref) {
+    if (guest((u64)m->base) != m->pref) {
         u32 n = DIR(5, 1);
         if (!n || (rd16(co + 18) & 1)) BAD("%s must be loaded at address 0x%llx, which is not free", path, (unsigned long long)m->pref);
         if (!relocate(m, DIR(5, 0), n, (u64)m->base - m->pref)) BAD("%s has damaged relocations", path);
         u64 b = (u64)m->base;
-        memcpy(m->base + pe + 24 + 24, &b, 8);
+        memcpy(m->base + pe + 24 + (pe32 ? 28 : 24), &b, WORD);
     }
     m->exp_rva = DIR(0, 0); m->exp_size = DIR(0, 1);
     m->rsrc_rva = DIR(2, 0); m->rsrc_size = DIR(2, 1);
     if (!in_image(m, m->rsrc_rva, m->rsrc_size)) m->rsrc_rva = m->rsrc_size = 0;
     if (machine == 0x8664 && in_image(m, DIR(3, 0), DIR(3, 1))) { m->pdata_rva = DIR(3, 0); m->pdata_n = DIR(3, 1) / 12; }
-    if (DIR(9, 1) && in_image(m, DIR(9, 0), 40)) m->tls_dir = (u64)m->base + DIR(9, 0);
+    if (DIR(9, 1) && in_image(m, DIR(9, 0), pe32 ? 24 : 40)) m->tls_dir = (u64)m->base + DIR(9, 0);
 #if defined(__aarch64__)
     if (machine == 0xAA64) native_stubs();
 #endif
@@ -2644,7 +2768,7 @@ Module *ps_load(const char *path, bool exe, char *err, size_t errn) {
     if (m->tls_dir) {
         static u32 next;
         m->tls_index = next++;
-        u64 at = rd64((u8 *)m->tls_dir + 16);
+        u64 at = pe32 ? ptr32(rd32((u8 *)m->tls_dir + 8)) : rd64((u8 *)m->tls_dir + 16);
         if (!in_image(m, at - (u64)m->base, 4) || m->tls_index >= 512) { snprintf(err, errn, "%s has a damaged thread-local table", path); goto unlink; }
         memcpy((void *)at, &m->tls_index, 4);
         pthread_mutex_lock(&g_cpus_mu);
@@ -2695,6 +2819,18 @@ void ps_tls_thread(Cpu *c) {
         if (!m->tls_dir || __atomic_load_n(&t[m->tls_index], __ATOMIC_ACQUIRE)) continue;
         const u8 *d = (const u8 *)m->tls_dir;
         u64 lo = rd64(d), hi = rd64(d + 8), zero = rd32(d + 32);
+        if (ps_bias) {
+            lo = rd32(d); hi = rd32(d + 4); zero = rd32(d + 16);
+            if (hi < lo || (hi != lo && !in_image(m, host(lo) - (u64)m->base, hi - lo))) ps_fatal(1, "invalid PE32 TLS");
+            u8 *buf = ps_alloc32(hi - lo + zero + 64);
+            if (!buf) ps_fatal(1, "out of memory for TLS32");
+            memcpy(buf, (void *)host(lo), hi - lo);
+            u64 exp = 0;
+            if (__atomic_compare_exchange_n(&t[m->tls_index], &exp, (u64)buf, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+                ((u32 *)host(c->r[RFS]+0x1000))[m->tls_index] = (u32)(u64)buf;
+            else ps_free32(buf);
+            continue;
+        }
         u8 *b = NULL;
         if (hi < lo || posix_memalign((void **)&b, 64, hi - lo + zero + 64)) ps_fatal(1, "out of memory for thread-local data");
         memcpy(b, (void *)lo, hi - lo);
@@ -2709,11 +2845,16 @@ void ps_tls_free(Cpu *c) {
     if (!t) return;
     u64 zero = 0;
     memcpy(c->teb + 0x58, &zero, 8);
-    for (int i = 0; i < 512; i++) free((void *)t[i]);
+    for (int i = 0; i < 512; i++) (ps_bias ? ps_free32 : free)((void *)t[i]);
     free(t);
 }
 static void tls_callbacks(Cpu *c, Module *m, u32 reason) {
     if (!m->tls_dir) return;
+    if (ps_bias) {
+        u32 *p = (void *)ptr32(rd32((u8 *)m->tls_dir + 12));
+        for (; p && in_image(m, (u64)p - (u64)m->base, 4) && *p; p++) PS_CALL(c, *p, (u64)m->base, reason, 0);
+        return;
+    }
     u64 at = rd64((u8 *)m->tls_dir + 24);
     if (!at) return;
     for (u64 *p = (u64 *)at; *p; p++) PS_CALL(c, *p, (u64)m->base, reason, 0);
@@ -2813,7 +2954,14 @@ void ps_native_enter(Cpu *c) {
 
 /* Starts the loaded program on the calling thread; ends through ps_exit. */
 void ps_run_exe(Cpu *c) {
-    peb_init();
+    if (ps_bias) {
+        u32 *peb = ps_alloc32(0x1000);
+        if (!peb) ps_fatal(1, "out of memory for PEB32");
+        g_peb = (u8 *)peb;
+        peb[2] = (u32)(u64)ps_exe->base; peb[6] = 0x10000; peb[0x64/4] = (u32)sysconf(_SC_NPROCESSORS_ONLN);
+        peb[0xa4/4] = 10;
+        ((u32 *)host(c->r[RFS]))[12] = (u32)(u64)peb;
+    } else peb_init();
     memcpy(c->teb + 0x60, &g_peb, 8);
     ps_native_enter(c);
     ps_signals();

@@ -3,8 +3,8 @@
 use serde_json::{json, Value};
 use std::os::unix::fs::PermissionsExt;
 
-const FOLDERS: [&str; 9] = [
-    "windows/system32", "Program Files", "ProgramData", "users/user/Temp", "users/user/Desktop",
+const FOLDERS: [&str; 10] = [
+    "windows/system32", "windows/syswow64", "Program Files", "ProgramData", "users/user/Temp", "users/user/Desktop",
     "users/user/Documents", "users/user/Downloads", "users/user/AppData/Roaming", "users/user/AppData/Local",
 ];
 

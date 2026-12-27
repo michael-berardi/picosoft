@@ -573,7 +573,7 @@ bool ps_dll_path(const char *name, char *out, size_t n) {
 }
 bool ps_system_dll(const char *name) {
     static const char *const k[] = {"kernel32", "kernelbase", "ntdll", "msvcrt", "ucrtbase", "user32", "gdi32", "advapi32", "shell32", "shlwapi", "ole32", "oleaut32", "comdlg32", "comctl32", "dwmapi", "version",
-        "ws2_32", "wsock32", "bcrypt", "bcryptprimitives", "winhttp", "uxtheme", "userenv", "psapi", "winmm", "secur32", "imm32", "shcore", "rpcrt4", "mswsock", "wer", "iphlpapi", "dbghelp", "crypt32", "ucrtbased", NULL};
+        "ws2_32", "wsock32", "bcrypt", "bcryptprimitives", "winhttp", "uxtheme", "userenv", "psapi", "winmm", "secur32", "imm32", "shcore", "rpcrt4", "mswsock", "wer", "iphlpapi", "dbghelp", "crypt32", "wintrust", "ucrtbased", NULL};
     char b[64];
     snprintf(b, sizeof b, "%s", name);
     char *dot = strrchr(b, '.');
@@ -6009,6 +6009,17 @@ API(CertFindCertificateInStore) {
             bool issuer = (find_type & 0xFFFF) == 4;
             CryptBlob *nb = issuer ? &cc->info_data.issuer : &cc->info_data.subject;
             hit = b->cb == nb->cb && b->pb && nb->pb && !memcmp((const u8 *)b->pb, (const u8 *)nb->pb, b->cb);
+        } else if (compare == 11 && find_para) { /* CERT_FIND_SUBJECT_CERT */
+            WinCertInfo *ci = (WinCertInfo *)find_para;
+            if (ci->issuer.cb == cc->info_data.issuer.cb && ci->issuer.pb && cc->info_data.issuer.pb &&
+                !memcmp((const u8 *)ci->issuer.pb, (const u8 *)cc->info_data.issuer.pb, ci->issuer.cb) &&
+                ci->serial.pb && cc->info_data.serial.pb) {
+                size_t an = ci->serial.cb, bn = cc->info_data.serial.cb;
+                const u8 *ap = (const u8 *)ci->serial.pb, *bp = (const u8 *)cc->info_data.serial.pb;
+                while (an > 1 && ap[an - 1] == 0) an--;
+                while (bn > 1 && bp[bn - 1] == 0) bn--;
+                hit = an == bn && !memcmp(ap, bp, an);
+            }
         } else if (compare == 13 && find_para) { /* EXISTING */
             WinCertContext *ex = (WinCertContext *)find_para;
             hit = !memcmp(cc->sha1, ex->sha1, 20);
@@ -6225,10 +6236,13 @@ API(CryptDecodeObjectEx) {
     }
     return 1;
 }
+typedef struct WinCryptMsg WinCryptMsg;
+static bool wintrust_query_pkcs7_file(const u8 *data, size_t len, u32 expected_content, u32 *out_content_type, WinCertStore **out_store, WinCryptMsg **out_msg);
 API(CryptQueryObject) {
     u32 obj_type = U(0);
     const void *obj = P(void, 1);
-    u32 enc_type = 1, content_type = 1, fmt_type = 1;
+    u32 expected_content = U(2);
+    u32 enc_type = 0x10001u, content_type = 1, fmt_type = 1;
     if (!obj) return fail(c, E_PARAM);
     u8 *data = NULL; size_t len = 0;
     if (obj_type == 2) { /* CERT_QUERY_OBJECT_BLOB */
@@ -6242,11 +6256,22 @@ API(CryptQueryObject) {
         FILE *f = hp ? fopen(hp, "rb") : NULL;
         if (!f) return fail(c, E_NOFILE);
         fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
-        if (sz <= 0 || sz > (16 << 20)) { fclose(f); return fail(c, E_PARAM); }
+        if (sz <= 0 || sz > (256 << 20)) { fclose(f); return fail(c, E_PARAM); }
         data = need(malloc((size_t)sz));
         len = fread(data, 1, (size_t)sz, f);
         fclose(f);
     } else return fail(c, E_PARAM);
+    if (expected_content & 0x500u) {
+        u32 p7_ctype = 0; WinCertStore *p7_st = NULL; WinCryptMsg *p7_msg = NULL;
+        if (wintrust_query_pkcs7_file(data, len, expected_content, &p7_ctype, A(8) ? &p7_st : NULL, A(9) ? &p7_msg : NULL)) {
+            free(data);
+            PUT(u32, 5, enc_type); PUT(u32, 6, p7_ctype); PUT(u32, 7, fmt_type);
+            if (A(8)) *P(u64, 8) = (u64)p7_st;
+            if (A(9)) *P(u64, 9) = (u64)p7_msg;
+            if (A(10)) *P(u64, 10) = 0;
+            return 1;
+        }
+    }
     WinCertContext *ctx = cert_ctx_new(data, len, NULL);
     free(data);
     if (!ctx) return fail(c, 0x80092009u);
@@ -6297,6 +6322,8 @@ AW(CryptStringToBinary) {
     free(buf);
     return 1;
 }
+
+#include "picosoft_wintrust.inc"
 
 /* ==== secur32.dll: SSPI / Schannel & user identity ==== */
 AW(GetUserNameEx) {

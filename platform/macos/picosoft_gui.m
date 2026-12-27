@@ -680,3 +680,46 @@ int ps_tls_step(PsTLS *t, int op, u8 *data, size_t *n) {
 }
 void ps_tls_close(PsTLS *t) { if (t->ssl) CFRelease(t->ssl); }
 #pragma clang diagnostic pop
+
+bool ps_host_verify_sig(const u8 *cert_der, size_t cert_len, int hash_len,
+                        const u8 *data, size_t data_len,
+                        const u8 *sig, size_t sig_len) {
+    if (!cert_der || !cert_len || !data || !sig || !sig_len) return false;
+    CFDataRef cd = CFDataCreate(NULL, cert_der, (CFIndex)cert_len);
+    SecCertificateRef cert = cd ? SecCertificateCreateWithData(NULL, cd) : NULL;
+    if (cd) CFRelease(cd);
+    if (!cert) return false;
+    SecKeyRef key = SecCertificateCopyKey(cert);
+    CFRelease(cert);
+    if (!key) return false;
+    CFDictionaryRef attrs = SecKeyCopyAttributes(key);
+    CFStringRef ktype = attrs ? (CFStringRef)CFDictionaryGetValue(attrs, kSecAttrKeyType) : NULL;
+    bool is_ec = ktype && CFEqual(ktype, kSecAttrKeyTypeECSECPrimeRandom);
+    bool is_rsa = ktype && CFEqual(ktype, kSecAttrKeyTypeRSA);
+    if (attrs) CFRelease(attrs);
+    SecKeyAlgorithm alg = NULL;
+    if (is_rsa) {
+        if (hash_len == 20) alg = kSecKeyAlgorithmRSASignatureMessagePKCS1v15SHA1;
+        else if (hash_len == 32) alg = kSecKeyAlgorithmRSASignatureMessagePKCS1v15SHA256;
+        else if (hash_len == 48) alg = kSecKeyAlgorithmRSASignatureMessagePKCS1v15SHA384;
+        else if (hash_len == 64) alg = kSecKeyAlgorithmRSASignatureMessagePKCS1v15SHA512;
+    } else if (is_ec) {
+        if (hash_len == 20) alg = kSecKeyAlgorithmECDSASignatureMessageX962SHA1;
+        else if (hash_len == 32) alg = kSecKeyAlgorithmECDSASignatureMessageX962SHA256;
+        else if (hash_len == 48) alg = kSecKeyAlgorithmECDSASignatureMessageX962SHA384;
+        else if (hash_len == 64) alg = kSecKeyAlgorithmECDSASignatureMessageX962SHA512;
+    }
+    if (!alg || !SecKeyIsAlgorithmSupported(key, kSecKeyOperationTypeVerify, alg)) {
+        CFRelease(key);
+        return false;
+    }
+    CFDataRef dd = CFDataCreate(NULL, data, (CFIndex)data_len);
+    CFDataRef sd = CFDataCreate(NULL, sig, (CFIndex)sig_len);
+    CFErrorRef err = NULL;
+    bool ok = dd && sd && SecKeyVerifySignature(key, alg, dd, sd, &err);
+    if (err) CFRelease(err);
+    if (dd) CFRelease(dd);
+    if (sd) CFRelease(sd);
+    CFRelease(key);
+    return ok;
+}

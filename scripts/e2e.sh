@@ -164,4 +164,79 @@ echo "ok   timeout.exe (nothing runs on after --timeout)"
 [ "$("$PS" reg query 'HKCU\Software\E2E' name)" = "REG_SZ  value" ]
 "$PS" bottle create second >/dev/null && "$PS" bottle delete second >/dev/null
 echo "ok   bottles and registry"
+mkdir "$T/wt"
+"$CC" -O2 -Wall -Wextra "$W/wintrust.c" -o "$T/wintrust.exe" -lwintrust -lcrypt32 -ladvapi32
+cp "$T/w/loop.exe" "$T/wt/wt_unsigned.exe"
+(
+  cd "$T/wt"
+  openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=TestCodeRoot -keyout ca.key -out ca.pem -addext basicConstraints=critical,CA:TRUE 2>/dev/null
+  openssl x509 -in ca.pem -outform der -out wt_ca.der
+  openssl req -newkey rsa:2048 -nodes -subj /CN=TestCodeSigner -keyout s.key -out s.csr 2>/dev/null
+  printf '%s\n' 'extendedKeyUsage=codeSigning' 'basicConstraints=CA:FALSE' > s.ext
+  openssl x509 -req -in s.csr -CA ca.pem -CAkey ca.key -set_serial 5 -days 1 -extfile s.ext -out s.pem 2>/dev/null
+  clack -e '
+let mut img = std::fs::read("wt_unsigned.exe").unwrap();
+while img.len() % 8 != 0 { img.push(0); }
+std::fs::write("wt_padded.exe", &img).unwrap();
+let pe = u32::from_le_bytes([img[0x3c], img[0x3d], img[0x3e], img[0x3f]]) as usize;
+let nsec = u16::from_le_bytes([img[pe+6], img[pe+7]]) as usize;
+let optsz = u16::from_le_bytes([img[pe+20], img[pe+21]]) as usize;
+let opt = pe + 24;
+let csum = opt + 64;
+let hdr_sz = u32::from_le_bytes([img[opt+60], img[opt+61], img[opt+62], img[opt+63]]) as usize;
+let secdir = opt + 112 + 32;
+let mut data: Vec<u8> = Vec::new();
+data.extend_from_slice(&img[..csum]);
+data.extend_from_slice(&img[csum+4..secdir]);
+data.extend_from_slice(&img[secdir+8..hdr_sz]);
+let mut secs: Vec<(usize, usize)> = Vec::new();
+for i in 0..nsec {
+    let sh = opt + optsz + i * 40;
+    let rsz = u32::from_le_bytes([img[sh+16], img[sh+17], img[sh+18], img[sh+19]]) as usize;
+    let roff = u32::from_le_bytes([img[sh+20], img[sh+21], img[sh+22], img[sh+23]]) as usize;
+    if rsz > 0 { secs.push((roff, rsz)); }
+}
+secs.sort_by_key(|x| x.0);
+let mut sum = hdr_sz;
+for (roff, rsz) in &secs { data.extend_from_slice(&img[*roff..*roff+*rsz]); sum += *rsz; }
+if img.len() > sum { data.extend_from_slice(&img[sum..]); }
+std::fs::write("pe_to_hash.bin", &data).unwrap();
+'
+  openssl dgst -sha256 -binary pe_to_hash.bin > pe.sha256
+  clack -e '
+let d = std::fs::read("pe.sha256").unwrap();
+let mut spc: Vec<u8> = vec![
+    0x30, 0x41,
+      0x30, 0x0c, 0x06, 0x0a, 0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x02, 0x01, 0x0f,
+      0x30, 0x31,
+        0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00,
+        0x04, 0x20
+];
+spc.extend_from_slice(&d);
+spc[1] = (spc.len() - 2) as u8;
+std::fs::write("spc.der", &spc).unwrap();
+'
+  openssl cms -sign -in spc.der -signer s.pem -inkey s.key -nodetach -binary -outform DER -econtent_type 1.3.6.1.4.1.311.2.1.4 -md sha256 -out sig.p7
+  clack -e '
+let mut img = std::fs::read("wt_padded.exe").unwrap();
+let p7 = std::fs::read("sig.p7").unwrap();
+let cert_off = img.len() as u32;
+let wlen = (8 + p7.len()) as u32;
+let cert_sz = ((wlen + 7) & !7) as u32;
+img.extend_from_slice(&wlen.to_le_bytes());
+img.extend_from_slice(&0x0200u16.to_le_bytes());
+img.extend_from_slice(&2u16.to_le_bytes());
+img.extend_from_slice(&p7);
+while img.len() < (cert_off + cert_sz) as usize { img.push(0); }
+let pe = u32::from_le_bytes([img[0x3c], img[0x3d], img[0x3e], img[0x3f]]) as usize;
+let secdir = pe + 24 + 112 + 32;
+img[secdir..secdir+4].copy_from_slice(&cert_off.to_le_bytes());
+img[secdir+4..secdir+8].copy_from_slice(&cert_sz.to_le_bytes());
+std::fs::write("wt_signed.exe", &img).unwrap();
+let mut t1 = img.clone(); t1[0x420] ^= 0x55; std::fs::write("wt_tampered.exe", &t1).unwrap();
+let mut t2 = img.clone(); let idx = (cert_off as usize) + 8 + p7.len() - 16; t2[idx] ^= 0xAA; std::fs::write("wt_badsig.exe", &t2).unwrap();
+'
+  "$PS" test --timeout 15000 "$T/wintrust.exe"
+)
+echo "ok   wintrust.exe (Authenticode verification)"
 echo "all end-to-end checks passed"

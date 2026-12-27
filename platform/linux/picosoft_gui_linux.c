@@ -346,3 +346,41 @@ int ps_tls_step(PsTLS *t, int op, u8 *data, size_t *n) {
     return 0;
 }
 void ps_tls_close(PsTLS *t) { if (t->ssl) tls.SSL_free(t->ssl); }
+
+bool ps_host_verify_sig(const u8 *cert_der, size_t cert_len, int hash_len,
+                        const u8 *data, size_t data_len,
+                        const u8 *sig, size_t sig_len) {
+    if (!cert_der || !cert_len || !data || !sig || !sig_len) return false;
+    void *lib = ps_host_crypto();
+    if (!lib) return false;
+    typedef void *(*fn_d2i)(void **, const u8 **, long);
+    typedef void (*fn_free)(void *);
+    typedef void *(*fn_get_pk)(void *);
+    typedef void *(*fn_ctx_new)(void);
+    typedef const void *(*fn_md)(void);
+    typedef int (*fn_init)(void *, void **, const void *, void *, void *);
+    typedef int (*fn_upd)(void *, const void *, size_t);
+    typedef int (*fn_fin)(void *, const u8 *, size_t);
+    fn_d2i f_d2i = (fn_d2i)dlsym(lib, "d2i_X509");
+    fn_free f_xfree = (fn_free)dlsym(lib, "X509_free");
+    fn_get_pk f_pk = (fn_get_pk)dlsym(lib, "X509_get0_pubkey");
+    fn_ctx_new f_cnew = (fn_ctx_new)dlsym(lib, "EVP_MD_CTX_new");
+    fn_free f_cfree = (fn_free)dlsym(lib, "EVP_MD_CTX_free");
+    fn_init f_init = (fn_init)dlsym(lib, "EVP_DigestVerifyInit");
+    fn_upd f_upd = (fn_upd)dlsym(lib, "EVP_DigestVerifyUpdate");
+    fn_fin f_fin = (fn_fin)dlsym(lib, "EVP_DigestVerifyFinal");
+    const char *md_name = hash_len == 20 ? "EVP_sha1" : hash_len == 32 ? "EVP_sha256" : hash_len == 48 ? "EVP_sha384" : hash_len == 64 ? "EVP_sha512" : hash_len == 16 ? "EVP_md5" : NULL;
+    fn_md f_md = md_name ? (fn_md)dlsym(lib, md_name) : NULL;
+    if (!f_d2i || !f_xfree || !f_pk || !f_cnew || !f_cfree || !f_init || !f_upd || !f_fin || !f_md) return false;
+    const u8 *p = cert_der;
+    void *x = f_d2i(NULL, &p, (long)cert_len);
+    if (!x) return false;
+    void *pk = f_pk(x);
+    void *ctx = pk ? f_cnew() : NULL;
+    bool ok = false;
+    if (ctx && f_init(ctx, NULL, f_md(), NULL, pk) == 1 && f_upd(ctx, data, data_len) == 1 && f_fin(ctx, sig, sig_len) == 1)
+        ok = true;
+    if (ctx) f_cfree(ctx);
+    f_xfree(x);
+    return ok;
+}

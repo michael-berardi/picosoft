@@ -20,9 +20,29 @@ static SOCKET copy(SOCKET s) {
 }
 static DWORD WINAPI late(void *p) { Sleep(50); send((SOCKET)p, "late", 4, 0); return 0; }
 
+static void scatter(void) {
+    SOCKET s = socket(AF_INET,SOCK_DGRAM,0);
+    struct sockaddr_in addr = {.sin_family=AF_INET,.sin_addr.s_addr=htonl(INADDR_LOOPBACK)};
+    int len = sizeof addr;
+    CHECK(!bind(s,(struct sockaddr *)&addr,len) && !getsockname(s,(struct sockaddr *)&addr,&len));
+    char src[40], dst[40] = {0};
+    WSABUF out[40], in[40];
+    for (int i=0;i<40;i++) {
+        src[i] = 'A'+i;
+        out[i] = (WSABUF){1,src+i};
+        in[i] = (WSABUF){1,dst+i};
+    }
+    DWORD n = 0, flags = 0;
+    CHECK(!WSASendTo(s,out,40,&n,0,(struct sockaddr *)&addr,len,NULL,NULL) && n==40);
+    CHECK(!WSARecvFrom(s,in,40,&n,&flags,NULL,NULL,NULL,NULL) && n==40 && !memcmp(src,dst,40));
+    CHECK(sendto(s,src,40,0,(struct sockaddr *)&addr,len)==40);
+    CHECK(WSARecv(s,in,39,&n,&flags,NULL,NULL)==SOCKET_ERROR && WSAGetLastError()==WSAEMSGSIZE);
+    closesocket(s);
+}
 int main(void) {
     WSADATA d;
     CHECK(!WSAStartup(MAKEWORD(2, 2), &d));
+    scatter();
     SOCKET l = socket(AF_INET, SOCK_STREAM, 0), s = socket(AF_INET, SOCK_STREAM, 0);
     struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
     int n = sizeof a;

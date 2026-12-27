@@ -1,6 +1,6 @@
 # PicoSoft compatibility audit disposition
 
-Unreleased. **20 fixed, 29 left.** Each numbered row tracks one finding or related group from the full audit, including earlier fixes. **Left** includes partial work and unverified claims; it does not mean no progress. Counts are groups, not APIs. Roadmap and performance recommendations refer back to the same rows rather than counting a finding twice.
+Unreleased. **21 fixed, 28 left.** Each numbered row tracks one finding or related group from the full audit, including earlier fixes. **Left** includes partial work and unverified claims; it does not mean no progress. Counts are groups, not APIs. Roadmap and performance recommendations refer back to the same rows rather than counting a finding twice.
 
 ## CPU, faults and loader
 
@@ -38,7 +38,7 @@ Unreleased. **20 fixed, 29 left.** Each numbered row tracks one finding or relat
 29. Fixed — affinity shift bounds, dynamic timezone initialization, TLS reuse and TLS/FLS bitmap locking.
 30. Left — suspended process startup and primary-thread waiting improved; full inherited handles, launch option forwarding, APCs, alternate users and ConPTY need more work.
 31. Fixed — socket readiness filtered by direction, completion associations synchronized, timed overlapped result waiting, SO_LINGER and larger select sets handled.
-32. Left — scatter receive still limited by the 16-iovec batch; needs multi-buffer datagram tests.
+32. Fixed — Winsock send and receive use a single vector up to the host IOV_MAX, retained across overlapped retries. UDP regression checks 40 fragments and truncation.
 33. Fixed — named message/byte pipes, NOWAIT and named sections, regular file and anonymous pipe overlapped event/IOCP completion and cancellation paths. Legacy MinGW stream locks now have guest storage separate from host state.
 34. Left — kqueue or epoll/pidfd child reaping, blocking poll for sockets/pipes, and single shared event/semaphore parking implemented. Wait-all, mixed shared objects, abandoned mutexes and GUI message waits still use timed rechecks. Disk cancellation cannot undo a submitted write; CancelIo lacks issuing-thread filtering.
 35. Fixed — text CR lookahead, scanf count widths, ANSI version values and standalone version-resource reads without module loading.

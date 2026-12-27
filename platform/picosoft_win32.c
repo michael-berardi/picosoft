@@ -4786,6 +4786,7 @@ typedef struct Pend {
     u64 ov, addr, addrn;            /* where the sender's address goes, or AcceptEx' buffer and sizes */
     struct sockaddr_storage to; socklen_t ton;
     WBuf *b; u32 bn; u64 done;
+    struct iovec *iov;
     Obj *pipe;
     struct Pend *next;
 } Pend;
@@ -4827,7 +4828,7 @@ static void ov_done(int fd, u64 ov, u64 st, u64 n, bool at_once) {
     wake_waiters();
     pthread_mutex_unlock(&g_lock);
 }
-static void pend_free(Pend *p) { free(p->b); free(p); }
+static void pend_free(Pend *p) { free(p->iov); free(p->b); free(p); }
 static bool pipe_step(Pend *p, u32 *err);
 /* Goes as far as the socket allows. 1 finished, 0 has to wait; *err is a Winsock error. */
 static bool pend_step(Pend *p, u32 *err) {
@@ -4849,10 +4850,10 @@ static bool pend_step(Pend *p, u32 *err) {
     }
     if (p->kind == OV_RECV || p->kind == OV_SEND) {
         for (;;) {
-            struct iovec v[16];
+            struct iovec small[16], *v = p->iov ? p->iov : small;
             u64 skip = p->done;
             int n = 0;
-            for (u32 i = 0; i < p->bn && n < 16; i++) { if (skip >= p->b[i].n) { skip -= p->b[i].n; continue; } v[n++] = (struct iovec){(u8 *)p->b[i].p + skip, p->b[i].n - skip}; skip = 0; }
+            for (u32 i = 0; i < p->bn; i++) { if (skip >= p->b[i].n) { skip -= p->b[i].n; continue; } v[n++] = (struct iovec){(u8 *)p->b[i].p + skip, p->b[i].n - skip}; skip = 0; }
             struct sockaddr_storage from;
             struct msghdr h = {.msg_iov = v, .msg_iovlen = n};
             if (p->kind == OV_RECV) { h.msg_name = &from; h.msg_namelen = sizeof from; } else if (p->ton) { h.msg_name = &p->to; h.msg_namelen = p->ton; }
@@ -4983,7 +4984,13 @@ static u32 pend_cancel(int fd, u64 ov) { return pend_end(fd, ov, CANCELLED); }
 static Pend *pend_new(int kind, int fd, u64 ov) { Pend *k = need(calloc(1, sizeof *k)); k->kind = kind; k->fd = fd; k->ov = ov; return k; }
 static void pend_bufs(Pend *k, u64 b, u32 n) { k->bn = n; k->b = need(calloc(n ? n : 1, sizeof *k->b)); if (n) memcpy(k->b, (void *)b, n * sizeof *k->b); }
 static u64 sock_io(Cpu *c, int kind, u32 flags, u64 count, u64 addr, u64 addrn, u64 ov) {
+    /* Never split one datagram across multiple sendmsg/recvmsg calls.
+     * Retain larger vectors for the life of the overlapped operation. */
+    if (!U(2) || U(2) > IOV_MAX) { set_err(c,10022); return 0xffffffffu; }
     Pend *k = pend_new(kind, S(0), ov);
+    if (U(2)>16 && !(k->iov = calloc(U(2),sizeof *k->iov))) {
+        pend_free(k); set_err(c,10055); return 0xffffffffu;
+    }
     pend_bufs(k, A(1), U(2));
     k->flags = msg_flags(flags);
     if (kind == OV_RECV) { k->addr = addr; k->addrn = addrn; } else if (addr) k->ton = sa_in(addr, (i32)addrn, &k->to);

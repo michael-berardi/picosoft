@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Allow standard x64 MinGit to clone a local repository on the tested Mac. Handle the MSYS2 fixed reservations, static DLL startup, pre-entry APCs, switched stack growth and redirected file handles. MSYS2 fork and the BusyBox distribution's shell selection are still blockers.
+- Bridge i686 common controls and shell file dialogs. The editor installed by the i686 Notepad++ NSIS package now passes the offscreen type, save, byte comparison and reopen check.
+- Keep headless console diagnostics out of the controlling terminal and redirected protocol streams. Accept `run --mute-audio` for automation; PicoSoft has no audio output backend.
+- Optimize environment setup and compile UI helpers for size under Clang. See [measurements](docs/COMPATIBILITY.md) for remaining speed and size differences.
+
 ## 0.2.0
 
 - Extend i686 import and structure handling, GUI callbacks and menus. Test PE32 window creation, subclassing, SEH and an unsigned-file trust check.

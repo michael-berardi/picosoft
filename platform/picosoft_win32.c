@@ -263,6 +263,7 @@ static u64 ft_of(struct timespec t) { return (u64)((i64)t.tv_sec * 10000000 + t.
 static struct timespec ts_of(u64 ft) { i64 v = (i64)(ft - EPOCH_DIFF); i64 s = v / 10000000, r = v % 10000000; if (r < 0) { r += 10000000; s--; } return (struct timespec){.tv_sec = s, .tv_nsec = r * 100}; }
 static u64 now_ft(void) { struct timespec t; clock_gettime(CLOCK_REALTIME, &t); return ft_of(t); }
 
+#include "picosoft_cond.inc"
 /* ---- objects behind handles ---- */
 enum { T_FREE, T_FILE, T_FIND, T_EVENT, T_MUTEX, T_SEM, T_THREAD, T_PROC, T_KEY, T_TIMER, T_MAP, T_JOB, T_TOKEN, T_HASH, T_ALG, T_HTTP, T_PORT, T_SNAP, T_BKEY, T_QUEUE };
 typedef struct Obj {
@@ -291,6 +292,8 @@ typedef struct Obj {
     struct Pipe *pipe;          /* a named pipe; its socket is fd */
     struct Named *shared;       /* what other programs see of a named object */
     bool abandoned;             /* a mutex whose last owner ended without giving it back */
+    PsCond cv;
+    u32 waiters;
 } Obj;
 typedef struct Pipe Pipe;
 static void obj_drop(Obj *o);
@@ -316,16 +319,18 @@ static void job_end(Obj *, u32); /* under g_lock */
 static Obj **g_h;
 static u32 g_hn;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;   /* handles and everything that can be waited for */
-static pthread_cond_t g_cond = PTHREAD_COND_INITIALIZER;
+static PsCond g_cond = PS_COND_INIT;
+static u32 g_multi_waiters;
 /* Only mixed socket/object waits need a self-pipe. A private write end for
  * each waiter avoids losing a broadcast to a different thread. */
 typedef struct PollWait { int fd; struct PollWait *next; } PollWait;
 static PollWait *g_poll_wait;
 static void wake_waiters(void) { /* g_lock held */
-    pthread_cond_broadcast(&g_cond);
+    ps_cond_broadcast(&g_cond);
     for (PollWait *w = g_poll_wait; w; w = w->next) (void)!write(w->fd, "", 1);
 }
-static Obj *obj_new(int type) { Obj *o = need(calloc(1, sizeof *o)); o->type = type; o->refs = 0; o->fd = -1; return o; }
+static void wake_obj(Obj *o, bool all) { if (o && o->waiters) { if (all) ps_cond_broadcast(&o->cv); else ps_cond_signal(&o->cv); } if (g_multi_waiters || g_poll_wait) wake_waiters(); }
+static Obj *obj_new(int type) { Obj *o = need(calloc(1, sizeof *o)); o->type = type; o->refs = 0; o->fd = -1; ps_cond_init(&o->cv); return o; }
 static u64 h_add(Obj *o) {
     pthread_mutex_lock(&g_lock);
     u32 i = 16;
@@ -403,6 +408,7 @@ static void obj_free(Obj *o) {
         if (o->type == T_BKEY && o->data) { volatile u8 *key=o->data; for (int i=0;i<32;i++) key[i]=0; }
         free(o->data);
     }
+    ps_cond_destroy(&o->cv);
     free(o->path); free(o->mask); free(o->name); free(o->sd);
     free(o);
 }
@@ -1771,19 +1777,7 @@ API(IsBadReadPtr) { return A(0) < 65536; }
 ALIAS(IsBadWritePtr, IsBadReadPtr)
 
 /* ---- waiting ---- */
-static void cond_wait_ns(pthread_cond_t *cv, pthread_mutex_t *m, u64 ns) { /* ~0: no limit */
-    if (ns == ~0ull) { pthread_cond_wait(cv, m); return; }
-#ifdef __APPLE__
-    struct timespec t = {(time_t)(ns / 1000000000), (long)(ns % 1000000000)};
-    pthread_cond_timedwait_relative_np(cv, m, &t);
-#else
-    struct timespec t;
-    clock_gettime(CLOCK_REALTIME, &t);
-    ns += (u64)t.tv_nsec;
-    t.tv_sec += (time_t)(ns / 1000000000); t.tv_nsec = (long)(ns % 1000000000);
-    pthread_cond_timedwait(cv, m, &t);
-#endif
-}
+static void cond_wait_ns(PsCond *cv, pthread_mutex_t *m, u64 ns) { ps_cond_wait_ns(cv, m, ns); }
 static u32 tid(Cpu *c) { u32 v; memcpy(&v, c->teb + 0x48, 4); return v; }
 static bool message_ready(Cpu *c, u32 mask, u64 *due);
 static bool ready(Cpu *c, Obj *o, bool take, u64 *due) { /* with g_lock held */
@@ -1843,7 +1837,17 @@ static u32 wait_objs(Cpu *c, Obj **o, u32 n, bool all, u32 ms) {
         if (n == 1 && o[0]->shared && shared_park(o[0], end == ~0ull ? end : end - t)) continue;
         u64 ns = due == ~0ull ? due : due > t ? due - t : 1;
         if (!nf) {
-            cond_wait_ns(&g_cond, &g_lock, ns);
+            if (n == 1 && !o[0]->shared && o[0]->type != T_QUEUE) {
+                o[0]->waiters++;
+                cond_wait_ns(&o[0]->cv, &g_lock, ns);
+                o[0]->waiters--;
+            } else {
+                g_multi_waiters++;
+                for (u32 i = 0; i < n; i++) o[i]->waiters++;
+                cond_wait_ns(&g_cond, &g_lock, ns);
+                for (u32 i = 0; i < n; i++) o[i]->waiters--;
+                g_multi_waiters--;
+            }
         } else {
             int p[2] = {-1,-1};
             PollWait w = {.next = g_poll_wait};
@@ -2295,8 +2299,8 @@ API(GetSecurityInfo) { /* returns its error. Tells what is known for certain: th
     return 0;
 }
 
-static void event_set(Obj *o, bool on) { if (o->shared) shared_signal(o, on); else o->signaled = on; } /* with g_lock held */
-static void signal_obj(Obj *o, bool on) { pthread_mutex_lock(&g_lock); event_set(o, on); if (on) wake_waiters(); pthread_mutex_unlock(&g_lock); }
+static void event_set(Obj *o, bool on) { if (o->shared) shared_signal(o, on); else o->signaled = on; if (on) wake_obj(o, o->manual); } /* with g_lock held */
+static void signal_obj(Obj *o, bool on) { pthread_mutex_lock(&g_lock); event_set(o, on); pthread_mutex_unlock(&g_lock); }
 /* Makes an object with the state in `first`, or opens the one that has the name. Names of mutexes, events and semaphores reach every program
  * of the bottle, those of timers the threads of one. signaled of a mutex: its maker owns it. */
 static pthread_mutex_t g_named = PTHREAD_MUTEX_INITIALIZER;
@@ -2348,7 +2352,7 @@ API(ReleaseMutex) {
     if (!o) return 0;
     pthread_mutex_lock(&g_lock);
     bool ok = o->depth && o->owner == tid(c);
-    if (ok && !--o->depth) { if (o->shared) shared_leave(o, false); o->owner = 0; wake_waiters(); }
+    if (ok && !--o->depth) { if (o->shared) shared_leave(o, false); o->owner = 0; wake_obj(o, false); }
     pthread_mutex_unlock(&g_lock);
     return ok ? 1 : fail(c, 288);
 }
@@ -2361,7 +2365,7 @@ API(ReleaseSemaphore) {
     i32 was = o->count;
     bool ok = o->shared ? shared_release(o, I(1), &was) : I(1) > 0 && o->count <= o->max - I(1);
     PUT(i32, 2, was);
-    if (ok) { if (!o->shared) o->count += I(1); wake_waiters(); }
+    if (ok) { if (!o->shared) o->count += I(1); wake_obj(o, I(1) > 1); }
     pthread_mutex_unlock(&g_lock);
     return ok ? 1 : fail(c, 298);
 }
@@ -2374,14 +2378,14 @@ API(SetWaitableTimer) {
     u64 rel = d < 0 ? (u64)-d : (u64)d > now_ft() ? (u64)d - now_ft() : 0;
     pthread_mutex_lock(&g_lock);
     o->due = now_ns() + rel * 100 + 1; o->period = U(2) * 1000000ull;
-    wake_waiters();
+    if (o->waiters) wake_obj(o, true);
     pthread_mutex_unlock(&g_lock);
     return 1;
 }
 API(CancelWaitableTimer) { HOBJ o = h_get(c, A(0), T_TIMER); if (!o) return 0; o->due = 0; return 1; }
 
 /* Locks that live in the program's own memory sleep on the bucket their address falls in. */
-typedef struct Park { pthread_mutex_t m; pthread_cond_t cv; u32 n; } Park;
+typedef struct Park { pthread_mutex_t m; PsCond cv; u32 n; } Park;
 static Park g_park[64];
 static Park *park(const void *a) { u64 x = (u64)a >> 3; return &g_park[(x ^ x >> 6 ^ x >> 12) & 63]; }
 #define ALOAD(p) __atomic_load_n((p), __ATOMIC_SEQ_CST)
@@ -2400,7 +2404,7 @@ static bool park_while(u32 *a, u32 v, u64 ns) { /* sleeps while *a == v; false w
     pthread_mutex_unlock(&p->m);
     return ok;
 }
-static void unpark(const void *a) { Park *p = park(a); if (!ALOAD(&p->n)) return; pthread_mutex_lock(&p->m); pthread_cond_broadcast(&p->cv); pthread_mutex_unlock(&p->m); }
+static void unpark(const void *a) { Park *p = park(a); if (!ALOAD(&p->n)) return; pthread_mutex_lock(&p->m); ps_cond_broadcast(&p->cv); pthread_mutex_unlock(&p->m); }
 static void lock32(u32 *a) { /* 0 free, 1 held, 2 held and wanted */
     u32 e = 0;
     if (__atomic_compare_exchange_n(a, &e, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
@@ -2500,8 +2504,8 @@ static void thread_done(Cpu *c, u32 code) {
     pthread_mutex_lock(&g_lock);
     o->exit = code; o->signaled = true; o->cpu = NULL;
     thread_gone(o);
-    for (u32 i = 0; i < g_hn; i++) if (g_h[i] && g_h[i]->type == T_MUTEX && g_h[i]->depth && g_h[i]->owner == tid(c)) { if (g_h[i]->shared) shared_leave(g_h[i], true); else g_h[i]->abandoned = true; g_h[i]->depth = 0; g_h[i]->owner = 0; }
-    wake_waiters();
+    for (u32 i = 0; i < g_hn; i++) if (g_h[i] && g_h[i]->type == T_MUTEX && g_h[i]->depth && g_h[i]->owner == tid(c)) { if (g_h[i]->shared) shared_leave(g_h[i], true); else g_h[i]->abandoned = true; g_h[i]->depth = 0; g_h[i]->owner = 0; wake_obj(g_h[i], false); }
+    wake_obj(o, true);
     bool last = o->refs <= 0;
     pthread_mutex_unlock(&g_lock);
     if (last) obj_free(o);
@@ -2513,7 +2517,7 @@ static void *thread_main(void *a) {
     c->multi = true;
     ps_native_enter(c);
     pthread_mutex_lock(&g_lock);
-    while (o->suspended > 0) pthread_cond_wait(&g_cond, &g_lock);
+    while (o->suspended > 0) ps_cond_wait(&g_cond, &g_lock);
     pthread_mutex_unlock(&g_lock);
     ps_tls_thread(c);
     ps_attach(c, 2);
@@ -2574,7 +2578,7 @@ API(GetCurrentProcess) { return ~0ull; }
 API(GetCurrentProcessId) { return (u32)getpid(); }
 API(GetProcessId) { HOBJ o = h_get(c, A(0), T_PROC); return !o ? 0 : o == &g_self_proc ? (u32)getpid() : (u32)o->pid; }
 API(OpenThread) { u32 id = U(2); pthread_mutex_lock(&g_lock); Obj *f = NULL; for (u32 i = 0; i < g_hn; i++) if (g_h[i] && g_h[i]->type == T_THREAD && g_h[i]->id == id) f = g_h[i]; pthread_mutex_unlock(&g_lock); if (id == tid(c)) f = c->thread; return f ? h_add(f) : fail(c, E_PARAM); }
-API(Sleep) { u32 ms = U(0); if (!ms) sched_yield(); else if (ms == 0xffffffff) for (;;) pause(); else { struct timespec t = {ms / 1000, (long)(ms % 1000) * 1000000}; while (nanosleep(&t, &t) && errno == EINTR) {} } return 0; }
+API(Sleep) { u32 ms = U(0); if (!ms) sched_yield(); else if (ms == 0xffffffff) for (;;) pause(); else ps_sleep_ns((u64)ms * 1000000ull); return 0; }
 ALIAS(SleepEx, Sleep)
 API(SwitchToThread) { sched_yield(); return 1; }
 CONST(QueueUserAPC, 0)
@@ -2679,7 +2683,7 @@ static void *proc_wait(void *a) {
     while (waitid(P_PID,o->pid,&si,WEXITED|WNOWAIT) && errno == EINTR) {}
     pthread_mutex_lock(&g_lock);
     o->reaping = true;
-    while (o->killing) pthread_cond_wait(&g_cond,&g_lock);
+    while (o->killing) ps_cond_wait(&g_cond,&g_lock);
     pthread_mutex_unlock(&g_lock);
     u32 code = proc_end(o->pid, o->fd);
     pthread_mutex_lock(&g_lock);
@@ -2694,7 +2698,8 @@ static void *proc_wait(void *a) {
     }
     o->exit = code; o->signaled = true;
     bool last = --o->refs <= 0;
-    wake_waiters();
+    if (t) wake_obj(t, true);
+    wake_obj(o, true);
     pthread_mutex_unlock(&g_lock);
     h_put(t);
     if (last) obj_free(o);
@@ -2980,7 +2985,7 @@ static void job_end(Obj *j, u32 code) {
     for (size_t i=0; i<n; i++) kill_tree(list[i]->pid);
     pthread_mutex_lock(&g_lock);
     for (size_t i=0; i<n; i++) list[i]->killing--;
-    pthread_cond_broadcast(&g_cond);
+    ps_cond_broadcast(&g_cond);
     free(list);
 }
 API(TerminateJobObject) {
@@ -4909,7 +4914,7 @@ ALIAS(WSACloseEvent, CloseHandle) ALIAS(WSASetEvent, SetEvent) ALIAS(WSAResetEve
 #define PENDING 0x103u
 #define CANCELLED 0xC0000120u
 typedef struct Packet { u64 key, ov, status; u32 n; struct Packet *next; } Packet;
-typedef struct Port { pthread_mutex_t m; pthread_cond_t cv; Packet *first, *last; } Port;
+typedef struct Port { pthread_mutex_t m; PsCond cv; Packet *first, *last; } Port;
 typedef struct Tie { Port *port; Obj *port_obj; u64 key; bool quiet; } Tie; /* quiet: no packet for a call that finished at once */
 static Tie g_ties[65536];                                     /* by host descriptor */
 static pthread_mutex_t g_ties_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -4922,7 +4927,7 @@ static void port_free(void *vp) {
     for (Packet *k = p->first, *nx; k; k = nx) { nx = k->next; free(k); }
     p->first = p->last = NULL;
     pthread_mutex_unlock(&p->m);
-    pthread_cond_destroy(&p->cv);
+    ps_cond_destroy(&p->cv);
     pthread_mutex_destroy(&p->m);
     free(p);
 }
@@ -4948,7 +4953,7 @@ static void port_post(Port *p, u64 key, u64 ov, u32 n, u64 st) {
     pthread_mutex_lock(&p->m);
     if (p->last) p->last->next = k; else p->first = k;
     p->last = k;
-    pthread_cond_signal(&p->cv);
+    ps_cond_signal(&p->cv);
     pthread_mutex_unlock(&p->m);
 }
 static void ov_done(int fd, u64 ov, u64 st, u64 n, bool at_once) {
@@ -5257,7 +5262,7 @@ API(CreateIoCompletionPort) {
         Obj *po = obj_new(T_PORT);
         Port *p = need(calloc(1, sizeof *p));
         pthread_mutex_init(&p->m, NULL);
-        pthread_cond_init(&p->cv, NULL);
+        ps_cond_init(&p->cv);
         po->data = p;
         h = h_add(po);
         o = h_get(c, h, T_PORT);
@@ -8443,14 +8448,14 @@ typedef struct Queue { Msg q[1024]; u32 at, n; bool quit; i32 code; Sent *sent; 
 typedef struct Timer { u64 h, id, proc, due; u32 ms; Cpu *owner; bool used; } Timer;
 static Timer g_timers[64];
 static pthread_mutex_t g_ul = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t g_uc = PTHREAD_COND_INITIALIZER;
+static PsCond g_uc = PS_COND_INIT;
 static u64 g_focus, g_capture, g_active;
 static bool g_closing, g_shot_done;
 static i32 g_mouse[2];
 typedef struct Class { char *name; u64 proc, brush, cursor, icon, inst, menu; u32 style, extra, atom, cextra; bool ctl; struct Class *next; } Class;
 static Class *g_classes;
 static Queue *queue(Cpu *c) { if (!c->user) c->user = need(calloc(1, sizeof(Queue))); return c->user; }
-static bool post_held(Cpu *owner, Msg m) { Queue *q = queue(owner); bool ok = q->n < 1024; if (ok) { m.time = (u32)(now_ns() / 1000000); m.x = g_mouse[0]; m.y = g_mouse[1]; q->q[(q->at + q->n++) % 1024] = m; } pthread_cond_broadcast(&g_uc); return ok; } /* under g_ul */
+static bool post_held(Cpu *owner, Msg m) { Queue *q = queue(owner); bool ok = q->n < 1024; if (ok) { m.time = (u32)(now_ns() / 1000000); m.x = g_mouse[0]; m.y = g_mouse[1]; q->q[(q->at + q->n++) % 1024] = m; } ps_cond_broadcast(&g_uc); return ok; } /* under g_ul */
 static void wake_gui_waiters(void) {
     pthread_mutex_lock(&g_lock);
     wake_waiters();
@@ -8471,16 +8476,16 @@ static u64 send_msg(Cpu *c, Wnd *w, u32 m, u64 wp, u64 lp) {
     pthread_mutex_lock(&g_ul);
     Queue *q = queue(w->owner);
     s.next = q->sent; q->sent = &s;
-    pthread_cond_broadcast(&g_uc);
+    ps_cond_broadcast(&g_uc);
     pthread_mutex_unlock(&g_ul);
     wake_gui_waiters();
     pthread_mutex_lock(&g_ul);
-    while (!s.done && !w->dead) pthread_cond_wait(&g_uc,&g_ul);
+    while (!s.done && !w->dead) ps_cond_wait(&g_uc,&g_ul);
     for (Sent **p = &q->sent; *p; p = &(*p)->next) if (*p == &s) { *p = s.next; break; }
     pthread_mutex_unlock(&g_ul);
     return s.r;
 }
-static void run_sent(Cpu *c) { for (;;) { pthread_mutex_lock(&g_ul); Queue *q = queue(c); Sent *s = q->sent; if (s) q->sent = s->next; pthread_mutex_unlock(&g_ul); if (!s) return; Wnd *w = wnd(s->m.h); u64 r = w ? call_proc(c, w->proc, w->h, s->m.m, s->m.w, s->m.l) : 0; pthread_mutex_lock(&g_ul); s->r = r; s->done = true; pthread_cond_broadcast(&g_uc); pthread_mutex_unlock(&g_ul); } }
+static void run_sent(Cpu *c) { for (;;) { pthread_mutex_lock(&g_ul); Queue *q = queue(c); Sent *s = q->sent; if (s) q->sent = s->next; pthread_mutex_unlock(&g_ul); if (!s) return; Wnd *w = wnd(s->m.h); u64 r = w ? call_proc(c, w->proc, w->h, s->m.m, s->m.w, s->m.l) : 0; pthread_mutex_lock(&g_ul); s->r = r; s->done = true; ps_cond_broadcast(&g_uc); pthread_mutex_unlock(&g_ul); } }
 static void write_png(const char *path, const u32 *px, int w, int h, int stride);
 static void snapshot(void) { /* the frontmost visible window */
     for (int i = MAXW - 1; i >= 0; i--) { Wnd *w = g_wnd[i]; if (!w || w->dead || w->parent || !w->shown || w->state == 1 || !w->bm.px) continue; free(g_shot); g_shot = need(malloc((size_t)w->bm.w * (size_t)w->bm.h * 4)); memcpy(g_shot, w->bm.px, (size_t)w->bm.w * (size_t)w->bm.h * 4); g_shot_w = w->bm.w; g_shot_h = w->bm.h; return; }
@@ -8568,7 +8573,7 @@ static u64 dispatch(Cpu *c, const Msg *m) { if (m->m == 0x113 && m->l) { PS_CALL
 API(DispatchMessageW) { return dispatch(c, P(Msg, 0)); }
 ALIAS(DispatchMessageA, DispatchMessageW)
 CONST(LoadAcceleratorsW, 0) CONST(IsDialogMessageW, 0) CONST(IsDialogMessageA, 0) CONST(GetQueueStatus, 0) CONST(GetMessageTime, 0) CONST(GetMessagePos, 0) CONST(GetMessageExtraInfo, 0)
-API(PostQuitMessage) { Queue *q = queue(c); pthread_mutex_lock(&g_ul); q->quit = true; q->code = I(0); pthread_cond_broadcast(&g_uc); pthread_mutex_unlock(&g_ul); return 0; }
+API(PostQuitMessage) { Queue *q = queue(c); pthread_mutex_lock(&g_ul); q->quit = true; q->code = I(0); ps_cond_broadcast(&g_uc); pthread_mutex_unlock(&g_ul); return 0; }
 API(PostMessageW) { u64 h = A(0); if (!h) return post(c, (Msg){.m = U(1), .w = A(2), .l = A(3)}); if ((u32)h == 0xffff) { for (int i = 0; i < MAXW; i++) if (g_wnd[i] && !g_wnd[i]->dead && !g_wnd[i]->parent && !msg_only(g_wnd[i])) post(g_wnd[i]->owner, (Msg){.h = g_wnd[i]->h, .m = U(1), .w = A(2), .l = A(3)}); return 1; } Wnd *w = wnd(h); return w ? post(w->owner, (Msg){.h = h, .m = U(1), .w = A(2), .l = A(3)}) : fail(c, 1400); }
 ALIAS(PostMessageA, PostMessageW)
 API(PostThreadMessageW) { /* the thread cannot end while g_lock is held */
@@ -8734,7 +8739,7 @@ static void destroy(Cpu *c, Wnd *w) {
     call_proc(c, w->proc, w->h, 0x82, 0, 0);
     pthread_mutex_lock(&g_ul); /* a dialog of another thread looks for itself, but only once its owner is gone; until its own end needs this lock, its thread is there */
     w->dead = true;
-    pthread_cond_broadcast(&g_uc);
+    ps_cond_broadcast(&g_uc);
     for (int i = 0; i < MAXW && !w->parent; i++) { Wnd *o = g_wnd[i]; if (o && !o->dead && !o->parent && o->parent_h == w->h && o->owner && o->owner != c) post_held(o->owner, (Msg){0}); }
     pthread_mutex_unlock(&g_ul);
     wake_gui_waiters();
@@ -10693,7 +10698,7 @@ static void *guest_main(void *a) {
 static _Noreturn void start(void) {
     char err[PATH_MAX + 300] = "";
     g_pg = (u64)sysconf(_SC_PAGESIZE);
-    for (int i = 0; i < 64; i++) { pthread_mutex_init(&g_park[i].m, NULL); pthread_cond_init(&g_park[i].cv, NULL); }
+    for (int i = 0; i < 64; i++) { pthread_mutex_init(&g_park[i].m, NULL); ps_cond_init(&g_park[i].cv); }
     snprintf(g_c, sizeof g_c, "%s/drive_c", ps_opt.bottle);
     g_tid = (u32)getpid() * 4 + 4;
     stdio_init();

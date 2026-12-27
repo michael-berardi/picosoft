@@ -294,7 +294,9 @@ typedef struct Obj {
     bool abandoned;             /* a mutex whose last owner ended without giving it back */
     PsCond cv;
     u32 waiters;
+    struct Apc *apc_head, *apc_tail;
 } Obj;
+typedef struct Apc { u64 fn, arg; struct Apc *next; } Apc;
 typedef struct Pipe Pipe;
 static void obj_drop(Obj *o);
 static void ntdir_drop(Obj *o);
@@ -408,6 +410,7 @@ static void obj_free(Obj *o) {
         if (o->type == T_BKEY && o->data) { volatile u8 *key=o->data; for (int i=0;i<32;i++) key[i]=0; }
         free(o->data);
     }
+    while (o->apc_head) { Apc *ap = o->apc_head; o->apc_head = ap->next; free(ap); }
     ps_cond_destroy(&o->cv);
     free(o->path); free(o->mask); free(o->name); free(o->sd);
     free(o);
@@ -1275,14 +1278,14 @@ AW(OpenFileMapping) {
     const char *name = str_in(c, W, A(2));
     return !name || !*name ? fail(c, E_PARAM) : mapping_named(c, name, 0, U(0), false, NULL);
 }
-typedef struct Region { struct Region *next; u64 base, size; u32 prot, type; u8 *commit; Obj *mapping; } Region; /* commit: base protection per 4 KB, zero if reserved */
+typedef struct Region { struct Region *next; u64 base, size; u32 prot, type; u16 *commit; Obj *mapping; } Region; /* commit: protection (incl. PAGE_GUARD) per 4 KB, zero if reserved */
 static Region *g_regions;
 static pthread_rwlock_t g_rl = PTHREAD_RWLOCK_INITIALIZER;
 static void region_add(u64 b, u64 n, u32 prot, u32 type, bool commit_all, Obj *mapping) {
     Region *r = need(calloc(1, sizeof *r));
     r->mapping = mapping;
-    r->base = b; r->size = n; r->prot = prot; r->type = type; r->commit = need(calloc(n / 4096 + 1, 1));
-    if (commit_all) memset(r->commit, prot, n / 4096);
+    r->base = b; r->size = n; r->prot = prot; r->type = type; r->commit = need(calloc(n / 4096 + 1, sizeof(u16)));
+    if (commit_all) { u16 pv = (u16)(prot & 0x3ffu); for (u64 i = 0; i < n / 4096; i++) r->commit[i] = pv; }
     pthread_rwlock_wrlock(&g_rl);
     r->next = g_regions; g_regions = r;
     pthread_rwlock_unlock(&g_rl);
@@ -1583,6 +1586,7 @@ API(GlobalMemoryStatusEx) {
     return 1;
 }
 static int prot_of(u32 p) {
+    if (p & 0x100) return PROT_NONE;
     p &= 0xff;
     if (p == 1) return PROT_NONE;
     int pr = PROT_READ;
@@ -1598,7 +1602,7 @@ static void protect(u64 a, u64 n, int prot) { /* whole host pages only; a shared
 }
 /* macOS may group four guest pages into one hardware page. Apply the
  * union of their permissions; instruction fetch still checks each page. */
-static bool region_protect(Region *r, u64 lo, u64 hi, u8 prot) {
+static bool region_protect(Region *r, u64 lo, u64 hi, u16 prot) {
     u64 page = lo & ~(g_pg-1);
     while (page < hi) {
         int perms = 0;
@@ -1607,14 +1611,27 @@ static bool region_protect(Region *r, u64 lo, u64 hi, u8 prot) {
             end = hi & ~(g_pg-1);
             if (prot) perms = prot_of(prot);
         } else for (u64 p=page; p<end; p+=4096) {
-            u8 value = p >= lo && p < hi ? prot : r->commit[(p-r->base)/4096];
+            u16 value = p >= lo && p < hi ? prot : r->commit[(p-r->base)/4096];
             if (value) perms |= prot_of(value);
         }
         if (!ps_cpu->native) perms &= ~PROT_EXEC;
         if (mprotect((void *)page,end-page,perms)) return false;
         page = end;
     }
-    memset(r->commit+(lo-r->base)/4096,prot,(hi-lo)/4096);
+    for (u64 p = lo; p < hi; p += 4096) r->commit[(p - r->base) / 4096] = prot;
+    return true;
+}
+bool ps_check_guard(u64 addr) {
+    pthread_rwlock_wrlock(&g_rl);
+    Region *r = region_at(addr);
+    if (!r || !r->commit) { pthread_rwlock_unlock(&g_rl); return false; }
+    u64 idx = (addr - r->base) / 4096;
+    u16 cur = r->commit[idx];
+    if (!(cur & 0x100)) { pthread_rwlock_unlock(&g_rl); return false; }
+    u16 np = cur & ~0x100u;
+    u64 pg = addr & ~4095ull;
+    region_protect(r, pg, pg + 4096, np);
+    pthread_rwlock_unlock(&g_rl);
     return true;
 }
 API(VirtualAlloc) {
@@ -1631,7 +1648,7 @@ API(VirtualAlloc) {
          * the process-wide translated code pool. Check both directions. */
         bool code = prot & 0xf0;
         for (u64 p=lo; !code && p<hi; p+=4096) code = r->commit[(p-r->base)/4096] & 0xf0;
-        bool ok = region_protect(r,lo,hi,prot);
+        bool ok = region_protect(r,lo,hi,(u16)(prot & 0x3ffu));
         pthread_rwlock_unlock(&g_rl);
         if (!ok) return fail_errno(c);
         if (code) ps_code_changed();
@@ -1720,8 +1737,10 @@ API(VirtualProtect) {
         if (n > r->base+r->size-a) { pthread_rwlock_unlock(&g_rl); return fail(c,487); }
         u64 lo = a & ~4095ull, hi = (a+n+4095) & ~4095ull;
         old = r->commit[(lo-r->base)/4096];
-        if (memchr(r->commit+(lo-r->base)/4096,0,(hi-lo)/4096)) { pthread_rwlock_unlock(&g_rl); return fail(c,487); }
-        if (!region_protect(r,lo,hi,U(2))) { pthread_rwlock_unlock(&g_rl); return fail_errno(c); }
+        bool uncom = false;
+        for (u64 p = lo; p < hi; p += 4096) if (!r->commit[(p - r->base) / 4096]) { uncom = true; break; }
+        if (uncom) { pthread_rwlock_unlock(&g_rl); return fail(c,487); }
+        if (!region_protect(r,lo,hi,(u16)(U(2) & 0x3ffu))) { pthread_rwlock_unlock(&g_rl); return fail_errno(c); }
     }
     pthread_rwlock_unlock(&g_rl);
     if (!r) {
@@ -1796,7 +1815,23 @@ static bool ready(Cpu *c, Obj *o, bool take, u64 *due) { /* with g_lock held */
     default: return o->signaled;
     }
 }
-static u32 wait_objs(Cpu *c, Obj **o, u32 n, bool all, u32 ms) {
+static bool drain_apcs(Cpu *c) {
+    Obj *t = c->thread;
+    if (!t) return false;
+    pthread_mutex_lock(&g_lock);
+    Apc *list = t->apc_head;
+    t->apc_head = t->apc_tail = NULL;
+    pthread_mutex_unlock(&g_lock);
+    if (!list) return false;
+    while (list) {
+        Apc *ap = list;
+        list = ap->next;
+        PS_CALL(c, ap->fn, ap->arg);
+        free(ap);
+    }
+    return true;
+}
+static u32 wait_objs_ex(Cpu *c, Obj **o, u32 n, bool all, u32 ms, bool alertable) {
     u64 end = ms == 0xffffffff ? ~0ull : now_ns() + ms * 1000000ull;
     pthread_mutex_lock(&g_lock);
     struct pollfd fds[65]; u32 nf = 0;
@@ -1805,7 +1840,9 @@ static u32 wait_objs(Cpu *c, Obj **o, u32 n, bool all, u32 ms) {
         if (o[i]->type == T_FILE && nf < 64) fds[nf++] = (struct pollfd){o[i]->fd, POLLIN, 0};
     }
     u32 r = 258;
+    Obj *self_t = c->thread;
     for (;;) {
+        if (alertable && self_t && self_t->apc_head) { r = 192; break; }
         u64 due = end;
         if (all) {
             u32 k = 0;
@@ -1837,7 +1874,7 @@ static u32 wait_objs(Cpu *c, Obj **o, u32 n, bool all, u32 ms) {
         if (n == 1 && o[0]->shared && shared_park(o[0], end == ~0ull ? end : end - t)) continue;
         u64 ns = due == ~0ull ? due : due > t ? due - t : 1;
         if (!nf) {
-            if (n == 1 && !o[0]->shared && o[0]->type != T_QUEUE) {
+            if (!alertable && n == 1 && !o[0]->shared && o[0]->type != T_QUEUE) {
                 o[0]->waiters++;
                 cond_wait_ns(&o[0]->cv, &g_lock, ns);
                 o[0]->waiters--;
@@ -1874,10 +1911,12 @@ static u32 wait_objs(Cpu *c, Obj **o, u32 n, bool all, u32 ms) {
     }
     pthread_mutex_unlock(&g_lock);
     for (u32 i = 0; i < nd; i++) obj_free(dead[i]);
+    if (r == 192) drain_apcs(c);
     return r;
 }
-API(WaitForSingleObject) { HOBJ o = h_get(c, A(0), 0); if (!o) return 0xffffffff; return wait_objs(c, &o, 1, false, U(1)); }
-ALIAS(WaitForSingleObjectEx, WaitForSingleObject)
+static u32 wait_objs(Cpu *c, Obj **o, u32 n, bool all, u32 ms) { return wait_objs_ex(c, o, n, all, ms, false); }
+API(WaitForSingleObject) { HOBJ o = h_get(c, A(0), 0); if (!o) return 0xffffffff; return wait_objs_ex(c, &o, 1, false, U(1), false); }
+API(WaitForSingleObjectEx) { HOBJ o = h_get(c, A(0), 0); if (!o) return 0xffffffff; return wait_objs_ex(c, &o, 1, false, U(1), I(2) != 0); }
 API(WaitForMultipleObjects) {
     Obj *o[64];
     u32 n = U(0);
@@ -1888,11 +1927,24 @@ API(WaitForMultipleObjects) {
             return 0xffffffff;
         }
     }
-    u32 r = wait_objs(c, o, n, I(2), U(3));
+    u32 r = wait_objs_ex(c, o, n, I(2), U(3), false);
     for (u32 i = 0; i < n; i++) h_put(o[i]);
     return r;
 }
-ALIAS(WaitForMultipleObjectsEx, WaitForMultipleObjects)
+API(WaitForMultipleObjectsEx) {
+    Obj *o[64];
+    u32 n = U(0);
+    if (!n || n > 64) { fail(c, E_PARAM); return 0xffffffff; }
+    for (u32 i = 0; i < n; i++) {
+        if (!(o[i] = h_get(c, P(u64, 1)[i], 0))) {
+            while (i--) h_put(o[i]);
+            return 0xffffffff;
+        }
+    }
+    u32 r = wait_objs_ex(c, o, n, I(2), U(3), I(4) != 0);
+    for (u32 i = 0; i < n; i++) h_put(o[i]);
+    return r;
+}
 /* ---- who runs the program, and who may use what it makes ---- */
 /* The user and group are the host's: S-1-22-1-uid and S-1-22-2-gid, the way Samba writes Unix accounts. A program is an ordinary user
  * unless the host runs it as root. Everything here only tells; what the user may do is up to the host. */
@@ -2579,9 +2631,43 @@ API(GetCurrentProcessId) { return (u32)getpid(); }
 API(GetProcessId) { HOBJ o = h_get(c, A(0), T_PROC); return !o ? 0 : o == &g_self_proc ? (u32)getpid() : (u32)o->pid; }
 API(OpenThread) { u32 id = U(2); pthread_mutex_lock(&g_lock); Obj *f = NULL; for (u32 i = 0; i < g_hn; i++) if (g_h[i] && g_h[i]->type == T_THREAD && g_h[i]->id == id) f = g_h[i]; pthread_mutex_unlock(&g_lock); if (id == tid(c)) f = c->thread; return f ? h_add(f) : fail(c, E_PARAM); }
 API(Sleep) { u32 ms = U(0); if (!ms) sched_yield(); else if (ms == 0xffffffff) for (;;) pause(); else ps_sleep_ns((u64)ms * 1000000ull); return 0; }
-ALIAS(SleepEx, Sleep)
+API(SleepEx) {
+    u32 ms = U(0);
+    bool alert = I(1) != 0;
+    if (!alert) return api_Sleep(c);
+    if (drain_apcs(c)) return 192; /* WAIT_IO_COMPLETION */
+    if (!ms) { sched_yield(); return 0; }
+    Obj *t = c->thread;
+    u64 end = ms == 0xffffffffu ? ~0ull : now_ns() + (u64)ms * 1000000ull;
+    pthread_mutex_lock(&g_lock);
+    t->waiters++;
+    while (!t->apc_head) {
+        u64 now = now_ns();
+        if (end != ~0ull && now >= end) break;
+        cond_wait_ns(&t->cv, &g_lock, end == ~0ull ? ~0ull : end - now);
+    }
+    t->waiters--;
+    pthread_mutex_unlock(&g_lock);
+    return drain_apcs(c) ? 192 : 0;
+}
 API(SwitchToThread) { sched_yield(); return 1; }
-CONST(QueueUserAPC, 0)
+API(QueueUserAPC) {
+    u64 fn = A(0), th = A(1), data = A(2);
+    if (!fn) return fail(c, E_PARAM);
+    HOBJ to = th == ~1ull ? NULL : h_get(c, th, T_THREAD);
+    Obj *t = th == ~1ull ? (Obj *)c->thread : to;
+    if (!t) return fail(c, E_HANDLE);
+    Apc *ap = need(calloc(1, sizeof *ap));
+    ap->fn = fn; ap->arg = data;
+    pthread_mutex_lock(&g_lock);
+    if (t->signaled) { pthread_mutex_unlock(&g_lock); free(ap); return fail(c, E_PARAM); }
+    if (t->apc_tail) t->apc_tail->next = ap; else t->apc_head = ap;
+    t->apc_tail = ap;
+    wake_obj(t, true);
+    wake_waiters();
+    pthread_mutex_unlock(&g_lock);
+    return 1;
+}
 /* Thread-local slots: 64 in the TEB, 1024 more behind it */
 static u8 g_tls[1088], g_fls[128];
 static u64 g_fls_cb[128];

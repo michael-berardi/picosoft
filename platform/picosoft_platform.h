@@ -179,6 +179,7 @@ int ps_win32_init(void);
 _Noreturn void ps_exit(u32 code);
 _Noreturn void ps_fatal(u32 code, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 u64 ps_code_end(u64 addr);
+bool ps_check_guard(u64 addr);
 void ps_api_table(const ApiDef **begin, const ApiDef **end);
 bool ps_dll_path(const char *name, char *out, size_t n);
 bool ps_host_to_win(const char *host, char *out, size_t cap);

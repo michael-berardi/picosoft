@@ -2186,14 +2186,15 @@ static bool teb_step(u64 pc, u64 *x, u64 teb) { /* carries out an instruction th
 #endif
 #if defined(__aarch64__)
 /* Offers a fault in native ARM64 code to the program's vectored handlers, with the registers as an ARM64 CONTEXT. */
-static int veh_snapshot(u64 *out, int cap);
+static u64 *veh_snapshot(u64 *small, int small_cap, int *out_n);
 static bool native_fault(Cpu *c, u64 *x, u64 *fp, u64 *lr, u64 *sp, u64 *pc, u32 *psr, void *vectors, u32 *fpcr, u32 *fpsr) {
     static _Thread_local int depth;
     u8 ctx[0x390] __attribute__((aligned(16))) = {0};
-    u64 *g = (u64 *)(void *)(ctx + 8), rec[19] = {0}, snap[256];
+    u64 *g = (u64 *)(void *)(ctx + 8), rec[19] = {0}, small[256];
     u32 flags = vectors ? 0x400007 : 0x400003, v[2] = {c->fcode, 0};
-    int vn = depth <= 4 ? veh_snapshot(snap, 256) : 0;
-    if (!vn) return false;
+    int vn = 0;
+    u64 *snap = depth <= 4 ? veh_snapshot(small, 256, &vn) : small;
+    if (!vn) { if (snap != small) free(snap); return false; }
     memcpy(ctx, &flags, 4);
     memcpy(ctx + 4, psr, 4);
     if (vectors) {
@@ -2205,7 +2206,7 @@ static bool native_fault(Cpu *c, u64 *x, u64 *fp, u64 *lr, u64 *sp, u64 *pc, u32
     g[29] = *fp; g[30] = *lr; g[31] = *sp; g[32] = *pc;
     memcpy(rec, v, 8);
     rec[2] = *pc;
-    if (c->fcode == 0xC0000005) { rec[3] = 2; rec[4] = (u64)c->fwrite; rec[5] = c->faddr; }
+    if (c->fcode == 0xC0000005 || c->fcode == 0x80000001) { rec[3] = 2; rec[4] = (u64)c->fwrite; rec[5] = c->faddr; }
     u64 ptrs[2] = {(u64)rec, (u64)ctx};
     for (int i = 0; i < vn; i++) {
         depth++;
@@ -2220,8 +2221,10 @@ static bool native_fault(Cpu *c, u64 *x, u64 *fp, u64 *lr, u64 *sp, u64 *pc, u32
             memcpy(fpcr, ctx+0x310, 4);
             memcpy(fpsr, ctx+0x314, 4);
         }
+        if (snap != small) free(snap);
         return true;
     }
+    if (snap != small) free(snap);
     return false;
 }
 #endif
@@ -2401,7 +2404,9 @@ static void on_fault(Cpu *c) {
     }
     if (o && o->id == OP_THUNK) { c->rip = *(u64 *)c->r[RSP]; c->r[RSP] += 8; } /* bad pointer given to an API: reported at the call */
     else if (o) c->rip = o->rip;
-    if (c->fcode == 0xC0000005 && c->faddr >= c->stack_map && c->faddr < c->stack_lo) {
+    if (c->fcode == 0xC0000005 && ps_check_guard(c->faddr)) {
+        c->fcode = 0x80000001;
+    } else if (c->fcode == 0xC0000005 && c->faddr >= c->stack_map && c->faddr < c->stack_lo) {
         c->fcode = 0xC00000FD;
         mprotect((void *)c->stack_map, GUARD, PROT_READ | PROT_WRITE); /* room to report it */
         c->guard_off = 1;
@@ -2632,14 +2637,18 @@ u64 ps_virtual_unwind(u32 type, u64 base, u64 pc, u64 fe, u8 *ctx, u64 *data, u6
     return handler;
 }
 u64 ps_unhandled_filter;
-#define VEH_MAX 256
-static u64 g_veh[VEH_MAX];
-static int g_veh_n;
+static u64 *g_veh;
+static int g_veh_n, g_veh_cap;
 static pthread_mutex_t g_veh_mu = PTHREAD_MUTEX_INITIALIZER;
 u64 ps_veh_add(u32 first, u64 fn) {
     if (!fn) return 0;
     pthread_mutex_lock(&g_veh_mu);
-    if (g_veh_n == VEH_MAX) { pthread_mutex_unlock(&g_veh_mu); return 0; }
+    if (g_veh_n == g_veh_cap) {
+        int nc = g_veh_cap ? g_veh_cap * 2 : 64;
+        u64 *nv = realloc(g_veh, (size_t)nc * 8);
+        if (!nv) { pthread_mutex_unlock(&g_veh_mu); return 0; }
+        g_veh = nv; g_veh_cap = nc;
+    }
     if (first) { memmove(g_veh + 1, g_veh, (size_t)g_veh_n * 8); g_veh[0] = fn; }
     else g_veh[g_veh_n] = fn;
     g_veh_n++;
@@ -2659,12 +2668,18 @@ u32 ps_veh_remove(u64 fn) {
     pthread_mutex_unlock(&g_veh_mu);
     return 0;
 }
-static int veh_snapshot(u64 *out, int cap) {
+static u64 *veh_snapshot(u64 *small, int small_cap, int *out_n) {
     pthread_mutex_lock(&g_veh_mu);
-    int n = g_veh_n < cap ? g_veh_n : cap;
-    if (n > 0) memcpy(out, g_veh, (size_t)n * 8);
+    int n = g_veh_n;
+    u64 *buf = small;
+    if (n > small_cap) {
+        buf = malloc((size_t)n * 8);
+        if (!buf) { buf = small; n = small_cap; }
+    }
+    if (n > 0) memcpy(buf, g_veh, (size_t)n * 8);
     pthread_mutex_unlock(&g_veh_mu);
-    return n;
+    *out_n = n;
+    return buf;
 }
 _Noreturn void ps_except32(Cpu *c, u32 code, u32 flags, u32 n, const u32 *args) {
     u32 *ctx = ps_alloc32(716 + 88);
@@ -2677,8 +2692,9 @@ _Noreturn void ps_except32(Cpu *c, u32 code, u32 flags, u32 n, const u32 *args) 
     ctx[0] = 0x10003;
     for (int i=0;i<7;i++) ctx[39+i] = (u32)c->r[regs[i]];
     ctx[46] = rec[3]; ctx[48] = ps_flags(c); ctx[49] = (u32)c->r[RSP];
-    u64 snap[VEH_MAX]; int count = veh_snapshot(snap, VEH_MAX);
-    for (int i=0;i<count;i++) if ((i32)PS_CALL(c,snap[i],(u64)ep) == -1) goto resume;
+    u64 small[256]; int count = 0; u64 *snap = veh_snapshot(small, 256, &count);
+    for (int i=0;i<count;i++) if ((i32)PS_CALL(c,snap[i],(u64)ep) == -1) { if (snap != small) free(snap); goto resume; }
+    if (snap != small) free(snap);
     u32 chain = *(u32 *)host(c->r[RFS]);
     while (host(chain) >= c->stack_map && host(chain) <= c->stack_hi-8) {
         u32 *node = (void *)host(chain);
@@ -2714,10 +2730,11 @@ _Noreturn void ps_dispatch(Cpu *c, u8 *rec, u8 *ctx) {
     u64 ptrs[2] = {(u64)rec, (u64)ctx};
     u32 code, *flags = (u32 *)(void *)(rec + 4);
     memcpy(&code, rec, 4);
-    u64 vsnap[VEH_MAX];
-    int vn = veh_snapshot(vsnap, VEH_MAX);
+    u64 vsmall[256]; int vn = 0;
+    u64 *vsnap = veh_snapshot(vsmall, 256, &vn);
     for (int i = 0; i < vn; i++)
-        if (vsnap[i] && (c->walk = ctx, (i32)PS_CALL(c, vsnap[i], (u64)ptrs)) == -1) ps_restore(c, ctx);
+        if (vsnap[i] && (c->walk = ctx, (i32)PS_CALL(c, vsnap[i], (u64)ptrs)) == -1) { if (vsnap != vsmall) free(vsnap); ps_restore(c, ctx); }
+    if (vsnap != vsmall) free(vsnap);
     Frame *cb = c->frame;
     u8 walk[CTX_SIZE] __attribute__((aligned(16)));
     memcpy(walk, ctx, CTX_SIZE);
@@ -3332,17 +3349,19 @@ __attribute__((used)) u64 ps_native_api(u64 *regs, u32 id, const u64 *stack, u64
     for (int i = 0; i < 8; i++) c->x[i].q[0] = regs[8 + i];
     c->x[8].q[0] = 0;
     if (id>=API_AT && id-API_AT<api_count() && !strcmp(g_api[id-API_AT].name,"RaiseException")) {
-        u64 rec[19]={regs[0] | ((regs[1]&1)<<32),0,ret,regs[2]>15?15:regs[2]}, snap[VEH_MAX];
+        u64 rec[19]={regs[0] | ((regs[1]&1)<<32),0,ret,regs[2]>15?15:regs[2]}, small[256];
         if (regs[3]) memcpy(rec+4,(void *)regs[3],rec[3]*8);
         u64 ctx[0x390/8] __attribute__((aligned(16))) = {0x400003};
         memcpy(ctx+1,regs,64);
         ctx[19]=(u64)c->teb;ctx[30]=stack[-2];ctx[31]=ret;ctx[32]=(u64)stack;ctx[33]=ret;
         u64 ep[2]={(u64)rec,(u64)ctx};
-        int n=veh_snapshot(snap,VEH_MAX);
+        int n=0; u64 *snap=veh_snapshot(small,256,&n);
         for(int i=0;i<n;i++) if((i32)PS_CALL(c,snap[i],(u64)ep)==-1 && !(regs[1]&1)) {
+            if (snap != small) free(snap);
             c->r[RCX]=keep[0]; c->r[RDX]=keep[1]; c->r[R8]=keep[2]; c->r[R9]=keep[3]; c->r[RSP]=keep[4];
             return 0;
         }
+        if (snap != small) free(snap);
     }
     t_native_id = id;
     void *floor = c->temps;

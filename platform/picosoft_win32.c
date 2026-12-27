@@ -4116,6 +4116,7 @@ API(_get_wide_winmain_command_line) { (void)c; u16 *p = g_cmdw; bool q = false; 
 API(__getmainargs) { env_blocks(); PUT(i32, 0, g_argc); *P(u64, 1) = (u64)g_argv; *P(u64, 2) = (u64)g_cenv; return 0; }
 API(__wgetmainargs) { env_blocks(); PUT(i32, 0, g_argc); *P(u64, 1) = (u64)g_wargv; *P(u64, 2) = (u64)g_wenv; return 0; }
 API(_get_pgmptr) { *P(u64, 0) = (u64)g_argv[0]; return 0; }
+CONST(_ismbblead, 0)
 #include "picosoft_wow.inc"
 u64 ps_data_export(const char *n) {
     if (ps_bias) return data32(n);

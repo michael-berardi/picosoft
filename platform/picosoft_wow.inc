@@ -7,7 +7,7 @@ typedef struct {
 #define S(n, a) {#n, a, false}
 #define C(n, a) {#n, a, true}
 #define W32(n, a) S(n##A, a), S(n##W, a)
-static const Import32 imports32[] = {S(IsDBCSLeadByte, "i"),
+static const Import32 imports32[] = {C(_ismbblead,"i"), C(_lock,"i"), C(_unlock,"i"), C(strchr,"pi"), S(IsDBCSLeadByteEx,"ii"), S(MultiByteToWideChar,"iipipi"), S(WideCharToMultiByte,"iipipipp"), S(IsDBCSLeadByte, "i"),
                                      S(GetLastError, ""),
                                      S(SetLastError, "i"),
                                      S(ExitProcess, "i"),
@@ -107,6 +107,8 @@ static u64 data32(const char *name) {
     for (size_t i = 0; i < sizeof crt_names32 / sizeof *crt_names32; i++)
         if (!strcmp(name, crt_names32[i]))
             return (u64)(crt32 + i);
+    if (!strcmp(name,"__initenv")) return (u64)(crt32+3);
+    if (!strcmp(name,"__mb_cur_max")) {crt32[9]=1;return (u64)(crt32+9);}
     if (!strcmp(name, "_iob"))
         return (u64)(crt32 + 16);
     return 0;
@@ -142,6 +144,10 @@ u64 ps_api32(Cpu *c, const char *name, ApiFn fn, u32 *pop) {
 #define PTR(i) ((void *)ptr32(a[i]))
     if (!strncmp(name, "__p_", 4) && data32(name + 4))
         return data32(name + 4);
+    if (IS(_errno)) return (u64)(crt32+10);
+    if (IS(fputc)) return f_write(file32(a[1]),(u8 *)a,1)==1?(u8)a[0]:~0u;
+    if (IS(fwrite)) return a[1]?f_write(file32(a[3]),PTR(0),(u64)a[1]*a[2])/a[1]:0;
+    if (IS(vfprintf)) return f_print(c,file32(a[0]),ptr32(a[1]),false,PTR(2),true);
     if (IS(GetCommandLineA) || IS(GetCommandLineW))
         return crt32[7 + IS(GetCommandLineW)];
     if (IS(__getmainargs) || IS(__wgetmainargs)) {

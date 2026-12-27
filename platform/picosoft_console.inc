@@ -242,84 +242,7 @@ SECT const ApiDef def_cxx_dtor_ti = {"??1type_info@@UEAA@XZ", api_cxx_dtor_type_
 
 /* OLEAUT32 VariantCopy / SysStringByteLen / SysAllocStringByteLen live in picosoft_arch_apis.inc */
 
-/* ---- Per-thread APC queue & alertable waits ---- */
-typedef struct ApcItem {
-    u64 fn;
-    u64 a0, a1, a2;
-    int nargs; /* 1 = QueueUserAPC(param), 3 = FileIOCompletionRoutine(err, bytes, ov) */
-    struct ApcItem *next;
-} ApcItem;
-typedef struct ApcSlot {
-    u32 tid;
-    ApcItem *head, *tail;
-} ApcSlot;
-static pthread_mutex_t g_apc_mu = PTHREAD_MUTEX_INITIALIZER;
-static ApcSlot g_apc[128];
-
-static ApcSlot *apc_slot(u32 tid, bool create) {
-    for (int i = 0; i < 128; i++) if (g_apc[i].tid == tid) return &g_apc[i];
-    if (!create) return NULL;
-    for (int i = 0; i < 128; i++) if (!g_apc[i].tid) { g_apc[i].tid = tid; return &g_apc[i]; }
-    return NULL;
-}
-static bool apc_push(u32 tid, u64 fn, int nargs, u64 a0, u64 a1, u64 a2) {
-    if (!fn) return false;
-    ApcItem *it = malloc(sizeof *it);
-    if (!it) return false;
-    *it = (ApcItem){fn, a0, a1, a2, nargs, NULL};
-    pthread_mutex_lock(&g_apc_mu);
-    ApcSlot *s = apc_slot(tid, true);
-    if (!s) { pthread_mutex_unlock(&g_apc_mu); free(it); return false; }
-    if (s->tail) s->tail->next = it; else s->head = it;
-    s->tail = it;
-    pthread_mutex_unlock(&g_apc_mu);
-    pthread_mutex_lock(&g_lock);
-    wake_waiters();
-    pthread_mutex_unlock(&g_lock);
-    return true;
-}
-static bool apc_drain(Cpu *c) {
-    u32 tid = g_self_thread(c) ? g_self_thread(c)->id : 0;
-    pthread_mutex_lock(&g_apc_mu);
-    ApcSlot *s = apc_slot(tid, false);
-    ApcItem *list = s ? s->head : NULL;
-    if (s) s->head = s->tail = NULL;
-    pthread_mutex_unlock(&g_apc_mu);
-    if (!list) return false;
-    while (list) {
-        ApcItem *it = list;
-        list = it->next;
-        if (it->nargs == 1) PS_CALL(c, it->fn, it->a0);
-        else PS_CALL(c, it->fn, it->a0, it->a1, it->a2);
-        free(it);
-    }
-    return true;
-}
-API(QueueUserAPC) {
-    u64 fn = A(0), param = A(2);
-    HOBJ t = h_get(c, A(1), T_THREAD);
-    if (!t || !fn) return fail(c, t ? E_PARAM : E_HANDLE);
-    return apc_push(t->id, fn, 1, param, 0, 0) ? 1 : fail(c, E_MEM);
-}
-API(SleepEx) {
-    u32 ms = U(0), alert = U(1);
-    if (alert && apc_drain(c)) return 192; /* WAIT_IO_COMPLETION */
-    if (ms) api_Sleep(c);
-    if (alert && apc_drain(c)) return 192;
-    return 0;
-}
-API(WaitForSingleObjectEx) {
-    if (U(2) && apc_drain(c)) return 192;
-    u64 r = api_WaitForSingleObject(c);
-    if (U(2) && apc_drain(c)) return 192;
-    return r;
-}
-API(WaitForMultipleObjectsEx) {
-    if (U(4) && apc_drain(c)) return 192;
-    u64 r = api_WaitForMultipleObjects(c);
-    if (U(4) && apc_drain(c)) return 192;
-    return r;
-}
+/* Per-thread APC queue & alertable waits live in picosoft_win32.c */
 
 /* ---- ReadFileEx / WriteFileEx ---- */
 static u64 file_rw_ex(Cpu *c, bool wr) {
@@ -355,7 +278,7 @@ static u64 file_rw_ex(Cpu *c, bool wr) {
     }
     ov[0] = err ? nt_of(err) : 0;
     ov[1] = done;
-    if (cb) apc_push(g_self_thread(c) ? g_self_thread(c)->id : 0, cb, 3, err, done, ov_addr);
+    if (cb) apc_push_obj(c->thread, cb, 3, err, done, ov_addr);
     set_err(c, 0);
     return 1;
 }
@@ -497,7 +420,7 @@ static u64 nt_rw(Cpu *c, bool wr) {
     }
     nt_done(io, st_code, done);
     if (ev) signal_obj(ev, true);
-    if (apc_fn && !st_code) apc_push(g_self_thread(c) ? g_self_thread(c)->id : 0, apc_fn, 3, apc_ctx, (u64)io, 0);
+    if (apc_fn && !st_code) apc_push_obj(c->thread, apc_fn, 3, apc_ctx, (u64)io, 0);
     return st_code;
 }
 API(NtReadFile) { return nt_rw(c, false); }
@@ -860,12 +783,7 @@ API(_flsbuf) {
     pthread_mutex_unlock(&f->m);
     return (u64)(i64)r;
 }
-API(_umask) {
-    u32 m = U(0);
-    mode_t pm = (m & 0x80u) ? 0222 : 0;
-    mode_t old = umask(pm);
-    return (old & 0200) ? 0x80u : 0u;
-}
+/* _umask lives in picosoft_runtimes.inc */
 API(_creat) {
     const char *w = P(char, 0);
     if (!w) { set_errno(c, EINVAL); return (u64)(i64)-1; }
@@ -981,7 +899,9 @@ static i64 crt_spawn(Cpu *c, int mode, const char *cmdname, char *const *argv, c
     }
     /* _P_WAIT (0) or _P_OVERLAY (2) */
     pthread_mutex_lock(&g_lock);
-    while (!o->signaled) pthread_cond_wait(&g_cond, &g_lock);
+    o->waiters++;
+    while (!o->signaled) ps_cond_wait(&o->cv, &g_lock);
+    o->waiters--;
     u32 code = o->exit;
     pthread_mutex_unlock(&g_lock);
     obj_drop(o);
@@ -1477,20 +1397,7 @@ API(InitSecurityInterfaceA) { (void)c; pthread_once(&g_sec_tbl_once, sec_tbl_ini
 API(InitSecurityInterfaceW) { (void)c; pthread_once(&g_sec_tbl_once, sec_tbl_init); return (u64)g_sec_tbl_w; }
 
 /* ---- crypt32.dll CertGetEnhancedKeyUsage / CertGetIntendedKeyUsage ---- */
-API(CertGetEnhancedKeyUsage) {
-    WinCertContext *ctx = P(WinCertContext, 0);
-    u8 *out = P(u8, 2);
-    u32 *pcb = P(u32, 3);
-    if (!ctx || !pcb) return fail(c, E_PARAM);
-    /* No EKU restriction => Windows returns TRUE with cUsageIdentifier = 0 and GetLastError() = CRYPT_E_NOT_FOUND */
-    u32 need_sz = 16; /* sizeof(CERT_ENHKEY_USAGE) on x64 */
-    if (!out) { *pcb = need_sz; set_err(c, 0x80092004u); return 1; }
-    if (*pcb < need_sz) { *pcb = need_sz; return fail(c, E_MORE); }
-    memset(out, 0, need_sz);
-    *pcb = need_sz;
-    set_err(c, 0x80092004u); /* CRYPT_E_NOT_FOUND: valid for all uses */
-    return 1;
-}
+/* CertGetEnhancedKeyUsage lives in picosoft_runtimes.inc */
 API(CertGetIntendedKeyUsage) {
     WinCertContext *ctx = P(WinCertContext, 1);
     u8 *out = P(u8, 2);
@@ -1644,47 +1551,13 @@ API(WSAEnumNetworkEvents) {
     if (g_evsel_wake[1] >= 0) (void)!write(g_evsel_wake[1], "x", 1);
     return 0;
 }
-AW(WSAAddressToString) {
-    const u8 *sa = P(u8, 0);
-    u32 *plen = P(u32, 4);
-    if (!sa || !plen) { set_err(c, 10014); return (u64)(i64)-1; }
-    u16 af = *(const u16 *)sa;
-    char buf[128] = "";
-    if (af == 2) {
-        u16 port = ntohs(*(const u16 *)(sa + 2));
-        char ip[64];
-        inet_ntop(AF_INET, sa + 4, ip, sizeof ip);
-        if (port) snprintf(buf, sizeof buf, "%s:%u", ip, port);
-        else snprintf(buf, sizeof buf, "%s", ip);
-    } else if (af == 23) {
-        u16 port = ntohs(*(const u16 *)(sa + 2));
-        char ip[64];
-        inet_ntop(AF_INET6, sa + 8, ip, sizeof ip);
-        if (port) snprintf(buf, sizeof buf, "[%s]:%u", ip, port);
-        else snprintf(buf, sizeof buf, "%s", ip);
-    } else { set_err(c, 10047); return (u64)(i64)-1; }
-    u32 need_u = str_units(W, buf);
-    if (!A(3) || *plen < need_u) { *plen = need_u; set_err(c, 10014); return (u64)(i64)-1; }
-    str_out(W, A(3), *plen, buf);
-    *plen = need_u;
-    return 0;
-}
+/* WSAAddressToString lives in picosoft_runtimes.inc */
 API(gethostbyaddr) {
     struct hostent *h = gethostbyaddr(P(void, 0), I(1), af_host(U(2)));
     if (!h) { set_err(c, 11001); return 0; }
     return (u64)h;
 }
-API(GetHostNameW) {
-    char b[256];
-    if (gethostname(b, sizeof b)) { set_err(c, 10022); return (u64)(i64)-1; }
-    u32 n = str_units(true, b);
-    if (!A(0) || U(1) < n) { set_err(c, 10014); return (u64)(i64)-1; }
-    str_out(true, A(0), U(1), b);
-    return 0;
-}
-
-/* ---- iphlpapi if_nametoindex ---- */
-API(if_nametoindex) { return A(0) ? (u64)if_nametoindex(P(char, 0)) : 0; }
+/* GetHostNameW and if_nametoindex live in picosoft_runtimes.inc */
 
 /* ---- CRT _findfirst / _findnext / _findclose / _byteswap / freopen_s / _getch ---- */
 static void crt_find_fill(const char *dir, const char *name, u8 *out, bool w, bool sz64) {
@@ -1814,24 +1687,7 @@ API(IsWellKnownSid) {
     u32 l = sid_len(ref);
     return sid_len(sid) == l && !memcmp(sid, ref, l);
 }
-API(MapViewOfFileEx) {
-    HOBJ o = h_get(c, A(0), T_MAP);
-    u64 off = (u64)U(2) << 32 | U(3), n = A(4), want = A(5);
-    if (!o) return 0;
-    if (off >= o->size) return fail(c, E_PARAM);
-    if (!n) n = o->size - off;
-    if (n > o->size - off) return fail(c, E_PARAM);
-    u64 pre = off & (g_pg - 1);
-    if (want && (want & (g_pg - 1))) return fail(c, E_PARAM);
-    bool wr = U(1) & 2, cow = (U(1) & 1) && !(U(1) & 2);
-    void *p = mmap((void *)want, n + pre, PROT_READ | (wr || cow ? PROT_WRITE : 0), cow ? MAP_PRIVATE : MAP_SHARED, o->fd, (off_t)(off - pre));
-    if (p == MAP_FAILED) return fail_errno(c);
-    if (want && (u64)p != want) { munmap(p, n + pre); return fail(c, 487); /* ERROR_INVALID_ADDRESS */ }
-    u64 rlen = (n + pre + g_pg - 1) & ~(g_pg - 1);
-    region_add((u64)p, rlen, wr ? 4 : 2, 0x40000, true, o);
-    o = NULL;
-    return (u64)p + pre;
-}
+/* MapViewOfFileEx lives in picosoft_runtimes.inc */
 
 /* ---- GetLogicalProcessorInformationEx ---- */
 API(GetLogicalProcessorInformationEx) {
@@ -1975,12 +1831,10 @@ API(NtWaitForSingleObject) {
         else if (v < 0) ms = (u32)((-v) / 10000);
         else { i64 d = v - (i64)now_ft(); ms = d > 0 ? (u32)(d / 10000) : 0; }
     }
-    if (alert && apc_drain(c)) return 0x000000C0u; /* STATUS_USER_APC */
-    u64 sr0 = c->r[RCX], sr1 = c->r[RDX];
-    c->r[RCX] = h; c->r[RDX] = ms;
-    u64 r = api_WaitForSingleObject(c);
-    c->r[RCX] = sr0; c->r[RDX] = sr1;
-    if (alert && apc_drain(c)) return 0x000000C0u;
+    HOBJ o = h_get(c, h, 0);
+    if (!o) return 0xC0000008u;
+    u32 r = wait_objs_ex(c, &o, 1, false, ms, alert);
+    if (r == 192) return 0x000000C0u; /* STATUS_USER_APC */
     if (r == 0) return 0;
     if (r == 0x80) return 0x80; /* STATUS_ABANDONED_WAIT_0 */
     if (r == 258) return 258;   /* STATUS_TIMEOUT */
@@ -2215,6 +2069,17 @@ API(NtQuerySystemInformation) {
         memcpy(out, &arch, 2);
         return 0;
     }
+    case 8: { /* SystemProcessorPerformanceInformation (48 bytes per CPU) */
+        int ncpu = (int)sysconf(_SC_NPROCESSORS_ONLN);
+        if (ncpu < 1) ncpu = 1;
+        u32 need_sz = (u32)ncpu * 48u;
+        PUT(u32, 3, need_sz);
+        if (!out || len < need_sz) return 0xC0000004u;
+        memset(out, 0, need_sz);
+        u64 up = now_ns() / 100;
+        for (int i = 0; i < ncpu; i++) memcpy(out + (size_t)i * 48, &up, 8);
+        return 0;
+    }
     }
     return 0xC0000003u;
 }
@@ -2255,6 +2120,30 @@ API(NtQueryInformationProcess) {
         memset(out, 0, 16);
         memcpy(out, &l16, 2); memcpy(out + 2, &ml16, 2); memcpy(out + 8, &ptr, 8);
         str_out(true, ptr, chars + 1, buf);
+        return 0;
+    }
+    case 31: { /* ProcessDebugFlags */
+        PUT(u32, 4, 4);
+        if (!out || len < 4) return 0xC0000004u;
+        u32 v = 1; memcpy(out, &v, 4);
+        return 0;
+    }
+    case 36: { /* ProcessCookie */
+        PUT(u32, 4, 4);
+        if (!out || len < 4) return 0xC0000004u;
+        u32 v = (u32)getpid() ^ 0xA5A55A5Au; memcpy(out, &v, 4);
+        return 0;
+    }
+    case 43: { /* ProcessImageFileNameWin32 */
+        char *w = win_path(c, ps_opt.exe);
+        u32 nunits = str_units(true, w), nbytes = (nunits - 1) * 2, need_sz = 16 + nunits * 2;
+        PUT(u32, 4, need_sz);
+        if (!out || len < need_sz) return 0xC0000004u;
+        u16 ulen = (u16)nbytes, umax = (u16)(nunits * 2);
+        u64 ptr = (u64)(out + 16);
+        memset(out, 0, 16);
+        memcpy(out, &ulen, 2); memcpy(out + 2, &umax, 2); memcpy(out + 8, &ptr, 8);
+        str_out(true, ptr, nunits, w);
         return 0;
     }
     }

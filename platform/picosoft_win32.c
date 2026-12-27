@@ -675,7 +675,7 @@ static u64 open_file(Cpu *c, char *w, u32 acc, u32 disp, u32 fl) {
 AW(CreateFile) { return open_file(c, str_in(c, W, A(0)), U(1), U(4), U(5)); }
 static u32 status_of(u32 e) { return e == 0 ? 0 : e == E_NOFILE ? 0xC0000034 : e == E_NOPATH ? 0xC000003A : e == E_ACCESS ? 0xC0000022 : e == E_EXISTS || e == E_AEXISTS ? 0xC0000035 : e == E_DIR ? 0xC0000103 : e == E_NOTEMPTY ? 0xC0000101 : e == E_PARAM ? 0xC000000D : e == E_HANDLE ? 0xC0000008 : 0xC0070000u | e; }
 static u32 dos_of(u32 s) {
-    static const struct { u32 s; u32 e; } t[] = {{0, 0}, {0xC0000034, 2}, {0xC000003A, 3}, {0xC0000022, 5}, {0xC0000035, 183}, {0xC0000103, 267}, {0xC0000101, 145}, {0xC000000D, 87}, {0xC0000008, 6}, {0xC0000017, 8}, {0xC0000003, 87}, {0xC0000002, 1}, {0xC00000BA, 5}, {0xC0000120, 995}, {0xC0000043, 32}, {0x103, 997}};
+    static const struct { u32 s; u32 e; } t[] = {{0, 0}, {0xC0000034, 2}, {0xC000003A, 3}, {0xC0000022, 5}, {0xC0000035, 183}, {0xC0000103, 267}, {0xC0000101, 145}, {0xC000000D, 87}, {0xC0000008, 6}, {0xC0000017, 8}, {0xC0000003, 87}, {0xC0000002, 1}, {0xC00000BA, 5}, {0xC0000120, 995}, {0xC0000043, 32}, {0x103, 997}, {0xC0000011, 38}, {0xC000014B, 109}, {0x80000006, 18}, {0x80000005, 234}, {0xC0000023, 122}, {0xC0000004, 24}, {0xC000004F, 282}};
     for (size_t i = 0; i < sizeof t / sizeof *t; i++) if (t[i].s == s) return t[i].e;
     return (s & 0xFFFF0000u) == 0xC0070000u ? s & 0xffff : 317;
 }
@@ -1762,7 +1762,6 @@ static u32 wait_objs(Cpu *c, Obj **o, u32 n, bool all, u32 ms) {
     return r;
 }
 API(WaitForSingleObject) { HOBJ o = h_get(c, A(0), 0); if (!o) return 0xffffffff; return wait_objs(c, &o, 1, false, U(1)); }
-ALIAS(WaitForSingleObjectEx, WaitForSingleObject)
 API(WaitForMultipleObjects) {
     Obj *o[64];
     u32 n = U(0);
@@ -1777,7 +1776,6 @@ API(WaitForMultipleObjects) {
     for (u32 i = 0; i < n; i++) h_put(o[i]);
     return r;
 }
-ALIAS(WaitForMultipleObjectsEx, WaitForMultipleObjects)
 /* ---- who runs the program, and who may use what it makes ---- */
 /* The user and group are the host's: S-1-22-1-uid and S-1-22-2-gid, the way Samba writes Unix accounts. A program is an ordinary user
  * unless the host runs it as root. Everything here only tells; what the user may do is up to the host. */
@@ -2464,9 +2462,7 @@ API(GetCurrentProcessId) { return (u32)getpid(); }
 API(GetProcessId) { HOBJ o = h_get(c, A(0), T_PROC); return !o ? 0 : o == &g_self_proc ? (u32)getpid() : (u32)o->pid; }
 API(OpenThread) { u32 id = U(2); pthread_mutex_lock(&g_lock); Obj *f = NULL; for (u32 i = 0; i < g_hn; i++) if (g_h[i] && g_h[i]->type == T_THREAD && g_h[i]->id == id) f = g_h[i]; pthread_mutex_unlock(&g_lock); if (id == tid(c)) f = c->thread; return f ? h_add(f) : fail(c, E_PARAM); }
 API(Sleep) { u32 ms = U(0); if (!ms) sched_yield(); else if (ms == 0xffffffff) for (;;) pause(); else { struct timespec t = {ms / 1000, (long)(ms % 1000) * 1000000}; while (nanosleep(&t, &t) && errno == EINTR) {} } return 0; }
-ALIAS(SleepEx, Sleep)
 API(SwitchToThread) { sched_yield(); return 1; }
-CONST(QueueUserAPC, 0)
 /* Thread-local slots: 64 in the TEB, 1024 more behind it */
 static u8 g_tls[1088], g_fls[128];
 static u64 g_fls_cb[128];
@@ -4262,6 +4258,7 @@ API(__wgetmainargs) { env_blocks(); PUT(i32, 0, g_argc); *P(u64, 1) = (u64)g_war
 API(_get_pgmptr) { *P(u64, 0) = (u64)g_argv[0]; return 0; }
 CONST(_ismbblead, 0)
 #include "picosoft_wow.inc"
+static u64 api___timezone(Cpu *c); static u64 api___daylight(Cpu *c); static u64 api___tzname(Cpu *c);
 u64 ps_data_export(const char *n) {
     if (ps_bias) return data32(n);
     static u64 iob;
@@ -4278,6 +4275,11 @@ u64 ps_data_export(const char *n) {
     if (!strcmp(n, "_iob")) return (u64)g_iob;
     if (!strcmp(n, "_environ") || !strcmp(n, "__initenv")) { env_blocks(); return (u64)&g_cenv; }
     if (!strcmp(n, "_wenviron") || !strcmp(n, "__winitenv")) { env_blocks(); return (u64)&g_wenv; }
+    if (!strcmp(n, "_timezone")) return api___timezone(NULL);
+    if (!strcmp(n, "_daylight")) return api___daylight(NULL);
+    if (!strcmp(n, "_tzname")) return api___tzname(NULL);
+    if (!strcmp(n, "_pgmptr")) return (u64)&g_argv[0];
+    if (!strcmp(n, "_wpgmptr")) return (u64)&g_wargv[0];
     if (!strcmp(n, "_pctype")) { for (u32 i = 0; i < 128; i++) ctab[i + 1] = (u16)ctype16(i); ctp = (u64)(ctab + 1); return (u64)&ctp; }
     (void)iob;
     return 0;

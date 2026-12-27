@@ -63,3 +63,5 @@ Unreleased. **21 fixed, 28 left.** Each numbered row tracks one finding or relat
 ### Roadmap cross-reference
 
 Tier 0: 01–17, 23–38, 41–42, 45–47. Tier 1: 13–21, 28–34, 38–44, 46. Tier 2: 19–22, 41–44. Tier 3: 44, 48. Performance: 13, 21–22, 34–35, 38, 40, 49.
+
+See [program checks and baseline measurements](COMPATIBILITY.md) for the current headless test scope.

@@ -94,6 +94,7 @@ void ps_random(void *p, size_t n);
 _Noreturn void ps_throw(Cpu *c, u32 code, u64 addr, int write);
 void ps_signals(void);
 u32 ps_flags(Cpu *c);
+u64 ps_arm_pf_mask(void);
 /* Argument n of the running API call (Win64 convention). */
 static inline u64 ps_arg(const Cpu *c, int n) {
     if (ps_bias) return c->args32[n];

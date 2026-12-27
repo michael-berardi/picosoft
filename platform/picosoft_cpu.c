@@ -35,6 +35,7 @@
 #endif
 #ifdef __APPLE__
 #include <libkern/OSCacheControl.h>
+#include <sys/sysctl.h>
 #endif
 
 typedef __int128 i128;
@@ -2227,6 +2228,11 @@ static bool native_fault(Cpu *c, u64 *x, u64 *fp, u64 *lr, u64 *sp, u64 *pc, u32
 #endif
 /* Windows keeps a page of system facts and clocks at 0x7FFE0000. The page is filled when it is read:
  * some hosts keep that address for themselves, so reads of it are carried out here. */
+#if defined(__aarch64__)
+#include "picosoft_arm_sysreg.inc"
+#else
+u64 ps_arm_pf_mask(void) { return 0; }
+#endif
 #define SHARED 0x7FFE0000ull
 static u8 g_shared[0x1000];
 static atomic_flag g_shared_spin = ATOMIC_FLAG_INIT;
@@ -2248,6 +2254,15 @@ static void shared_fill(u8 *o) {
     for (size_t i = 0; root[i]; i++) o[0x30 + 2 * i] = (u8)root[i];
     memcpy(o + 0x260, v, 9);
     memcpy(o + 0x26C, &major, 4);
+#if defined(__aarch64__)
+    if (ps_exe && ps_exe->machine == 0xAA64) {
+        u16 acpu[2] = {0xAA64, 0xAA64};
+        memcpy(o + 0x2C, acpu, 4);
+        u64 pf = g_arm_feat.pf_mask;
+        for (int i = 0; i < 64; i++) o[0x274 + i] = (u8)((pf >> i) & 1);
+        return;
+    }
+#endif
     for (int i = 0; i < 64; i++) o[0x274 + i] = i == 6 || i == 8 || i == 10 || i == 12 || i == 13 || i == 14 || i == 23 || i == 36 || i == 37 || i == 38;
 }
 #if defined(__aarch64__)
@@ -2286,10 +2301,12 @@ static void on_signal(int sig, siginfo_t *si, void *ucv) {
     (void)uc;
     if (!c || !c->live) { signal(sig, SIG_DFL); return; }
     int w = 0;
+    u32 fcode = sig == SIGFPE ? 0xC0000094 : sig == SIGILL ? 0xC000001D : sig == SIGTRAP ? 0x80000003 : 0xC0000005;
 #if defined(__APPLE__) && defined(__aarch64__)
     u64 pc = uc->uc_mcontext->__ss.__pc;
     w = uc->uc_mcontext->__es.__esr >> 6 & 1;
     if (sig == SIGTRAP && c->native && teb_step(pc, uc->uc_mcontext->__ss.__x, (u64)c->teb)) { uc->uc_mcontext->__ss.__pc += 4; return; }
+    if (sig == SIGILL && c->native && !(pc & 3) && arm_sysreg_step(*(const u32 *)pc, uc->uc_mcontext->__ss.__x, &uc->uc_mcontext->__ss.__fp, &uc->uc_mcontext->__ss.__lr, (u64)c->teb, &fcode)) { uc->uc_mcontext->__ss.__pc += 4; return; }
     if (sig != SIGTRAP && !w && (u64)si->si_addr - SHARED < sizeof g_shared && shared_read(*(u32 *)pc, (u64)si->si_addr, uc->uc_mcontext->__ss.__x)) { uc->uc_mcontext->__ss.__pc += 4; return; }
 #elif defined(__linux__) && defined(__aarch64__)
     u64 pc = uc->uc_mcontext.pc;
@@ -2302,6 +2319,7 @@ static void on_signal(int sig, siginfo_t *si, void *ucv) {
         p += e->head.size;
     }
     if (sig == SIGTRAP && c->native && teb_step(pc, (u64 *)uc->uc_mcontext.regs, (u64)c->teb)) { uc->uc_mcontext.pc += 4; return; }
+    if (sig == SIGILL && c->native && !(pc & 3) && arm_sysreg_step(*(const u32 *)pc, (u64 *)uc->uc_mcontext.regs, (u64 *)uc->uc_mcontext.regs + 29, (u64 *)uc->uc_mcontext.regs + 30, (u64)c->teb, &fcode)) { uc->uc_mcontext.pc += 4; return; }
     if (sig == SIGSEGV && !w && (u64)si->si_addr - SHARED < sizeof g_shared && shared_read(*(u32 *)pc, (u64)si->si_addr, (u64 *)uc->uc_mcontext.regs)) { uc->uc_mcontext.pc += 4; return; }
 #else
     u64 pc = 0;
@@ -2310,7 +2328,7 @@ static void on_signal(int sig, siginfo_t *si, void *ucv) {
 #endif
     if (sig != SIGTRAP && (u64)si->si_addr - SHARED < sizeof g_shared && shared_map()) return;
 #endif
-    c->fcode = sig == SIGFPE ? 0xC0000094 : sig == SIGILL ? 0xC000001D : sig == SIGTRAP ? 0x80000003 : 0xC0000005;
+    c->fcode = fcode;
     c->faddr = (u64)si->si_addr;
     c->fwrite = w;
     if (c->native) {
@@ -2343,6 +2361,9 @@ static void on_signal(int sig, siginfo_t *si, void *ucv) {
 #endif
 }
 void ps_signals(void) {
+#if defined(__aarch64__)
+    arm_features_init();
+#endif
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
     sa.sa_sigaction = on_signal;
@@ -3354,8 +3375,37 @@ static u8 *arm_reachable(Module *m, const u8 *file, size_t len, u32 section, u32
         const u8 *e=m->base+m->exp_rva;u32 f=rd32(e+28),n=rd32(e+20);
         if(in_image(m,f,n*4ull))for(u32 i=0;i<n;i++)SEED(rd32(m->base+f+4*i)-va);
     }
+    const u8 *op=co+20; u32 ndir=rd32(op+108);
+    if(ndir>5) {
+        u32 rr=rd32(op+112+40), rs=rd32(op+112+44);
+        if(rs && in_image(m,rr,rs)) {
+            for(u32 off=0; off+8<=rs; ) {
+                u32 page=rd32(m->base+rr+off), blk=rd32(m->base+rr+off+4);
+                if(blk<8 || off+blk>rs) break;
+                for(u32 j=8; j+2<=blk; j+=2) {
+                    u16 ent=rd16(m->base+rr+off+j);
+                    if((ent>>12)==10) {
+                        u32 loc=page+(ent&0xfff);
+                        if(in_image(m,loc,8)) {
+                            u64 val=rd64(m->base+loc);
+                            if(val>=(u64)m->base+va && val<(u64)m->base+va+size) SEED(val-((u64)m->base+va));
+                        }
+                    }
+                }
+                off+=blk;
+            }
+        }
+    }
     while(top) {
         u32 k=todo[--top], ins=rd32(m->base+va+k*4);
+        if((ins&0x9f000000u)==0x90000000u && k+2<words) {
+            u32 rd=ins&31u, ins2=rd32(m->base+va+(k+1)*4), ins3=rd32(m->base+va+(k+2)*4);
+            if((ins2&0xffc003ffu)==(0x91000000u|(rd<<5)|rd) && (ins3&0xffdfffffu)==(0xd61f0000u|(rd<<5))) {
+                u32 imm21=(((ins>>5)&0x7ffffu)<<2)|((ins>>29)&3u);
+                i64 target=(i64)((va+k*4)&~4095u)+((i64)((i32)(imm21<<11)>>11)<<12)+((ins2>>10)&0xfffu);
+                if(target>=(i64)va && target<(i64)(va+size)) SEED((u32)(target-va));
+            }
+        }
         if((ins&0x7c000000)==0x14000000) {
             SEED(k*4+((i32)(ins<<6)>>4));
             if(!(ins>>31))continue;

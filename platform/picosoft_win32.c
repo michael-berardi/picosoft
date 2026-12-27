@@ -2889,7 +2889,7 @@ CONST(UpdateProcThreadAttribute, 1) CONST(DeleteProcThreadAttributeList, 0)
 API(IsWow64Process) { PUT(u32, 1, !!ps_bias); return 1; }
 API(IsProcessorFeaturePresent) {
     u32 f = U(0);
-    if (c->native) return f == 12 || f == 23 || f == 29 || f == 30 || f == 31 || f == 34;
+    if (c->native) return f < 64 && ((ps_arm_pf_mask() >> f) & 1);
     return f == 2 || f == 28 || f == 32 || f == 42 || f == 6 || f == 8 || f == 10 || f == 12 || f == 13 || f == 14 || f == 23 || f == 36 || f == 37 || f == 38;
 }
 /* A snapshot shows the program itself; processes of the host are not its business. */

@@ -16,6 +16,7 @@ API void *AddVectoredExceptionHandler(unsigned, int (*)(unsigned **));
 API void RaiseException(unsigned, unsigned, unsigned, U *);
 static int handler(unsigned **p) {
     if (**p == 0xe1234567) return -1;
+    if (**p == 0xc0000096) { ((U *)p[1])[33] += 4; ((U *)p[1])[1] = 0x55aa; return -1; }
     if (**p != 0xc0000005) return 0;
     U *ctx = (U *)p[1];
     if (ctx[34] != 123 || ctx[35] != 123) return 0;
@@ -71,5 +72,13 @@ void entry(void) {
     U thread = CreateThread(0, 0, worker, 0, 0, 0);
     if (!thread || WaitForSingleObject(thread, 3000) || !GetExitCodeThread(thread, &code) || code != 17 || marker != 3)
         ExitProcess(5);
+    U el = 123, isar0 = 0;
+    __asm__ volatile("mrs %0, CurrentEL" : "=r"(el));
+    if (el != 0) ExitProcess(9);
+    __asm__ volatile("mrs %0, ID_AA64ISAR0_EL1" : "=r"(isar0));
+    (void)isar0;
+    register U priv __asm__("x0") = 0;
+    __asm__ volatile("mrs x0, SCTLR_EL1" : "+r"(priv));
+    if (priv != 0x55aa) ExitProcess(10);
     ExitProcess(0);
 }

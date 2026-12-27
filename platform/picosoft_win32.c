@@ -44,6 +44,7 @@
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/time.h>
 #include <sys/uio.h>
 #include <sys/un.h>
@@ -4260,6 +4261,7 @@ API(__getmainargs) { env_blocks(); PUT(i32, 0, g_argc); *P(u64, 1) = (u64)g_argv
 API(__wgetmainargs) { env_blocks(); PUT(i32, 0, g_argc); *P(u64, 1) = (u64)g_wargv; *P(u64, 2) = (u64)g_wenv; return 0; }
 API(_get_pgmptr) { *P(u64, 0) = (u64)g_argv[0]; return 0; }
 CONST(_ismbblead, 0)
+#include "picosoft_arch_apis.inc"
 #include "picosoft_wow.inc"
 u64 ps_data_export(const char *n) {
     if (ps_bias) return data32(n);

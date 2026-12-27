@@ -2163,24 +2163,31 @@ typedef struct Patch { u64 pc; u32 insn; } Patch;
 typedef struct PatchTab { u32 n; Patch e[]; } PatchTab;
 static _Atomic(PatchTab *) g_patch_tab;
 static pthread_mutex_t g_patch_mu = PTHREAD_MUTEX_INITIALIZER;
-static bool teb_step(u64 pc, u64 *x, u64 teb) { /* carries out an instruction that named the TEB register */
+static bool teb_exec(u32 i, u64 *x, u64 *fp, u64 *lr, u64 teb, bool mem_only) {
+    u32 d = i & 31, imm = i >> 10 & 4095;
+    u64 v = 0;
+    if (!mem_only && (i & 0xFFFFFFE0u) == 0xAA1203E0u) v = teb;                       /* mov xd, x18 */
+    else if (!mem_only && (i & 0xFFC003E0u) == (0x91000000u | (18u << 5))) v = teb + imm; /* add xd, x18, #n */
+    else if ((i & 0xFFC003E0u) == (0xF9400000u | (18u << 5))) v = *(u64 *)(teb + imm * 8); /* ldr x */
+    else if ((i & 0xFFC003E0u) == (0xB9400000u | (18u << 5))) v = *(u32 *)(teb + imm * 4); /* ldr w */
+    else if ((i & 0xFFC003E0u) == (0x79400000u | (18u << 5))) v = *(u16 *)(teb + imm * 2); /* ldrh w */
+    else if ((i & 0xFFC003E0u) == (0x39400000u | (18u << 5))) v = *(u8 *)(teb + imm);      /* ldrb w */
+    else if ((i & 0xFFC003E0u) == (0xF9000000u | (18u << 5))) { *(u64 *)(teb + imm * 8) = d == 31 ? 0 : d == 29 ? *fp : d == 30 ? *lr : x[d]; return true; }
+    else if ((i & 0xFFC003E0u) == (0xB9000000u | (18u << 5))) { *(u32 *)(teb + imm * 4) = d == 31 ? 0 : (u32)(d == 29 ? *fp : d == 30 ? *lr : x[d]); return true; }
+    else if ((i & 0xFFC003E0u) == (0x79000000u | (18u << 5))) { *(u16 *)(teb + imm * 2) = d == 31 ? 0 : (u16)(d == 29 ? *fp : d == 30 ? *lr : x[d]); return true; }
+    else if ((i & 0xFFC003E0u) == (0x39000000u | (18u << 5))) { *(u8 *)(teb + imm) = d == 31 ? 0 : (u8)(d == 29 ? *fp : d == 30 ? *lr : x[d]); return true; }
+    else return false;
+    if (d < 29) x[d] = v; else if (d == 29) *fp = v; else if (d == 30) *lr = v;
+    return true;
+}
+static bool teb_step(u64 pc, u64 *x, u64 *fp, u64 *lr, u64 teb) { /* carries out an instruction that named the TEB register */
     PatchTab *pt = atomic_load_explicit(&g_patch_tab, memory_order_acquire);
     if (!pt) return false;
     for (u32 lo = 0, hi = pt->n; lo < hi;) {
         u32 mid = (lo + hi) / 2;
         if (pt->e[mid].pc < pc) { lo = mid + 1; continue; }
         if (pt->e[mid].pc > pc) { hi = mid; continue; }
-        u32 i = pt->e[mid].insn, d = i & 31, imm = i >> 10 & 4095;
-        u64 v;
-        if ((i & 0xFFE0FFE0) == 0xAA0003E0) v = teb;                                  /* mov xd, x18 */
-        else if ((i & 0xFFC00000) == 0x91000000) v = teb + imm;                       /* add xd, x18, #n */
-        else if ((i & 0xFFC00000) == 0xF9400000) v = *(u64 *)(teb + imm * 8);         /* ldr x */
-        else if ((i & 0xFFC00000) == 0xB9400000) v = *(u32 *)(teb + imm * 4);         /* ldr w */
-        else if ((i & 0xFFC00000) == 0xF9000000) { *(u64 *)(teb + imm * 8) = d == 31 ? 0 : x[d]; return true; }
-        else if ((i & 0xFFC00000) == 0xB9000000) { *(u32 *)(teb + imm * 4) = d == 31 ? 0 : (u32)x[d]; return true; }
-        else return false;
-        if (d != 31) x[d] = v;
-        return true;
+        return teb_exec(pt->e[mid].insn, x, fp, lr, teb, false);
     }
     return false;
 }
@@ -2305,7 +2312,8 @@ static void on_signal(int sig, siginfo_t *si, void *ucv) {
 #if defined(__APPLE__) && defined(__aarch64__)
     u64 pc = uc->uc_mcontext->__ss.__pc;
     w = uc->uc_mcontext->__es.__esr >> 6 & 1;
-    if (sig == SIGTRAP && c->native && teb_step(pc, uc->uc_mcontext->__ss.__x, (u64)c->teb)) { uc->uc_mcontext->__ss.__pc += 4; return; }
+    if (sig == SIGTRAP && c->native && teb_step(pc, uc->uc_mcontext->__ss.__x, &uc->uc_mcontext->__ss.__fp, &uc->uc_mcontext->__ss.__lr, (u64)c->teb)) { uc->uc_mcontext->__ss.__pc += 4; return; }
+    if ((sig == SIGSEGV || sig == SIGBUS) && c->native && !(pc & 3) && (u64)si->si_addr < 0x4000 && teb_exec(*(const u32 *)pc, uc->uc_mcontext->__ss.__x, &uc->uc_mcontext->__ss.__fp, &uc->uc_mcontext->__ss.__lr, (u64)c->teb, true)) { uc->uc_mcontext->__ss.__pc += 4; return; }
     if (sig == SIGILL && c->native && !(pc & 3) && arm_sysreg_step(*(const u32 *)pc, uc->uc_mcontext->__ss.__x, &uc->uc_mcontext->__ss.__fp, &uc->uc_mcontext->__ss.__lr, (u64)c->teb, &fcode)) { uc->uc_mcontext->__ss.__pc += 4; return; }
     if (sig != SIGTRAP && !w && (u64)si->si_addr - SHARED < sizeof g_shared && shared_read(*(u32 *)pc, (u64)si->si_addr, uc->uc_mcontext->__ss.__x)) { uc->uc_mcontext->__ss.__pc += 4; return; }
 #elif defined(__linux__) && defined(__aarch64__)
@@ -2318,7 +2326,8 @@ static void on_signal(int sig, siginfo_t *si, void *ucv) {
         if (e->head.magic == FPSIMD_MAGIC && e->head.size >= sizeof *fpstate) fpstate = (void *)p;
         p += e->head.size;
     }
-    if (sig == SIGTRAP && c->native && teb_step(pc, (u64 *)uc->uc_mcontext.regs, (u64)c->teb)) { uc->uc_mcontext.pc += 4; return; }
+    if (sig == SIGTRAP && c->native && teb_step(pc, (u64 *)uc->uc_mcontext.regs, (u64 *)uc->uc_mcontext.regs + 29, (u64 *)uc->uc_mcontext.regs + 30, (u64)c->teb)) { uc->uc_mcontext.pc += 4; return; }
+    if ((sig == SIGSEGV || sig == SIGBUS) && c->native && !(pc & 3) && (u64)si->si_addr < 0x4000 && teb_exec(*(const u32 *)pc, (u64 *)uc->uc_mcontext.regs, (u64 *)uc->uc_mcontext.regs + 29, (u64 *)uc->uc_mcontext.regs + 30, (u64)c->teb, true)) { uc->uc_mcontext.pc += 4; return; }
     if (sig == SIGILL && c->native && !(pc & 3) && arm_sysreg_step(*(const u32 *)pc, (u64 *)uc->uc_mcontext.regs, (u64 *)uc->uc_mcontext.regs + 29, (u64 *)uc->uc_mcontext.regs + 30, (u64)c->teb, &fcode)) { uc->uc_mcontext.pc += 4; return; }
     if (sig == SIGSEGV && !w && (u64)si->si_addr - SHARED < sizeof g_shared && shared_read(*(u32 *)pc, (u64)si->si_addr, (u64 *)uc->uc_mcontext.regs)) { uc->uc_mcontext.pc += 4; return; }
 #else
@@ -2840,7 +2849,7 @@ static const struct { u16 n; const char *s; } ws_ord[] = {
     {1, "accept"}, {2, "bind"}, {3, "closesocket"}, {4, "connect"}, {5, "getpeername"}, {6, "getsockname"}, {7, "getsockopt"}, {8, "htonl"}, {9, "htons"}, {10, "ioctlsocket"}, {11, "inet_addr"}, {12, "inet_ntoa"},
     {13, "listen"}, {14, "ntohl"}, {15, "ntohs"}, {16, "recv"}, {17, "recvfrom"}, {18, "select"}, {19, "send"}, {20, "sendto"}, {21, "setsockopt"}, {22, "shutdown"}, {23, "socket"}, {52, "gethostbyname"},
     {57, "gethostname"}, {111, "WSAGetLastError"}, {112, "WSASetLastError"}, {115, "WSAStartup"}, {116, "WSACleanup"}, {151, "__WSAFDIsSet"}};
-static const struct { u16 n; const char *s; } ole_ord[] = {{2, "SysAllocString"}, {4, "SysAllocStringLen"}, {6, "SysFreeString"}, {7, "SysStringLen"}, {8, "VariantInit"}, {9, "VariantClear"}};
+static const struct { u16 n; const char *s; } ole_ord[] = {{2, "SysAllocString"}, {4, "SysAllocStringLen"}, {6, "SysFreeString"}, {7, "SysStringLen"}, {8, "VariantInit"}, {9, "VariantClear"}, {10, "VariantCopy"}, {149, "SysStringByteLen"}, {150, "SysAllocStringByteLen"}};
 static const char *ordinal_name(const char *dll, u32 n) {
     if (!strcmp(dll, "ws2_32.dll") || !strcmp(dll, "wsock32.dll")) { for (size_t i = 0; i < sizeof ws_ord / sizeof *ws_ord; i++) if (ws_ord[i].n == n) return ws_ord[i].s; }
     if (!strcmp(dll, "oleaut32.dll")) { for (size_t i = 0; i < sizeof ole_ord / sizeof *ole_ord; i++) if (ole_ord[i].n == n) return ole_ord[i].s; }

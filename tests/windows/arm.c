@@ -1,0 +1,62 @@
+/* Standalone ARM64 PE; intentionally shares a host page between sections. */
+typedef unsigned long long U;
+#define API __declspec(dllimport)
+API int _setjmp(U *, void *) __attribute__((returns_twice));
+API void longjmp(U *, int) __attribute__((noreturn));
+API void ExitThread(unsigned);
+API void ExitProcess(unsigned);
+API U CreateThread(void *, U, unsigned (*)(void *), void *, unsigned, unsigned *);
+API unsigned WaitForSingleObject(U, unsigned);
+API unsigned GetExitCodeThread(U, unsigned *);
+API void SetLastError(unsigned);
+API unsigned GetLastError(void);
+API void *RtlLookupFunctionEntry(U, U *, void *);
+API U RtlVirtualUnwind(unsigned, U, U, void *, void *, U *, U *, void *);
+API void *AddVectoredExceptionHandler(unsigned, int (*)(unsigned **));
+API void RaiseException(unsigned, unsigned, unsigned, U *);
+static int handler(unsigned **p) { return **p == 0xe1234567 ? -1 : 0; }
+static volatile U reloc = (U)&ExitProcess;
+static U env[24];
+static volatile unsigned marker;
+static unsigned worker(void *arg) {
+    marker = 3;
+    ExitThread(17);
+    return 1;
+}
+static __attribute__((noinline)) int jumping(void) {
+    int n = _setjmp(env, 0);
+    if (!n)
+        longjmp(env, 19);
+    return n;
+}
+void entry(void) {
+    unsigned code = 0, value;
+    (void)reloc;
+    U base = 0;
+    if (!RtlLookupFunctionEntry((U)entry, &base, 0) || !base)
+        ExitProcess(1);
+    U ctx[0x390 / 8] = {0}, stack[8] = {0}, data, frame;
+    void *func = RtlLookupFunctionEntry((U)jumping, &base, 0);
+    ctx[32] = (U)stack;
+    stack[0] = 0x1234;
+    if (!func)
+        ExitProcess(6);
+    RtlVirtualUnwind(0, base, (U)jumping + 16, func, ctx, &data, &frame, 0);
+    if (ctx[33] != 0x1234 || ctx[32] != (U)stack + 16)
+        ExitProcess(7);
+    AddVectoredExceptionHandler(1, handler);
+    RaiseException(0xe1234567, 0, 0, 0);
+    SetLastError(42);
+    __asm__ volatile("ldr %w0, [x18, #0x68]" : "=r"(value));
+    if (value != 42 || GetLastError() != 42)
+        ExitProcess(2);
+    __asm__ volatile("adr x9,1f\n ldr %w0,[x9]\n b 2f\n 1: .word 0xb9406a40\n 2:" : "=r"(value)::"x9");
+    if (value != 0xb9406a40)
+        ExitProcess(3);
+    if (jumping() != 19)
+        ExitProcess(4);
+    U thread = CreateThread(0, 0, worker, 0, 0, 0);
+    if (!thread || WaitForSingleObject(thread, 3000) || !GetExitCodeThread(thread, &code) || code != 17 || marker != 3)
+        ExitProcess(5);
+    ExitProcess(0);
+}

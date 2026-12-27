@@ -11,6 +11,13 @@ trap 'if [ -n "${TLS_PID:-}" ]; then kill "$TLS_PID" 2>/dev/null || :; fi; rm -r
 export PICOSOFT_HOME="$T/home" PICOSOFT_NO_UPDATE_CHECK=1
 W="$ROOT/tests/windows"
 mkdir "$T/w" "$T/gui" "$T/batch"
+if [ "$(uname -m)" = arm64 ] || [ "$(uname -m)" = aarch64 ]; then
+  if command -v clang >/dev/null && command -v llvm-dlltool >/dev/null && command -v lld-link >/dev/null; then
+    bash "$ROOT/scripts/test-arm.sh" "$T/arm"
+    "$PS" run --headless --timeout 5000 "$T/arm/arm.exe"
+    echo "ok   native ARM64"
+  else echo "skip standalone ARM64: needs LLVM COFF tools"; fi
+fi
 CC32="${MINGW_CC32:-i686-w64-mingw32-gcc}"
 if command -v "$CC32" >/dev/null; then
   "$CC32" -O2 -Wall "$W/wow.c" -o "$T/w/wow.exe" -ladvapi32

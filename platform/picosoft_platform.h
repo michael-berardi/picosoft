@@ -106,6 +106,7 @@ typedef struct Module {
     char *path;             /* host path; NULL for a built-in module */
     char name[64];          /* lower-case file name */
     u8 *base;
+    u32 map_shift;
     u64 size, entry, pref;
     u32 tls_index, exp_rva, exp_size, pdata_rva, pdata_n, rsrc_rva, rsrc_size;
     u64 tls_dir;

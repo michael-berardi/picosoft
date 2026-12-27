@@ -1747,7 +1747,17 @@ static const ApiDef *api_find(const char *name) {
     const ApiDef *k = &key, **r = bsearch(&k, g_sorted, api_count(), sizeof *g_sorted, by_name);
     return r ? *r : NULL;
 }
-u64 ps_thunk(const char *name) { const ApiDef *d = api_find(name); return d ? thunk_at(API_AT + (u32)(d - g_api)) : 0; }
+#if defined(__aarch64__)
+extern void ps_arm_save(void), ps_arm_jump(void);
+#endif
+u64 ps_thunk(const char *name) {
+#if defined(__aarch64__)
+    if (g_stubs) {
+        if (!strcmp(name,"setjmp") || !strcmp(name,"_setjmp") || !strcmp(name,"_setjmpex") || !strcmp(name,"__intrinsic_setjmp") || !strcmp(name,"__intrinsic_setjmpex")) return (u64)ps_arm_save;
+        if (!strcmp(name,"longjmp")) return (u64)ps_arm_jump;
+    }
+#endif
+    const ApiDef *d = api_find(name); return d ? thunk_at(API_AT + (u32)(d - g_api)) : 0; }
 u64 ps_thunk_fn(ApiFn f) {
     pthread_mutex_lock(&g_missing_lock);
     u32 i = 0;
@@ -2338,12 +2348,22 @@ u64 ps_lookup_entry(u64 pc, u64 *base) {
         *base = (u64)m->base;
         while (lo < hi) {
             u32 mid = (lo + hi) / 2;
+            if (m->machine == 0xaa64) {
+                const u32 *e = t+2*mid;
+                if (rva<e[0]) { hi=mid; continue; }
+                u32 len=0;
+                if (e[1]&3) len=(e[1]>>2)&0x7ff;
+                else if ((u64)e[1]+4<=m->size) len=*(u32 *)(m->base+e[1])&0x3ffff;
+                if (rva-e[0]<4*len) return (u64)e;
+                lo=mid+1; continue;
+            }
             const u32 *e = t + 3 * mid;
             if (rva < e[0]) hi = mid;
             else if (rva >= e[1]) lo = mid + 1;
             else return (u64)e;
         }
     }
+    if (ps_exe && ps_exe->machine==0xaa64) return 0;
     pthread_rwlock_rdlock(&g_dyn_lock);
     for (u32 i = 0; i < g_dyn_n; i++) {
         u64 b = g_dyn[i].base;
@@ -2358,8 +2378,14 @@ u64 ps_lookup_entry(u64 pc, u64 *base) {
     pthread_rwlock_unlock(&g_dyn_lock);
     return 0;
 }
+#include "picosoft_arm_unwind.inc"
+
 /* Undoes one function's frame in ctx. Returns its handler for `type` (1 exception, 2 termination). */
 u64 ps_virtual_unwind(u32 type, u64 base, u64 pc, u64 fe, u8 *ctx, u64 *data, u64 *frame) {
+    if (ps_exe && ps_exe->machine==0xaa64) {
+        Module *m=ps_module_at(pc);
+        return m && m->base==(u8 *)base ? arm_unwind(m,pc,fe,ctx,data,frame) : 0;
+    }
     u64 *r = CTXR(ctx), handler = 0;
     Xmm *x = (Xmm *)(void *)(ctx + CTX_XMM);
     bool first = true, machine = false;
@@ -2725,7 +2751,7 @@ static bool relocate(Module *m, u32 dir, u32 size, u64 delta) {
     return true;
 }
 #if defined(__aarch64__)
-static bool native_prepare(Module *m, const u8 *sec, u32 nsec, char *err, size_t errn);
+static bool native_prepare(Module *m, const u8 *sec, u32 nsec, const u8 *file, size_t len, char *err, size_t errn);
 static void native_stubs(void);
 #endif
 #define BAD(...) do { snprintf(err, errn, __VA_ARGS__); goto fail; } while (0)
@@ -2775,7 +2801,26 @@ Module *ps_load(const char *path, bool exe, char *err, size_t errn) {
     if (ndir > 16) ndir = 16;
     if (dirs + ndir * 8 > opsz) BAD("%s has damaged headers", path);
 #define DIR(i, k) ((i) < ndir ? rd32(op + dirs + 8 * (i) + 4 * (k)) : 0)
-    m->base = map_guest(pe32 && !exe ? 0 : m->pref, m->size);
+    /* Preserve all RVAs. Select the 4K phase of a relocatable image such
+     * that no host page contains both executable and writable sections. */
+    if (machine == 0xaa64 && DIR(5,1)) {
+        u64 pg = sysconf(_SC_PAGESIZE);
+        for (u32 off = 0; off < pg; off += 4096) {
+            bool ok = true;
+            for (u32 i = 0; i < nsec; i++) {
+                const u8 *t = sec + 40*i;
+                if (!(rd32(t+36)&0x20000000)) continue;
+                u64 a = (u64)rd32(t+12)+off, lo = a&~(pg-1), hi = (a+rd32(t+8)+pg-1)&~(pg-1);
+                for (u32 j = 0; j < nsec; j++) {
+                    const u8 *u = sec + 40*j; u64 b = (u64)rd32(u+12)+off;
+                    if ((rd32(u+36)&0x80000000) && b<hi && b+rd32(u+8)>lo) ok=false;
+                }
+            }
+            if (ok) { m->map_shift=off; break; }
+        }
+    }
+    m->base = map_guest(pe32 && !exe ? 0 : m->pref, m->size+m->map_shift);
+    if (m->base) m->base+=m->map_shift;
     if (!m->base) BAD("cannot find %llu MB of memory for %s", (unsigned long long)(m->size >> 20), path);
     memcpy(m->base, f, hdr);
     for (u32 i = 0; i < nsec; i++) {
@@ -2798,6 +2843,7 @@ Module *ps_load(const char *path, bool exe, char *err, size_t errn) {
     m->exp_rva = DIR(0, 0); m->exp_size = DIR(0, 1);
     m->rsrc_rva = DIR(2, 0); m->rsrc_size = DIR(2, 1);
     if (!in_image(m, m->rsrc_rva, m->rsrc_size)) m->rsrc_rva = m->rsrc_size = 0;
+    if (machine == 0xaa64 && in_image(m, DIR(3, 0), DIR(3, 1))) { m->pdata_rva = DIR(3, 0); m->pdata_n = DIR(3, 1) / 8; }
     if (machine == 0x8664 && in_image(m, DIR(3, 0), DIR(3, 1))) { m->pdata_rva = DIR(3, 0); m->pdata_n = DIR(3, 1) / 12; }
     if (DIR(9, 1) && in_image(m, DIR(9, 0), pe32 ? 24 : 40)) m->tls_dir = (u64)m->base + DIR(9, 0);
 #if defined(__aarch64__)
@@ -2807,7 +2853,7 @@ Module *ps_load(const char *path, bool exe, char *err, size_t errn) {
     module_link(m);
     if (DIR(1, 1) && !bind_imports(m, DIR(1, 0), err, errn)) goto unlink;
 #if defined(__aarch64__)
-    if (machine == 0xAA64 && !native_prepare(m, m->base + pe + 24 + opsz, nsec, err, errn)) goto unlink;
+    if (machine == 0xAA64 && !native_prepare(m, sec, nsec, f, flen, err, errn)) goto unlink;
 #endif
     if (m->tls_dir) {
         static u32 next;
@@ -2828,7 +2874,7 @@ unlink:
     for (Module **p = &ps_modules; *p; p = &(*p)->next) if (*p == m) { *p = m->next; break; }
     if (exe) ps_exe = NULL;
 fail:
-    if (m) { if (m->base) munmap(m->base, m->size); free(m->path); free(m); }
+    if (m) { if (m->base) munmap(m->base-m->map_shift, m->size+m->map_shift); free(m->path); free(m); }
     if (f != MAP_FAILED) munmap(f, flen);
     close(fd);
     pthread_mutex_unlock(&g_load);
@@ -3024,6 +3070,19 @@ __asm__(
 #else
 #define SYM(n) #n
 #endif
+    /* Direct Windows jump-buffer entry points. Save the guest's SP/LR,
+     * not those of a host thunk that has already returned. */
+    ".globl " SYM(ps_arm_save) "\n" SYM(ps_arm_save) ":\n"
+    "stp x1,xzr,[x0]\n stp x19,x20,[x0,#16]\n stp x21,x22,[x0,#32]\n stp x23,x24,[x0,#48]\n"
+    "stp x25,x26,[x0,#64]\n stp x27,x28,[x0,#80]\n stp x29,x30,[x0,#96]\n"
+    "mov x9,sp\n str x9,[x0,#112]\n mrs x9,fpcr\n mrs x10,fpsr\n stp w9,w10,[x0,#120]\n"
+    "stp d8,d9,[x0,#128]\n stp d10,d11,[x0,#144]\n stp d12,d13,[x0,#160]\n stp d14,d15,[x0,#176]\n mov w0,#0\n ret\n"
+    ".globl " SYM(ps_arm_jump) "\n" SYM(ps_arm_jump) ":\n"
+    "ldp x19,x20,[x0,#16]\n ldp x21,x22,[x0,#32]\n ldp x23,x24,[x0,#48]\n"
+    "ldp x25,x26,[x0,#64]\n ldp x27,x28,[x0,#80]\n ldp x29,x30,[x0,#96]\n"
+    "ldr x9,[x0,#112]\n mov sp,x9\n ldp w9,w10,[x0,#120]\n msr fpcr,x9\n msr fpsr,x10\n"
+    "ldp d8,d9,[x0,#128]\n ldp d10,d11,[x0,#144]\n ldp d12,d13,[x0,#160]\n ldp d14,d15,[x0,#176]\n"
+    "cmp w1,#0\n csinc w0,w1,wzr,ne\n ret\n"
     ".globl " SYM(ps_native_trap) "\n" SYM(ps_native_trap) ":\n"
     "stp x29, x30, [sp, #-16]!\n mov x29, sp\n sub sp, sp, #128\n"
     "stp x0, x1, [sp]\n stp x2, x3, [sp, #16]\n stp x4, x5, [sp, #32]\n stp x6, x7, [sp, #48]\n"
@@ -3044,6 +3103,19 @@ __attribute__((used)) u64 ps_native_api(u64 *regs, u32 id, const u64 *stack, u64
     c->r[RSP] = (u64)f;
     for (int i = 0; i < 8; i++) c->x[i].q[0] = regs[8 + i];
     c->x[8].q[0] = 0;
+    if (id>=API_AT && id-API_AT<api_count() && !strcmp(g_api[id-API_AT].name,"RaiseException")) {
+        u64 rec[19]={regs[0] | ((regs[1]&1)<<32),0,ret,regs[2]>15?15:regs[2]}, snap[VEH_MAX];
+        if (regs[3]) memcpy(rec+4,(void *)regs[3],rec[3]*8);
+        u64 ctx[0x390/8] __attribute__((aligned(16))) = {0x400003};
+        memcpy(ctx+1,regs,64);
+        ctx[19]=(u64)c->teb;ctx[30]=stack[-2];ctx[31]=ret;ctx[32]=(u64)stack;ctx[33]=ret;
+        u64 ep[2]={(u64)rec,(u64)ctx};
+        int n=veh_snapshot(snap,VEH_MAX);
+        for(int i=0;i<n;i++) if((i32)PS_CALL(c,snap[i],(u64)ep)==-1 && !(regs[1]&1)) {
+            c->r[RCX]=keep[0]; c->r[RDX]=keep[1]; c->r[R8]=keep[2]; c->r[R9]=keep[3]; c->r[RSP]=keep[4];
+            return 0;
+        }
+    }
     t_native_id = id;
     u64 v = thunk_fn(id)(c);
     regs[8] = c->x[0].q[0];
@@ -3051,10 +3123,11 @@ __attribute__((used)) u64 ps_native_api(u64 *regs, u32 id, const u64 *stack, u64
     return v;
 }
 static u64 native_call(Cpu *c, u64 fn, int n, const u64 *a) {
-    u64 v[8] = {0};
-    for (int i = 0; i < n && i < 8; i++) v[i] = a[i];
+    u64 v[16] = {0};
+    if (n > 16) ps_fatal(1,"too many ARM64 callback arguments");
+    for (int i = 0; i < n; i++) v[i] = a[i];
     u64 sp = c->r[RSP];
-    u64 r = ((u64(*)(u64, u64, u64, u64, u64, u64, u64, u64))fn)(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]);
+    u64 r = ((u64(*)(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64))fn)(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11], v[12], v[13], v[14], v[15]);
     c->r[RSP] = sp;
     return r;
 }
@@ -3083,8 +3156,42 @@ static void native_stubs(void) {
     g_stubs = (u8 *)p;
 }
 static int by_pc(const void *a, const void *b) { u64 x = ((const Patch *)a)->pc, y = ((const Patch *)b)->pc; return x < y ? -1 : x > y; }
+/* Discover executable words by following direct control flow from known
+ * entry points. In particular, do not decode the skipped bytes after a B,
+ * BR or RET as instructions. Unknown indirect destinations stay unpatched. */
+static u8 *arm_reachable(Module *m, const u8 *file, size_t len, u32 section, u32 va, u32 size) {
+    u32 words=size/4, top=0;
+    u8 *seen=calloc(words,1); u32 *todo=malloc((size_t)words*4);
+    if(!seen||!todo){free(seen);free(todo);return NULL;}
+#define SEED(offset) do {u32 at_=(u32)(offset); if(!(at_&3)&&at_/4<words&&!seen[at_/4]){seen[at_/4]=1;todo[top++]=at_/4;}}while(0)
+    SEED(m->entry-(u64)m->base-va);
+    for(u32 i=0;i<m->pdata_n;i++)SEED(rd32(m->base+m->pdata_rva+8*i)-va);
+    const u8 *co=file+rd32(file+60)+4;
+    u32 sym=rd32(co+8),count=rd32(co+12);
+    if(sym && sym+18ull*count<=len) for(u64 i=0;i<count;) {
+        const u8 *s=file+sym+18*i;
+        if(rd16(s+12)==section && (rd16(s+14)&0x30)==0x20) SEED(rd32(s+8));
+        i+=1+s[17];
+    }
+    if(m->exp_rva && in_image(m,m->exp_rva,40)) {
+        const u8 *e=m->base+m->exp_rva;u32 f=rd32(e+28),n=rd32(e+20);
+        if(in_image(m,f,n*4ull))for(u32 i=0;i<n;i++)SEED(rd32(m->base+f+4*i)-va);
+    }
+    while(top) {
+        u32 k=todo[--top], ins=rd32(m->base+va+k*4);
+        if((ins&0x7c000000)==0x14000000) {
+            SEED(k*4+((i32)(ins<<6)>>4));
+            if(!(ins>>31))continue;
+        } else if((ins&0xff000010)==0x54000000 || (ins&0x7e000000)==0x34000000) SEED(k*4+((i32)(ins<<8)>>11));
+        else if((ins&0x7e000000)==0x36000000) SEED(k*4+((i32)(ins<<13)>>16));
+        else if((ins&0xfffffc1f)==0xd61f0000 || (ins&0xfffffc1f)==0xd65f0000 || !ins)continue;
+        SEED(k*4+4);
+    }
+#undef SEED
+    free(todo);return seen;
+}
 /* The host keeps x18 for itself, so instructions that read the TEB through it are replaced by traps. */
-static bool native_prepare(Module *m, const u8 *sec, u32 nsec, char *err, size_t errn) {
+static bool native_prepare(Module *m, const u8 *sec, u32 nsec, const u8 *file, size_t len, char *err, size_t errn) {
     u64 pg = (u64)sysconf(_SC_PAGESIZE);
     Patch *add = NULL;
     u32 add_n = 0, add_cap = 0;
@@ -3092,8 +3199,12 @@ static bool native_prepare(Module *m, const u8 *sec, u32 nsec, char *err, size_t
         const u8 *s = sec + 40 * i;
         u32 fl = rd32(s + 36), va = rd32(s + 12), n = rd32(s + 8);
         if (!(fl & 0x20000000)) continue;
+        if (!in_image(m,va,n) || (va&3)) {free(add);snprintf(err,errn,"bad ARM64 code section");return false;}
+        u8 *seen=arm_reachable(m,file,len,i+1,va,n);
+        if (!seen) {free(add);snprintf(err,errn,"out of memory");return false;}
         u32 *w = (u32 *)(void *)(m->base + va);
         for (u32 k = 0; k < n / 4; k++) {
+            if (!seen[k]) continue;
             u32 in = w[k];
             bool hit = (in & 0xFFFFFFE0) == 0xAA1203E0 || (in & 0xFFC003E0) == (0x91000000u | 18 << 5) || (in & 0xFFC003E0) == (0xF9400000u | 18 << 5)
                 || (in & 0xFFC003E0) == (0xB9400000u | 18 << 5) || (in & 0xFFC003E0) == (0xF9000000u | 18 << 5) || (in & 0xFFC003E0) == (0xB9000000u | 18 << 5);
@@ -3101,12 +3212,13 @@ static bool native_prepare(Module *m, const u8 *sec, u32 nsec, char *err, size_t
             if (add_n == add_cap) {
                 u32 nc = add_cap ? add_cap * 2 : 64;
                 Patch *np = realloc(add, (size_t)nc * sizeof *np);
-                if (!np) { free(add); snprintf(err, errn, "out of memory"); return false; }
+                if (!np) { free(seen); free(add); snprintf(err, errn, "out of memory"); return false; }
                 add = np; add_cap = nc;
             }
             add[add_n++] = (Patch){(u64)(w + k), in};
             w[k] = 0xD4200000u | 0x1800u << 5;                 /* brk */
         }
+        free(seen);
         u64 lo = ((u64)m->base + va) & ~(pg - 1), hi = ((u64)m->base + va + n + pg - 1) & ~(pg - 1);
         for (u32 j = 0; j < nsec; j++) { /* one host page cannot hold both code and writable data */
             const u8 *t = sec + 40 * j;

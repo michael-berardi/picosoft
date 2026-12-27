@@ -1,3 +1,5 @@
+#define __USE_MINGW_ANSI_STDIO 0
+#include <stdio.h>
 #include <windows.h>
 #include <stdlib.h>
 
@@ -152,6 +154,23 @@ static int waits(void) {
     return 0;
 }
 
+static int scan_suffix(void) {
+    char suffix[181];
+    for (int i=0; i<180; i++) suffix[i]='a'+i%20;
+    suffix[180] = 0;
+    FILE *f = fopen("suffix.txt","wb+");
+    if (!f) return 33;
+    fprintf(f,"-1.25e+2%s",suffix);
+    rewind(f);
+    double x;
+    char actual[181]={0};
+    int ok = fscanf(f,"%lf",&x)==1 && x == -125 && fread(actual,1,180,f)==180 && !strcmp(actual,suffix);
+    fclose(f); remove("suffix.txt");
+    if (!ok) return 34;
+    char tail[8];
+    return sscanf("0x1.8p+2kg","%la%2s",&x,tail)==2 && x==6 && !strcmp(tail,"kg") ? 0 : 35;
+}
+
 int main(void) {
     int rc = api_fault();
     if (rc) return rc;
@@ -170,6 +189,8 @@ int main(void) {
     rc = regions();
     if (rc) return rc;
     rc = waits();
+    if (rc) return rc;
+    rc = scan_suffix();
     if (rc) return rc;
     return 0;
 }

@@ -3873,9 +3873,30 @@ API(wsprintfA) { home(c); return s_print(c, A(0), 1024, A(1), false, VA(2), 0, ~
 API(wvsprintfW) { return s_print(c, A(0), 1024, A(1), true, P(u64, 2), 0, ~0ull, true); }
 
 /* ---- formatted input ---- */
+/* Accept only prefixes of floating tokens. An unrelated suffix must not
+ * exhaust stream pushback, even if it spans more than one input buffer. */
+static bool float_prefix(const char *b, size_t n, int ch) {
+    if (ch < 0 || ch > 127) return false;
+    if (!n && (ch == '+' || ch == '-')) return true;
+    if (n && (*b == '+' || *b == '-')) { b++; n--; }
+    int c = tolower(ch);
+    int first = n ? tolower((u8)b[0]) : c;
+    if (first == 'i') return n < 8 && c == "infinity"[n];
+    if (first == 'n') return n < 3 && c == "nan"[n];
+    if (c == 'x') return n == 1 && b[0] == '0';
+    bool hex = n >= 2 && tolower((u8)b[1]) == 'x';
+    if (isdigit(c)) return true;
+    char exp = hex ? 'p' : 'e';
+    bool dot = false;
+    for (size_t i=0; i<n; i++) {
+        if (tolower((u8)b[i]) == exp) return i+1 == n && (c=='+' || c=='-');
+        if (b[i] == '.') dot = true;
+    }
+    return (hex && isxdigit(c)) || (c == '.' && !dot) || (c == exp && n > (hex ? 2u : 0u));
+}
 typedef struct In { GFile *f; const u8 *s; const u16 *w; u64 left; i64 n; } In;
 static int in_get(In *i) { int ch; if (i->f) ch = f_getc(i->f); else if (!i->left) return -1; else { ch = i->w ? *i->w : *i->s; if (!ch) return -1; if (i->w) i->w++; else i->s++; i->left--; } if (ch >= 0) i->n++; return ch; }
-static void in_back(In *i, int ch) { if (ch < 0) return; i->n--; if (i->f) { if (i->f->unn < 64) i->f->un[i->f->unn++] = ch; } else { if (i->w) i->w--; else i->s--; i->left++; } }
+static void in_back(In *i, int ch) { if (ch < 0) return; i->n--; if (i->f) { if (i->f->unn < 64) { i->f->un[i->f->unn++] = ch; i->f->eof = false; } } else { if (i->w) i->w--; else i->s--; i->left++; } }
 static u32 scan(In *in, u64 fmt, bool w, const u64 *ap, bool secure) {
     u32 got = 0;
     int ch = -1;
@@ -3923,7 +3944,7 @@ static u32 scan(In *in, u64 fmt, bool w, const u64 *ap, bool secure) {
         while (k < sizeof b - 1 && (i64)k < width && (ch = in_get(in)) >= 0) {
             bool ok;
             char p = k ? b[k - 1] : 0;
-            if (flt) ok = (ch < 128 && isalnum(ch)) || ch == '.' || ((ch == '+' || ch == '-') && (!k || p == 'e' || p == 'E' || p == 'p' || p == 'P'));
+            if (flt) ok = float_prefix(b,k,ch);
             else if (!k && (ch == '+' || ch == '-')) ok = true;
             else if ((ch == 'x' || ch == 'X') && p == '0' && (k == 1 || (k == 2 && !isdigit((u8)b[0]))) && (base == 16 || base == 0)) { base = 16; ok = true; }
             else { if (!base) base = ch == '0' ? 8 : 10; ok = ch < 128 && (base == 16 ? isxdigit(ch) : base == 8 ? ch >= '0' && ch < '8' : isdigit(ch)); any |= ok; }

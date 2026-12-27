@@ -42,7 +42,7 @@ Unreleased. **21 fixed, 28 left.** Each numbered row tracks one finding or relat
 33. Fixed — named message/byte pipes, NOWAIT and named sections, regular file and anonymous pipe overlapped event/IOCP completion and cancellation paths. Legacy MinGW stream locks now have guest storage separate from host state.
 34. Left — GUI message waits now join handle waits under the same wakeup lock; wait-all parks on the first missing file/event/semaphore without consuming other signals. Tested posted messages, wait-all timeout and local abandonment. Mixed named wait-any, cross-process mutex abandonment, queue freshness, APCs and cancellation still incomplete.
 35. Fixed — text CR lookahead, scanf count widths, ANSI version values and standalone version-resource reads without module loading.
-36. Left — scanf floating suffix pushback and edge cases need broader differential tests.
+36. Left — Floating scanf now stops at non-token suffixes rather than losing bytes after 64 pushbacks. Tested 180-byte file suffix and hex exponent. Width, malformed-token and locale differences still need Windows differential tests.
 37. Fixed — UTF-16 WinHTTP URL offsets and status-callback synchronization.
 38. Left — HTTP/1.1 client only; other versions, chunked upload, complete request/date queries, pooled connections/workers, proxies, auth, cookies, WebSockets, client certificates and WinINet remain incomplete.
 39. Left — host ROOT enumeration and verification, client Schannel and additional BCrypt operations implemented; no personal-key import, server TLS, complete asymmetric crypto, KDFs or DPAPI.

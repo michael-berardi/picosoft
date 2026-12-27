@@ -44,6 +44,7 @@
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/time.h>
 #include <sys/uio.h>
 #include <sys/un.h>
@@ -573,7 +574,7 @@ bool ps_dll_path(const char *name, char *out, size_t n) {
 }
 bool ps_system_dll(const char *name) {
     static const char *const k[] = {"kernel32", "kernelbase", "ntdll", "msvcrt", "ucrtbase", "user32", "gdi32", "advapi32", "shell32", "shlwapi", "ole32", "oleaut32", "comdlg32", "comctl32", "dwmapi", "version",
-        "ws2_32", "wsock32", "bcrypt", "bcryptprimitives", "winhttp", "uxtheme", "userenv", "psapi", "winmm", "secur32", "imm32", "shcore", "rpcrt4", "mswsock", "wer", "iphlpapi", "dbghelp", "crypt32", "ucrtbased", NULL};
+        "ws2_32", "wsock32", "bcrypt", "bcryptprimitives", "winhttp", "uxtheme", "userenv", "psapi", "winmm", "secur32", "imm32", "shcore", "rpcrt4", "mswsock", "wer", "iphlpapi", "dbghelp", "crypt32", "ucrtbased", "normaliz", "wldap32", NULL};
     char b[64];
     snprintf(b, sizeof b, "%s", name);
     char *dot = strrchr(b, '.');
@@ -671,10 +672,11 @@ static u64 open_file(Cpu *c, char *w, u32 acc, u32 disp, u32 fl) {
     set_err(c, there && (disp == 2 || disp == 4) ? E_AEXISTS : 0);
     return h;
 }
-AW(CreateFile) { return open_file(c, str_in(c, W, A(0)), U(1), U(4), U(5)); }
+static bool sa_inh(u64 sa) { u32 v = 0; if (sa) memcpy(&v, (const u8 *)sa + 16, 4); return v != 0; }
+AW(CreateFile) { u64 h = open_file(c, str_in(c, W, A(0)), U(1), U(4), U(5)); if (h != ~0ull && sa_inh(A(3))) { pthread_mutex_lock(&g_lock); Obj *o = h_raw(h); if (o) o->inherit = true; pthread_mutex_unlock(&g_lock); } return h; }
 static u32 status_of(u32 e) { return e == 0 ? 0 : e == E_NOFILE ? 0xC0000034 : e == E_NOPATH ? 0xC000003A : e == E_ACCESS ? 0xC0000022 : e == E_EXISTS || e == E_AEXISTS ? 0xC0000035 : e == E_DIR ? 0xC0000103 : e == E_NOTEMPTY ? 0xC0000101 : e == E_PARAM ? 0xC000000D : e == E_HANDLE ? 0xC0000008 : 0xC0070000u | e; }
 static u32 dos_of(u32 s) {
-    static const struct { u32 s; u32 e; } t[] = {{0, 0}, {0xC0000034, 2}, {0xC000003A, 3}, {0xC0000022, 5}, {0xC0000035, 183}, {0xC0000103, 267}, {0xC0000101, 145}, {0xC000000D, 87}, {0xC0000008, 6}, {0xC0000017, 8}, {0xC0000003, 87}, {0xC0000002, 1}, {0xC00000BA, 5}, {0xC0000120, 995}, {0xC0000043, 32}, {0x103, 997}};
+    static const struct { u32 s; u32 e; } t[] = {{0, 0}, {0xC0000034, 2}, {0xC000003A, 3}, {0xC0000022, 5}, {0xC0000035, 183}, {0xC0000103, 267}, {0xC0000101, 145}, {0xC000000D, 87}, {0xC0000008, 6}, {0xC0000017, 8}, {0xC0000003, 87}, {0xC0000002, 1}, {0xC00000BA, 5}, {0xC0000120, 995}, {0xC0000043, 32}, {0x103, 997}, {0xC0000011, 38}, {0xC000014B, 109}, {0x80000006, 18}, {0x80000005, 234}, {0xC0000023, 122}, {0xC0000004, 24}, {0xC000004F, 282}};
     for (size_t i = 0; i < sizeof t / sizeof *t; i++) if (t[i].s == s) return t[i].e;
     return (s & 0xFFFF0000u) == 0xC0070000u ? s & 0xffff : 317;
 }
@@ -1171,6 +1173,7 @@ AW(CreateFileMapping) {
     if (f && (u64)st.st_size < size && ftruncate(f->fd, (off_t)size)) return fail_errno(c);
     Obj *o = obj_new(T_MAP);
     o->size = size;
+    o->inherit = sa_inh(A(1));
     o->max = I(2) & 0xff;
     if (f) {
         o->fd = fcntl(f->fd, F_DUPFD_CLOEXEC, 3);
@@ -1306,7 +1309,7 @@ API(GetConsoleScreenBufferInfo) {
     return 1;
 }
 CONST(GetConsoleOutputCP, 65001) CONST(GetConsoleCP, 65001) CONST(SetConsoleOutputCP, 1) CONST(SetConsoleCP, 1) CONST(SetConsoleCtrlHandler, 1) CONST(SetConsoleTextAttribute, 1)
-CONST(SetConsoleCursorPosition, 1) CONST(SetConsoleTitleW, 1) CONST(SetConsoleTitleA, 1) CONST(AllocConsole, 1) CONST(AttachConsole, 1) CONST(FreeConsole, 1) CONST(GetConsoleWindow, 0) CONST(FlushConsoleInputBuffer, 1)
+CONST(SetConsoleCursorPosition, 1) CONST(AllocConsole, 1) CONST(AttachConsole, 1) CONST(FreeConsole, 1) CONST(GetConsoleWindow, 0) CONST(FlushConsoleInputBuffer, 1)
 API(GetNumberOfConsoleInputEvents) { struct pollfd p = {0, POLLIN, 0}; PUT(u32, 1, poll(&p, 1, 0) > 0 ? 1 : 0); return 1; }
 API(ReadConsoleInputW) { /* one key press per character */
     u8 b;
@@ -1318,7 +1321,8 @@ API(ReadConsoleInputW) { /* one key press per character */
 }
 API(PeekNamedPipe) { HOBJ o = h_get(c, A(0), T_FILE); int n = 0; if (o && o->pipe) return pipe_peek(c, A(0), A(1), U(2), A(3), A(4), A(5)); if (!o || ioctl(o->fd, FIONREAD, &n)) return fail(c, E_HANDLE); struct pollfd p = {o->fd, POLLIN, 0}; if (!n && poll(&p, 1, 0) > 0 && (p.revents & POLLHUP)) return fail(c, E_PIPE); PUT(u32, 3, 0); PUT(u32, 4, n); PUT(u32, 5, 0); return 1; }
 API(CreatePipe) { int f[2]; if (pipe(f)) return fail_errno(c); fcntl(f[0], F_SETFD, FD_CLOEXEC); fcntl(f[1], F_SETFD, FD_CLOEXEC); u64 a=file_obj(f[0],NULL),b=file_obj(f[1],NULL);
-    pthread_mutex_lock(&g_lock); h_raw(a)->anon_pipe=h_raw(b)->anon_pipe=true; pthread_mutex_unlock(&g_lock);
+    bool inh = sa_inh(A(2));
+    pthread_mutex_lock(&g_lock); h_raw(a)->anon_pipe=h_raw(b)->anon_pipe=true; h_raw(a)->inherit=h_raw(b)->inherit=inh; pthread_mutex_unlock(&g_lock);
     *P(u64,0)=a; *P(u64,1)=b; return 1; }
 static u64 dup_handle(Cpu *c) {
     u64 h = A(1);
@@ -1334,6 +1338,7 @@ API(DuplicateHandle) { /* option 1 closes the source, also when no copy is asked
     bool end = U(6) & 1;
     if (end && (!A(2) || !A(3))) return h_close(from) ? 1 : fail(c, E_HANDLE);
     u64 r = dup_handle(c);
+    if (r && A(3) && U(5)) { pthread_mutex_lock(&g_lock); Obj *o = h_raw(*P(u64, 3)); if (o) o->inherit = true; pthread_mutex_unlock(&g_lock); }
     if (end && from < ~1ull) h_close(from);
     return r;
 }
@@ -1345,6 +1350,7 @@ ALIAS(OutputDebugStringW, OutputDebugStringA)
 /* ---- environment and command line ---- */
 static char **g_env;
 static int g_envn;
+static void env_sync_locked(void);
 static pthread_mutex_t g_env_lock = PTHREAD_MUTEX_INITIALIZER;
 static int env_find(const char *k, size_t n) { for (int i = 0; i < g_envn; i++) if (!strncasecmp(g_env[i], k, n) && g_env[i][n] == '=') return i; return -1; }
 static void env_set(const char *k, const char *v) {
@@ -1358,6 +1364,7 @@ static void env_set(const char *k, const char *v) {
         if (i < 0) { g_env = need(realloc(g_env, (size_t)(g_envn + 2) * sizeof *g_env)); i = g_envn++; g_env[g_envn] = NULL; }
         g_env[i] = t; /* the old text may still be in use by the C library's getenv */
     }
+    env_sync_locked();
     pthread_mutex_unlock(&g_env_lock);
 }
 static const char *env_get(const char *k) { pthread_mutex_lock(&g_env_lock); int i = env_find(k, strlen(k)); const char *v = i < 0 ? NULL : g_env[i] + strlen(k) + 1; pthread_mutex_unlock(&g_env_lock); return v; }
@@ -1409,8 +1416,8 @@ AW(ExpandEnvironmentStrings) {
     free(o);
     return k;
 }
-static char *g_cmd;
-static u16 *g_cmdw;
+static char *g_cmd, *g_pgmptr;
+static u16 *g_cmdw, *g_wpgmptr;
 API(GetCommandLineW) { return (u64)g_cmdw; }
 API(GetCommandLineA) { return (u64)g_cmd; }
 static char **split_args(const char *s, int *n) { /* the C runtime's rules for quotes and backslashes */
@@ -1761,7 +1768,6 @@ static u32 wait_objs(Cpu *c, Obj **o, u32 n, bool all, u32 ms) {
     return r;
 }
 API(WaitForSingleObject) { HOBJ o = h_get(c, A(0), 0); if (!o) return 0xffffffff; return wait_objs(c, &o, 1, false, U(1)); }
-ALIAS(WaitForSingleObjectEx, WaitForSingleObject)
 API(WaitForMultipleObjects) {
     Obj *o[64];
     u32 n = U(0);
@@ -1776,7 +1782,6 @@ API(WaitForMultipleObjects) {
     for (u32 i = 0; i < n; i++) h_put(o[i]);
     return r;
 }
-ALIAS(WaitForMultipleObjectsEx, WaitForMultipleObjects)
 /* ---- who runs the program, and who may use what it makes ---- */
 /* The user and group are the host's: S-1-22-1-uid and S-1-22-2-gid, the way Samba writes Unix accounts. A program is an ordinary user
  * unless the host runs it as root. Everything here only tells; what the user may do is up to the host. */
@@ -2463,9 +2468,7 @@ API(GetCurrentProcessId) { return (u32)getpid(); }
 API(GetProcessId) { HOBJ o = h_get(c, A(0), T_PROC); return !o ? 0 : o == &g_self_proc ? (u32)getpid() : (u32)o->pid; }
 API(OpenThread) { u32 id = U(2); pthread_mutex_lock(&g_lock); Obj *f = NULL; for (u32 i = 0; i < g_hn; i++) if (g_h[i] && g_h[i]->type == T_THREAD && g_h[i]->id == id) f = g_h[i]; pthread_mutex_unlock(&g_lock); if (id == tid(c)) f = c->thread; return f ? h_add(f) : fail(c, E_PARAM); }
 API(Sleep) { u32 ms = U(0); if (!ms) sched_yield(); else if (ms == 0xffffffff) for (;;) pause(); else { struct timespec t = {ms / 1000, (long)(ms % 1000) * 1000000}; while (nanosleep(&t, &t) && errno == EINTR) {} } return 0; }
-ALIAS(SleepEx, Sleep)
 API(SwitchToThread) { sched_yield(); return 1; }
-CONST(QueueUserAPC, 0)
 /* Thread-local slots: 64 in the TEB, 1024 more behind it */
 static u8 g_tls[1088], g_fls[128];
 static u64 g_fls_cb[128];
@@ -2590,32 +2593,73 @@ static void *proc_wait(void *a) {
 }
 #include "picosoft_wait.inc"
 /* Starts another PicoSoft for the program, or for a line of cmd.exe when exe is NULL. from: gets the pipe with its exit code. Returns an errno. */
+static _Thread_local bool tls_spawn_inherit;
+static _Thread_local char *tls_crt_fds;
+static char *crt_fds_env_build(void);
 static int start_self(const char *exe, const char *cmdline, char **e, const char *cwd, const int fds[3], pid_t *pid, int *from, int gate) {
     int told[2];
     if (pipe(told)) return errno;
-    int to = fcntl(told[1], F_DUPFD_CLOEXEC, 10);
-    close(told[1]);
     fcntl(told[0], F_SETFD, FD_CLOEXEC);
     fcntl(told[0], F_SETFL, O_NONBLOCK);
+    struct { u64 h; int type; int src_fd; int hi_fd; u64 size; u32 flags; i32 max; } inh[64];
+    int inh_n = 0;
+    if (exe && tls_spawn_inherit) {
+        pthread_mutex_lock(&g_lock);
+        for (u32 i = 16; i < g_hn && inh_n < 64; i++) {
+            Obj *o = g_h[i];
+            if (!o || !o->inherit || o->fd < 0 || o->pipe) continue;
+            if (o->type != T_FILE && o->type != T_MAP) continue;
+            inh[inh_n].h = (u64)i * 4;
+            inh[inh_n].type = o->type;
+            inh[inh_n].src_fd = o->fd;
+            inh[inh_n].hi_fd = -1;
+            inh[inh_n].size = o->size;
+            inh[inh_n].flags = (o->anon_pipe ? 1u : 0u) | (o->dir ? 2u : 0u) | (o->append ? 4u : 0u);
+            inh[inh_n].max = o->max;
+            inh_n++;
+        }
+        pthread_mutex_unlock(&g_lock);
+    }
+    int min_tmp = 10 + inh_n;
+    int to = fcntl(told[1], F_DUPFD_CLOEXEC, min_tmp);
+    close(told[1]);
     if (to < 0) { int was = errno; close(told[0]); return was; }
+    int gate_hi = gate >= 0 ? fcntl(gate, F_DUPFD_CLOEXEC, min_tmp) : -1;
+    int hi[3];
+    for (int i = 0; i < 3; i++) hi[i] = fcntl(fds[i] >= 0 ? fds[i] : i, F_DUPFD_CLOEXEC, min_tmp);
+    for (int i = 0; i < inh_n; i++) inh[i].hi_fd = fcntl(inh[i].src_fd, F_DUPFD_CLOEXEC, min_tmp);
+    char *inh_env = NULL;
+    if (inh_n > 0) {
+        size_t cap = (size_t)inh_n * 64 + 32;
+        inh_env = need(malloc(cap));
+        size_t pos = (size_t)snprintf(inh_env, cap, "PICOSOFT_INHERIT=");
+        int dst = 5;
+        for (int i = 0; i < inh_n; i++) {
+            if (inh[i].hi_fd < 0) continue;
+            pos += (size_t)snprintf(inh_env + pos, cap - pos, "%s%llx:%d:%d:%llx:%x:%x",
+                pos > 17 ? "," : "", (unsigned long long)inh[i].h, inh[i].type, dst++,
+                (unsigned long long)inh[i].size, inh[i].flags, (unsigned)inh[i].max);
+        }
+    }
     posix_spawn_file_actions_t fa;
     posix_spawnattr_t at;
     int n = 0;
     while (e && e[n]) n++;
-    char **ev = need(calloc((size_t)n + 5, sizeof *ev)), mark[] = "PICOSOFT_GUEST_ENV=1", tell[] = "PICOSOFT_EXIT_FD=3", until[48];
+    char **ev = need(calloc((size_t)n + 7, sizeof *ev)), mark[] = "PICOSOFT_GUEST_ENV=1", tell[] = "PICOSOFT_EXIT_FD=3", until[48];
     int k = 0;
     ev[k++] = mark;
     ev[k++] = tell;
-    if (gate >= 0) ev[k++] = "PICOSOFT_RESUME=4";
+    if (gate_hi >= 0) ev[k++] = "PICOSOFT_RESUME=4";
+    if (inh_env) ev[k++] = inh_env;
+    if (exe && tls_crt_fds) ev[k++] = tls_crt_fds;
     if (g_deadline) { snprintf(until, sizeof until, "PICOSOFT_DEADLINE=%llu", (unsigned long long)g_deadline); ev[k++] = until; }
-    for (int i = 0; i < n; i++) if (strncmp(e[i], "PICOSOFT_RESUME=", 16) && strncmp(e[i], "PICOSOFT_GUEST_ENV=", 19) && strncmp(e[i], "PICOSOFT_EXIT_FD=", 17) && strncmp(e[i], "PICOSOFT_DEADLINE=", 18)) ev[k++] = e[i];
+    for (int i = 0; i < n; i++) if (strncmp(e[i], "PICOSOFT_RESUME=", 16) && strncmp(e[i], "PICOSOFT_GUEST_ENV=", 19) && strncmp(e[i], "PICOSOFT_EXIT_FD=", 17) && strncmp(e[i], "PICOSOFT_DEADLINE=", 18) && strncmp(e[i], "PICOSOFT_INHERIT=", 17) && strncmp(e[i], "PICOSOFT_CRT_FDS=", 17)) ev[k++] = e[i];
     posix_spawn_file_actions_init(&fa);
     posix_spawnattr_init(&at);
-    int hi[3];
-    for (int i = 0; i < 3; i++) hi[i] = fcntl(fds[i] >= 0 ? fds[i] : i, F_DUPFD_CLOEXEC, 10); /* clear of 0-2, so the order does not matter */
     for (int i = 0; i < 3; i++) if (hi[i] >= 0) posix_spawn_file_actions_adddup2(&fa, hi[i], i);
-    if (gate >= 0) posix_spawn_file_actions_adddup2(&fa, gate, 4);
     posix_spawn_file_actions_adddup2(&fa, to, 3);
+    if (gate_hi >= 0) posix_spawn_file_actions_adddup2(&fa, gate_hi, 4);
+    for (int i = 0, dst = 5; i < inh_n; i++) if (inh[i].hi_fd >= 0) posix_spawn_file_actions_adddup2(&fa, inh[i].hi_fd, dst++);
 #ifdef __APPLE__
     posix_spawnattr_setflags(&at, POSIX_SPAWN_CLOEXEC_DEFAULT);
 #endif
@@ -2636,9 +2680,12 @@ static int start_self(const char *exe, const char *cmdline, char **e, const char
     char *sh[] = {ps_opt.self, "cmd-c", "--bottle-path", ps_opt.bottle, "--cwd", (char *)(cwd ? cwd : "."), (char *)cmdline, NULL};
     int r = posix_spawn(pid, ps_opt.self, &fa, &at, exe ? argv : sh, ev);
     close(to);
+    if (gate_hi >= 0) close(gate_hi);
     for (int i = 0; i < 3; i++) if (hi[i] >= 0) close(hi[i]);
+    for (int i = 0; i < inh_n; i++) if (inh[i].hi_fd >= 0) close(inh[i].hi_fd);
     posix_spawn_file_actions_destroy(&fa);
     posix_spawnattr_destroy(&at);
+    free(inh_env);
     free(ev);
     if (r) close(told[0]); else { *from = told[0]; kid_add(*pid); }
     return r;
@@ -2772,7 +2819,35 @@ AW(CreateProcess) {
     int fds[3];
     for (int i = 0; i < 3; i++) { u64 h = g_std[i]; if (fl & 0x100) memcpy(&h, si + 80 + 8 * i, 8); fds[i] = std_fd(c, h, i); }
     Obj *t = obj_new(T_THREAD); t->suspended = !!(U(5) & 4);
+    tls_spawn_inherit = !!U(4);
+    char *crt_fds_env = NULL;
+    if (U(4)) {
+        u16 cb2 = 0; u64 lp2 = 0;
+        if (si) { memcpy(&cb2, si + 66, 2); memcpy(&lp2, si + 72, 8); }
+        if (cb2 >= 4 && lp2) {
+            i32 cnt = 0; memcpy(&cnt, (void *)lp2, 4);
+            if (cnt > 0 && cnt <= 2048 && (u32)(4 + cnt + cnt * 8) <= (u32)cb2) {
+                const u8 *flb = (const u8 *)lp2 + 4;
+                const u8 *hb = (const u8 *)lp2 + 4 + cnt;
+                size_t cap = (size_t)cnt * 32 + 32, pos = 0;
+                crt_fds_env = need(malloc(cap));
+                pos = (size_t)snprintf(crt_fds_env, cap, "PICOSOFT_CRT_FDS=");
+                for (int i = 3; i < cnt; i++) {
+                    u64 fh = 0; memcpy(&fh, hb + i * 8, 8);
+                    if ((flb[i] & 1) && fh != ~0ull && fh != 0)
+                        pos += (size_t)snprintf(crt_fds_env + pos, cap - pos, "%s%d:%llx:%x", pos > 17 ? "," : "", i, (unsigned long long)fh, (unsigned)flb[i]);
+                }
+                if (pos == 17) { free(crt_fds_env); crt_fds_env = NULL; }
+            }
+        } else {
+            crt_fds_env = crt_fds_env_build();
+        }
+    }
+    tls_crt_fds = crt_fds_env;
     HOBJ o = spawn(c, exe, cmd, env, own[2], fds, t);
+    tls_spawn_inherit = false;
+    tls_crt_fds = NULL;
+    free(crt_fds_env);
     for (int i = 0; i < 3; i++) free(own[i]);
     for (int i = 0; i < en; i++) free(env[i]);
     free(env);
@@ -2907,7 +2982,7 @@ ALIAS(GetProcessMemoryInfo, K32GetProcessMemoryInfo)
 
 /* ---- modules ---- */
 static Module *mod_of(u64 h) { if (!h) return ps_exe; for (Module *m = ps_modules; m; m = m->next) if ((u64)m->base == h) return m; return NULL; }
-static char *mod_path(Cpu *c, Module *m) { if (m->path) { char t[PATH_MAX]; return win_path(c, realpath(m->path, t) ? t : m->path); } char *t = tmp(c, 100); sprintf(t, "C:\\windows\\system32\\%s", m->name); return t; }
+static char *mod_path(Cpu *c, Module *m) { if (m->path) { char t[PATH_MAX]; return win_path(c, own_path(m->path, t) ? t : m->path); } char *t = tmp(c, 100); sprintf(t, "C:\\windows\\system32\\%s", m->name); return t; }
 AW(GetModuleHandle) { char *n = str_in(c, W, A(0)); Module *m = n ? ps_module_named(n) : ps_exe; if (!m && n && ps_system_dll(n)) { char e[300]; m = ps_load_name(n, e, sizeof e); } return m ? (u64)m->base : fail(c, E_MOD); }
 AW(GetModuleHandleEx) { u32 f = U(0); Module *m; if (f & 4) m = ps_module_at(A(1)); else { char *n = str_in(c, W, A(1)); m = n ? ps_module_named(n) : ps_exe; } PUT(u64, 2, m ? (u64)m->base : 0); return m ? 1 : fail(c, E_MOD); }
 AW(GetModuleFileName) {
@@ -3091,7 +3166,7 @@ AW(GetUserName) { u32 *n = P(u32, 1), k = str_units(W, "user"); if (*n < k) { *n
 AW(GetStartupInfo) { u8 *p = P(u8, 0); memset(p, 0, 104); u32 sz = 104, fl = 0x100; memcpy(p, &sz, 4); memcpy(p + 60, &fl, 4); memcpy(p + 80, g_std, 24); return 0; }
 
 /* ---- code pages and comparing ---- */
-CONST(GetACP, 65001) CONST(GetOEMCP, 65001) CONST(AreFileApisANSI, 1) CONST(IsValidCodePage, 1) CONST(IsDBCSLeadByte, 0) CONST(IsDBCSLeadByteEx, 0) CONST(GetUserDefaultLCID, 0x409) CONST(GetSystemDefaultLCID, 0x409) CONST(GetThreadLocale, 0x409) CONST(GetUserDefaultLangID, 0x409)
+CONST(GetACP, 65001) CONST(GetOEMCP, 65001) CONST(IsValidCodePage, 1) CONST(IsDBCSLeadByte, 0) CONST(IsDBCSLeadByteEx, 0) CONST(GetUserDefaultLCID, 0x409) CONST(GetSystemDefaultLCID, 0x409) CONST(GetThreadLocale, 0x409) CONST(GetUserDefaultLangID, 0x409)
 CONST(GetSystemDefaultLangID, 0x409) CONST(GetUserDefaultUILanguage, 0x409) CONST(GetSystemDefaultUILanguage, 0x409) CONST(IsValidLocale, 1)
 AW(GetCPInfo) { u32 cp = U(0); u8 *p = P(u8, 1); memset(p, 0, 20); u32 m = cp == 65001 || cp < 4 ? 4 : 1; memcpy(p, &m, 4); p[4] = '?'; return 1; }
 ALIAS(GetCPInfo, GetCPInfoA)
@@ -3362,7 +3437,7 @@ static int errno_win(int e) { /* host errno as the Windows C library numbers it 
     if (e == ETIMEDOUT) return 138;
     return 22;
 }
-static void set_errno(Cpu *c, int e) { *c_errno(c) = errno_win(e); }
+static void set_errno(Cpu *c, int e) { *c_errno(c) = errno_win(e); if (e) set_err(c, err_of(e)); }
 API(_errno) { return (u64)c_errno(c); }
 API(__doserrno) { return (u64)(c->teb + 0x68); }
 API(_set_errno) { *c_errno(c) = I(0); return 0; }
@@ -3380,8 +3455,9 @@ ALIAS(_strerror, strerror)
 
 /* File numbers: a small table over handles. */
 typedef struct Fd { u64 h; bool text, used, append, has_un; u8 un; } Fd;
+static u32 g_fmode;
 static Fd g_fd[2048];
-static int fd_new(u64 h, u32 fl) { pthread_mutex_lock(&g_lock); int i = 3; while (i < 2048 && g_fd[i].used) i++; if (i < 2048) g_fd[i] = (Fd){h, !(fl & 0x8000), true, fl & 8, false, 0}; pthread_mutex_unlock(&g_lock); return i < 2048 ? i : -1; }
+static int fd_new(u64 h, u32 fl) { bool txt = (fl & 0x8000) ? false : (fl & 0x4000) ? true : !(g_fmode & 0x8000); pthread_mutex_lock(&g_lock); int i = 3; while (i < 2048 && g_fd[i].used) i++; if (i < 2048) g_fd[i] = (Fd){h, txt, true, fl & 8, false, 0}; pthread_mutex_unlock(&g_lock); return i < 2048 ? i : -1; }
 static int host_fd(int fd) { if (fd < 0 || fd >= 2048 || !g_fd[fd].used) return -1; Obj *o = h_raw(g_fd[fd].h); return o ? o->fd : -1; }
 static i64 raw_write(int fd, const u8 *p, u64 n) { /* text files get CR LF */
     int h = host_fd(fd);
@@ -3529,7 +3605,9 @@ static i32 crt_open(Cpu *c, const char *w, u32 fl, u32 mode) {
     struct stat st;
     if (!fstat(fd, &st) && S_ISDIR(st.st_mode)) { close(fd); set_errno(c, EACCES); return -1; }
     char abs[PATH_MAX];
-    return fd_new(file_obj(fd, realpath(p, abs) ? abs : p), fl);
+    u64 fh = file_obj(fd, realpath(p, abs) ? abs : p);
+    if (!(fl & 0x80)) { pthread_mutex_lock(&g_lock); Obj *fo = h_raw(fh); if (fo) fo->inherit = true; pthread_mutex_unlock(&g_lock); }
+    return fd_new(fh, fl);
 }
 API(_open) { return (u32)crt_open(c, str_in(c, false, A(0)), U(1), U(2)); }
 API(_wopen) { return (u32)crt_open(c, str_in(c, true, A(0)), U(1), U(2)); }
@@ -3553,20 +3631,20 @@ API(_isatty) { int h = host_fd(I(0)); return h >= 0 && isatty(h) ? 64 : 0; }
 ALIAS(isatty, _isatty)
 API(_setmode) { int i = I(0); if (i < 0 || i >= 2048 || !g_fd[i].used) { set_errno(c, EBADF); return (u64)-1; } bool t = g_fd[i].text; g_fd[i].text = !(U(1) & 0x8000); return t ? 0x4000 : 0x8000; }
 ALIAS(setmode, _setmode)
-API(_dup) { int h = host_fd(I(0)); if (h < 0) { set_errno(c, EBADF); return (u64)-1; } return (u32)fd_new(file_obj(fcntl(h, F_DUPFD_CLOEXEC, 3), NULL), g_fd[I(0)].text ? 0 : 0x8000); }
-API(_dup2) { int a = I(0), b = I(1), h = host_fd(a); if (h < 0 || b < 0 || b >= 2048) { set_errno(c, EBADF); return (u64)-1; } if (a == b) return 0; int n = fcntl(h, F_DUPFD_CLOEXEC, 3); if (g_fd[b].used) h_close(g_fd[b].h); g_fd[b] = (Fd){file_obj(n, NULL), g_fd[a].text, true, g_fd[a].append}; if (b < 3) g_std[b] = g_fd[b].h; return 0; }
+API(_dup) { int h = host_fd(I(0)); if (h < 0) { set_errno(c, EBADF); return (u64)-1; } u64 nh = file_obj(fcntl(h, F_DUPFD_CLOEXEC, 3), NULL); pthread_mutex_lock(&g_lock); Obj *no = h_raw(nh); if (no) { no->inherit = true; Obj *oo = h_raw(g_fd[I(0)].h); if (oo) no->anon_pipe = oo->anon_pipe; } pthread_mutex_unlock(&g_lock); return (u32)fd_new(nh, g_fd[I(0)].text ? 0x4000 : 0x8000); }
+API(_dup2) { int a = I(0), b = I(1), h = host_fd(a); if (h < 0 || b < 0 || b >= 2048) { set_errno(c, EBADF); return (u64)-1; } if (a == b) return 0; int n = fcntl(h, F_DUPFD_CLOEXEC, 3); if (g_fd[b].used) h_close(g_fd[b].h); u64 nh = file_obj(n, NULL); pthread_mutex_lock(&g_lock); Obj *no = h_raw(nh); if (no) { no->inherit = true; Obj *oo = h_raw(g_fd[a].h); if (oo) no->anon_pipe = oo->anon_pipe; } pthread_mutex_unlock(&g_lock); g_fd[b] = (Fd){nh, g_fd[a].text, true, g_fd[a].append, false, 0}; if (b < 3) g_std[b] = g_fd[b].h; return 0; }
 API(_commit) { RETE(fsync(host_fd(I(0)))); }
 API(_chsize_s) { RETE(ftruncate(host_fd(I(0)), (off_t)A(1))); }
 ALIAS(_chsize, _chsize_s)
-API(_pipe) { int p[2]; if (pipe(p)) RETE(-1); fcntl(p[0], F_SETFD, FD_CLOEXEC); fcntl(p[1], F_SETFD, FD_CLOEXEC); P(i32, 0)[0] = fd_new(file_obj(p[0], NULL), U(2)); P(i32, 0)[1] = fd_new(file_obj(p[1], NULL), U(2)); return 0; }
+API(_pipe) { int p[2]; if (pipe(p)) RETE(-1); fcntl(p[0], F_SETFD, FD_CLOEXEC); fcntl(p[1], F_SETFD, FD_CLOEXEC); u64 ha = file_obj(p[0], NULL), hb = file_obj(p[1], NULL); bool inh = !(U(2) & 0x80); pthread_mutex_lock(&g_lock); h_raw(ha)->anon_pipe = h_raw(hb)->anon_pipe = true; h_raw(ha)->inherit = h_raw(hb)->inherit = inh; pthread_mutex_unlock(&g_lock); P(i32, 0)[0] = fd_new(ha, U(2)); P(i32, 0)[1] = fd_new(hb, U(2)); return 0; }
 static u32 mode_flags(const char *m, bool *rd, bool *wr) {
-    bool plus = strchr(m, '+'), bin = strchr(m, 'b');
+    bool plus = strchr(m, '+'), bin = strchr(m, 'b'), txt = strchr(m, 't');
     while (*m == ' ') m++;
     u32 f = *m == 'r' ? (plus ? 2 : 0) : *m == 'w' ? 0x300 | (plus ? 2 : 1) : *m == 'a' ? 0x108 | (plus ? 2 : 1) : ~0u;
     if (f == ~0u) return f;
     if (strchr(m, 'x')) f |= 0x400;
     *rd = *m == 'r' || plus; *wr = *m != 'r' || plus;
-    return f | (bin ? 0x8000 : 0);
+    return f | (bin ? 0x8000 : txt ? 0x4000 : 0);
 }
 static u64 f_open(Cpu *c, const char *w, const char *m) {
     bool rd, wr;
@@ -4231,12 +4309,20 @@ API(terminate) { flush_all(); ps_fatal(0xC0000409, "the program ended itself aft
 ALIAS(_invalid_parameter_noinfo_noreturn, terminate)
 API(_initterm) { for (u64 *p = P(u64, 0), *e = P(u64, 1); p < e; p++) if (*p) PS_CALL(c, *p, 0); return 0; }
 API(_initterm_e) { for (u64 *p = P(u64, 0), *e = P(u64, 1); p < e; p++) if (*p) { u32 r = (u32)PS_CALL(c, *p, 0); if (r) return r; } return 0; }
-static void env_blocks(void) {
-    static int have = -1;
-    if (have == g_envn && g_cenv) return;
-    have = g_envn;
-    g_cenv = need(calloc((size_t)g_envn + 1, sizeof *g_cenv)); g_wenv = need(calloc((size_t)g_envn + 1, sizeof *g_wenv));
+static void env_sync_locked(void) {
+    if (!g_cenv && !g_wenv) return;
+    g_cenv = need(calloc((size_t)g_envn + 1, sizeof *g_cenv));
+    g_wenv = need(calloc((size_t)g_envn + 1, sizeof *g_wenv));
     for (int i = 0; i < g_envn; i++) { g_cenv[i] = g_env[i]; g_wenv[i] = wide_dup(g_env[i]); }
+}
+static void env_blocks(void) {
+    pthread_mutex_lock(&g_env_lock);
+    if (!g_cenv) {
+        g_cenv = need(calloc((size_t)g_envn + 1, sizeof *g_cenv));
+        g_wenv = need(calloc((size_t)g_envn + 1, sizeof *g_wenv));
+        for (int i = 0; i < g_envn; i++) { g_cenv[i] = g_env[i]; g_wenv[i] = wide_dup(g_env[i]); }
+    }
+    pthread_mutex_unlock(&g_env_lock);
 }
 CONST(_set_app_type, 0) CONST(__set_app_type, 0) CONST(_configure_narrow_argv, 0) CONST(_configure_wide_argv, 0) CONST(_set_invalid_parameter_handler, 0) CONST(_set_thread_local_invalid_parameter_handler, 0) CONST(_controlfp_s, 0) CONST(_controlfp, 0x9001F) CONST(_control87, 0x9001F)
 CONST(_configthreadlocale, 1) CONST(__setusermatherr, 0) CONST(_set_abort_behavior, 0) CONST(_set_error_mode, 0) CONST(_invalid_parameter_noinfo, 0) CONST(_register_thread_local_exe_atexit_callback, 0) CONST(_crt_debugger_hook, 0) CONST(_fpreset, 0) CONST(_clearfp, 0) CONST(_statusfp, 0)
@@ -4258,9 +4344,10 @@ API(_get_narrow_winmain_command_line) { (void)c; char *p = g_cmd; bool q = false
 API(_get_wide_winmain_command_line) { (void)c; u16 *p = g_cmdw; bool q = false; while (*p && (q || (*p != ' ' && *p != '\t'))) { if (*p == '"') q = !q; p++; } while (*p == ' ' || *p == '\t') p++; return (u64)p; }
 API(__getmainargs) { env_blocks(); PUT(i32, 0, g_argc); *P(u64, 1) = (u64)g_argv; *P(u64, 2) = (u64)g_cenv; return 0; }
 API(__wgetmainargs) { env_blocks(); PUT(i32, 0, g_argc); *P(u64, 1) = (u64)g_wargv; *P(u64, 2) = (u64)g_wenv; return 0; }
-API(_get_pgmptr) { *P(u64, 0) = (u64)g_argv[0]; return 0; }
+API(_get_pgmptr) { *P(u64, 0) = (u64)(g_pgmptr ? g_pgmptr : g_argv[0]); return 0; }
 CONST(_ismbblead, 0)
 #include "picosoft_wow.inc"
+static u64 api___timezone(Cpu *c); static u64 api___daylight(Cpu *c); static u64 api___tzname(Cpu *c);
 u64 ps_data_export(const char *n) {
     if (ps_bias) return data32(n);
     static u64 iob;
@@ -4277,6 +4364,11 @@ u64 ps_data_export(const char *n) {
     if (!strcmp(n, "_iob")) return (u64)g_iob;
     if (!strcmp(n, "_environ") || !strcmp(n, "__initenv")) { env_blocks(); return (u64)&g_cenv; }
     if (!strcmp(n, "_wenviron") || !strcmp(n, "__winitenv")) { env_blocks(); return (u64)&g_wenv; }
+    if (!strcmp(n, "_timezone")) return api___timezone(NULL);
+    if (!strcmp(n, "_daylight")) return api___daylight(NULL);
+    if (!strcmp(n, "_tzname")) return api___tzname(NULL);
+    if (!strcmp(n, "_pgmptr")) return (u64)&g_pgmptr;
+    if (!strcmp(n, "_wpgmptr")) return (u64)&g_wpgmptr;
     if (!strcmp(n, "_pctype")) { for (u32 i = 0; i < 128; i++) ctab[i + 1] = (u16)ctype16(i); ctp = (u64)(ctab + 1); return (u64)&ctp; }
     (void)iob;
     return 0;
@@ -10545,6 +10637,37 @@ static _Noreturn void start(void) {
     snprintf(g_c, sizeof g_c, "%s/drive_c", ps_opt.bottle);
     g_tid = (u32)getpid() * 4 + 4;
     stdio_init();
+    if (getenv("PICOSOFT_INHERIT")) {
+        char *s = strdup(getenv("PICOSOFT_INHERIT"));
+        unsetenv("PICOSOFT_INHERIT");
+        for (char *p = s, *q; p && *p; p = q) {
+            q = strchr(p, ','); if (q) *q++ = 0;
+            unsigned long long h = 0, sz = 0; int ty = 0, fd = -1; unsigned fl = 0, mx = 0;
+            if (sscanf(p, "%llx:%d:%d:%llx:%x:%x", &h, &ty, &fd, &sz, &fl, &mx) == 6 && fd >= 5 && (h >> 32) == 0) {
+                fcntl(fd, F_SETFD, FD_CLOEXEC);
+                u32 idx = (u32)(h / 4);
+                if (idx >= g_hn) { u32 nn = g_hn ? g_hn * 2 : 256; while (nn <= idx) nn *= 2; g_h = need(realloc(g_h, nn * sizeof *g_h)); memset(g_h + g_hn, 0, (nn - g_hn) * sizeof *g_h); g_hn = nn; }
+                if (!g_h[idx]) {
+                    Obj *o = obj_new(ty); o->fd = fd; o->size = sz; o->inherit = true; o->max = (i32)mx;
+                    o->anon_pipe = !!(fl & 1); o->dir = !!(fl & 2); o->append = !!(fl & 4); o->refs = 1;
+                    g_h[idx] = o;
+                }
+            }
+        }
+        free(s);
+    }
+    if (getenv("PICOSOFT_CRT_FDS")) {
+        char *s = strdup(getenv("PICOSOFT_CRT_FDS"));
+        unsetenv("PICOSOFT_CRT_FDS");
+        for (char *p = s, *q; p && *p; p = q) {
+            q = strchr(p, ','); if (q) *q++ = 0;
+            int fd = -1; unsigned long long h = 0; unsigned flb = 0;
+            if (sscanf(p, "%d:%llx:%x", &fd, &h, &flb) == 3 && fd >= 3 && fd < 2048 && h_raw(h)) {
+                g_fd[fd] = (Fd){h, !!(flb & 0x80), true, !!(flb & 0x20), false, 0};
+            }
+        }
+        free(s);
+    }
     env_init();
     Module *m = ps_load(ps_opt.exe, true, err, sizeof err);
     if (!m) ps_fatal(126, "%s", err);
@@ -10553,7 +10676,9 @@ static _Noreturn void start(void) {
     thread_new(c, g_tid);
     atomic_fetch_add(&g_tid, 4);
     ((Obj *)c->thread)->refs = 1 << 20;
-    char *exe = win_path(c, ps_opt.exe);
+    char exe_abs[PATH_MAX];
+    char *exe = win_path(c, own_path(ps_opt.exe, exe_abs) ? exe_abs : ps_opt.exe);
+    g_pgmptr = strdup(exe); g_wpgmptr = wide_dup(exe);
     if (ps_opt.cmdline) g_cmd = ps_opt.cmdline;
     else { Out o = {0}; if (strchr(exe, ' ')) quote_arg(&o, exe); else out_text(&o, exe, strlen(exe)); for (int i = 0; i < ps_opt.argc; i++) { out_ch(&o, ' '); quote_arg(&o, ps_opt.argv[i]); } out_ch(&o, 0); g_cmd = (char *)o.p; }
     g_cmdw = wide_dup(g_cmd);
@@ -10578,6 +10703,7 @@ static _Noreturn void start(void) {
     ps_exit(0);
 }
 
+#include "picosoft_console.inc"
 #ifndef PICOSOFT_NO_CLACK
 #include "clack_rt.h"
 /* Called from Clack. Runs the program described by a JSON object and ends the process with its exit code. */

@@ -18,7 +18,7 @@ Unreleased. **19 fixed, 30 left.** Each numbered row tracks one finding or relat
 12. Left — Intel macOS write-fault bit unverified; supported Mac target is ARM64. VEH still has a finite 256-entry limit.
 13. Left — ARM64 x18 patching now follows reachable code from entry, symbols, exports and .pdata and skips branched-over literals; published patch tables are immutable. Indirect-only code, stripped binaries, dual-use data, missing addressing modes and trap cost still need a non-rewriting solution.
 14. Fixed — ARM64 ExitThread tested with a worker returning a distinct exit code; DLL static TLS propagated to live threads; builtin ordinals, forwarded export depth and builtin architecture headers corrected.
-15. Left — native signal dispatch still calls handlers on the alternate stack; full PSR, FP/NEON restoration and reentrancy unresolved.
+15. Left — Native faults transfer NEON, FPCR/FPSR and condition flags through ARM64 CONTEXT. Tested vector and Z edits on macOS. Dispatch still runs on alternate signal stack; reentrancy and Linux signal paths need validation.
 16. Left — up to 16 integer callback arguments and 32 inbound slots, but no general HFA, q-register, x8 aggregate-return or ARM64EC bridge.
 17. Left — FreeLibrary retains images for outstanding pointers; true unload and detach need lifetime tracking. PEB/LDR paths improved, exact parameters and PE32 lists incomplete.
 18. Left — ARM64 page-phase selection works for separable relocatable layouts. Other mixed pages still refused to preserve W^X. Jump buffers, common unwind recipes and vectored raises tested, not general prologue/epilogue unwinding, context restoration or C++ exceptions.

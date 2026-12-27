@@ -2184,15 +2184,20 @@ static bool teb_step(u64 pc, u64 *x, u64 teb) { /* carries out an instruction th
 #if defined(__aarch64__)
 /* Offers a fault in native ARM64 code to the program's vectored handlers, with the registers as an ARM64 CONTEXT. */
 static int veh_snapshot(u64 *out, int cap);
-static bool native_fault(Cpu *c, u64 *x, u64 *fp, u64 *lr, u64 *sp, u64 *pc, u32 *psr) {
+static bool native_fault(Cpu *c, u64 *x, u64 *fp, u64 *lr, u64 *sp, u64 *pc, u32 *psr, void *vectors, u32 *fpcr, u32 *fpsr) {
     static _Thread_local int depth;
     u8 ctx[0x390] __attribute__((aligned(16))) = {0};
     u64 *g = (u64 *)(void *)(ctx + 8), rec[19] = {0}, snap[256];
-    u32 flags = 0x400007, v[2] = {c->fcode, 0};
+    u32 flags = vectors ? 0x400007 : 0x400003, v[2] = {c->fcode, 0};
     int vn = depth <= 4 ? veh_snapshot(snap, 256) : 0;
     if (!vn) return false;
     memcpy(ctx, &flags, 4);
     memcpy(ctx + 4, psr, 4);
+    if (vectors) {
+        memcpy(ctx+0x110, vectors, 512);
+        memcpy(ctx+0x310, fpcr, 4);
+        memcpy(ctx+0x314, fpsr, 4);
+    }
     memcpy(g, x, 29 * 8);
     g[29] = *fp; g[30] = *lr; g[31] = *sp; g[32] = *pc;
     memcpy(rec, v, 8);
@@ -2207,6 +2212,11 @@ static bool native_fault(Cpu *c, u64 *x, u64 *fp, u64 *lr, u64 *sp, u64 *pc, u32
         memcpy(x, g, 29 * 8);
         *fp = g[29]; *lr = g[30]; *sp = g[31]; *pc = g[32];
         memcpy(psr, ctx + 4, 4);
+        if (vectors) {
+            memcpy(vectors, ctx+0x110, 512);
+            memcpy(fpcr, ctx+0x310, 4);
+            memcpy(fpsr, ctx+0x314, 4);
+        }
         return true;
     }
     return false;
@@ -2280,10 +2290,12 @@ static void on_signal(int sig, siginfo_t *si, void *ucv) {
     if (sig != SIGTRAP && !w && (u64)si->si_addr - SHARED < sizeof g_shared && shared_read(*(u32 *)pc, (u64)si->si_addr, uc->uc_mcontext->__ss.__x)) { uc->uc_mcontext->__ss.__pc += 4; return; }
 #elif defined(__linux__) && defined(__aarch64__)
     u64 pc = uc->uc_mcontext.pc;
+    struct fpsimd_context *fpstate = NULL;
     for (const u8 *p = (const void *)uc->uc_mcontext.__reserved, *end = p + sizeof uc->uc_mcontext.__reserved; p + sizeof(struct esr_context) <= end;) {
         const struct esr_context *e = (const void *)p; /* the kernel's records; this one says what kind of access failed */
-        if (e->head.magic == ESR_MAGIC) { w = e->esr >> 6 & 1; break; }
-        if (!e->head.magic || !e->head.size) break;
+        if (!e->head.magic || e->head.size < sizeof e->head || e->head.size > (size_t)(end-p)) break;
+        if (e->head.magic == ESR_MAGIC && e->head.size >= sizeof *e) w = e->esr >> 6 & 1;
+        if (e->head.magic == FPSIMD_MAGIC && e->head.size >= sizeof *fpstate) fpstate = (void *)p;
         p += e->head.size;
     }
     if (sig == SIGTRAP && c->native && teb_step(pc, (u64 *)uc->uc_mcontext.regs, (u64)c->teb)) { uc->uc_mcontext.pc += 4; return; }
@@ -2301,11 +2313,16 @@ static void on_signal(int sig, siginfo_t *si, void *ucv) {
     if (c->native) {
 #if defined(__APPLE__) && defined(__aarch64__)
         struct __darwin_arm_thread_state64 *r = &uc->uc_mcontext->__ss;
-        if (native_fault(c, r->__x, &r->__fp, &r->__lr, &r->__sp, &r->__pc, &r->__cpsr)) return;
+        struct __darwin_arm_neon_state64 *ns = &uc->uc_mcontext->__ns;
+        if (native_fault(c, r->__x, &r->__fp, &r->__lr, &r->__sp, &r->__pc, &r->__cpsr, ns->__v, &ns->__fpcr, &ns->__fpsr)) return;
 #elif defined(__linux__) && defined(__aarch64__)
         u32 psr = (u32)uc->uc_mcontext.pstate;
         u64 *r = (u64 *)uc->uc_mcontext.regs;
-        if (native_fault(c, r, r + 29, r + 30, (u64 *)&uc->uc_mcontext.sp, (u64 *)&uc->uc_mcontext.pc, &psr)) return;
+        if (native_fault(c, r, r + 29, r + 30, (u64 *)&uc->uc_mcontext.sp, (u64 *)&uc->uc_mcontext.pc, &psr,
+                         fpstate ? fpstate->vregs : NULL, fpstate ? &fpstate->fpcr : NULL, fpstate ? &fpstate->fpsr : NULL)) {
+            uc->uc_mcontext.pstate = (uc->uc_mcontext.pstate & ~0xf0000000ull) | (psr & 0xf0000000u);
+            return;
+        }
 #endif
         char b[128];
         ps_fatal(c->fcode, "unhandled exception 0x%08X at %s (address 0x%llx)", c->fcode, where(pc, b, sizeof b), (unsigned long long)c->faddr);

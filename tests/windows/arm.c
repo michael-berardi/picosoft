@@ -14,7 +14,16 @@ API void *RtlLookupFunctionEntry(U, U *, void *);
 API U RtlVirtualUnwind(unsigned, U, U, void *, void *, U *, U *, void *);
 API void *AddVectoredExceptionHandler(unsigned, int (*)(unsigned **));
 API void RaiseException(unsigned, unsigned, unsigned, U *);
-static int handler(unsigned **p) { return **p == 0xe1234567 ? -1 : 0; }
+static int handler(unsigned **p) {
+    if (**p == 0xe1234567) return -1;
+    if (**p != 0xc0000005) return 0;
+    U *ctx = (U *)p[1];
+    if (ctx[34] != 123 || ctx[35] != 123) return 0;
+    ctx[34] = 321;
+    ctx[33] += 4;
+    p[1][1] |= 1u << 30; /* Z */
+    return -1;
+}
 static volatile U reloc = (U)&ExitProcess;
 static U env[24];
 static volatile unsigned marker;
@@ -46,6 +55,10 @@ void entry(void) {
         ExitProcess(7);
     AddVectoredExceptionHandler(1, handler);
     RaiseException(0xe1234567, 0, 0, 0);
+    U result;
+    __asm__ volatile("mov x9,#123; dup v0.2d,x9; cmp x9,#0; mov x10,#0; ldr x9,[x10]; "
+                     "fmov x9,d0; csel %0,x9,xzr,eq" : "=r"(result) :: "x9","x10","v0","cc");
+    if (result != 321) ExitProcess(8);
     SetLastError(42);
     __asm__ volatile("ldr %w0, [x18, #0x68]" : "=r"(value));
     if (value != 42 || GetLastError() != 42)

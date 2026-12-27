@@ -1,6 +1,6 @@
 # PicoSoft compatibility audit disposition
 
-Unreleased. **17 fixed, 32 left.** Each numbered row tracks one finding or related group from the full audit, including earlier fixes. **Left** includes partial work and unverified claims; it does not mean no progress. Counts are groups, not APIs. Roadmap and performance recommendations refer back to the same rows rather than counting a finding twice.
+Unreleased. **18 fixed, 31 left.** Each numbered row tracks one finding or related group from the full audit, including earlier fixes. **Left** includes partial work and unverified claims; it does not mean no progress. Counts are groups, not APIs. Roadmap and performance recommendations refer back to the same rows rather than counting a finding twice.
 
 ## CPU, faults and loader
 
@@ -10,7 +10,7 @@ Unreleased. **17 fixed, 32 left.** Each numbered row tracks one finding or relat
 04. Fixed — UWOP_EPILOG slot length and dynamic x64 function tables.
 05. Fixed — x64 virtual unwind recognizes epilogue suffixes, applies remaining stack adjustment/pops/return and skips handlers. Tested at every instruction of an add/pop/pop/ret epilogue.
 06. Fixed — guest mapping trims use actual host pages; linked jumps and compiled loops check generation.
-07. Left — 15-byte and page checks added; exact executable section boundaries and cross-page decode faults need more work.
+07. Fixed — Decoded instruction fetch is bounded by loaded executable section extents and committed code spans. A crossing into a non-code span raises execute AV at the missing byte; regression covers PE data, decommit and recommit. Dynamic protection limitations tracked in 27.
 08. Fixed — LOCK CMP, operand-size MOVSXD, address-size LOOP/JECXZ, signed divide overflow and REX.W string lengths.
 09. Left — address-size string operations and nested ENTER still unsupported.
 10. Left — MXCSR host rounding isolation and FTZ/DAZ are incomplete; x87 arithmetic uses doubles, not extended precision. FIST16 fixed, save/restore and packed BCD incomplete.

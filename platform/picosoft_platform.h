@@ -110,6 +110,8 @@ typedef struct Module {
     u8 *base;
     u32 map_shift;
     u64 size, entry, pref;
+    u32 exec_n;
+    struct { u32 lo, hi; } exec[96];
     u32 tls_index, exp_rva, exp_size, pdata_rva, pdata_n, rsrc_rva, rsrc_size;
     u64 tls_dir;
     u16 machine, subsystem;
@@ -170,7 +172,7 @@ extern Options ps_opt;
 int ps_win32_init(void);
 _Noreturn void ps_exit(u32 code);
 _Noreturn void ps_fatal(u32 code, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
-bool ps_is_code(u64 addr);
+u64 ps_code_end(u64 addr);
 void ps_api_table(const ApiDef **begin, const ApiDef **end);
 bool ps_dll_path(const char *name, char *out, size_t n);
 bool ps_host_to_win(const char *host, char *out, size_t cap);

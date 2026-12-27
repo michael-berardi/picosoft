@@ -1585,14 +1585,19 @@ API(VirtualQuery) {
 }
 API(FlushInstructionCache) { ps_code_changed(); return 1; }
 CONST(VirtualLock, 1) CONST(VirtualUnlock, 1)
-bool ps_is_code(u64 a) {
+u64 ps_code_end(u64 a) {
     Module *m = ps_module_at(a);
-    if (m) return !m->builtin;
+    if (m) {
+        u64 off = a - (u64)m->base;
+        for (u32 i = 0; i < m->exec_n; i++)
+            if (off >= m->exec[i].lo && off < m->exec[i].hi) return (u64)m->base + m->exec[i].hi;
+        return a;
+    }
     pthread_rwlock_rdlock(&g_rl);
     Region *r = region_at(a);
     bool ok = r && (r->prot & 0xf0) && r->commit[(a - r->base) / 4096];
     pthread_rwlock_unlock(&g_rl);
-    return ok;
+    return ok ? (a | 4095) + 1 : a;
 }
 API(IsBadReadPtr) { return A(0) < 65536; }
 ALIAS(IsBadWritePtr, IsBadReadPtr)

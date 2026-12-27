@@ -35,10 +35,41 @@ static int epilogue(void) {
     return 0;
 }
 
+static BYTE *expected;
+static LONG WINAPI fetch_fault(EXCEPTION_POINTERS *p) {
+    EXCEPTION_RECORD *r = p->ExceptionRecord;
+    if (r->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || r->ExceptionInformation[0] != 8 ||
+        r->ExceptionInformation[1] != (ULONG_PTR)expected) return EXCEPTION_CONTINUE_SEARCH;
+    p->ContextRecord->Rip = *(DWORD64 *)p->ContextRecord->Rsp;
+    p->ContextRecord->Rsp += 8;
+    p->ContextRecord->Rax = 17;
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+static int fetch(void) {
+    static BYTE data[] = {0x31,0xc0,0xc3};
+    void *h = AddVectoredExceptionHandler(1, fetch_fault);
+    expected = data;
+    if (((int (*)(void))data)() != 17) return 5;
+    BYTE *p = VirtualAlloc(NULL,65536,MEM_RESERVE|MEM_COMMIT,PAGE_EXECUTE_READWRITE);
+    if (!p) return 6;
+    expected = p+16384;
+    memcpy(expected-2, "\xb8\x2a\0\0\0\xc3", 6);
+    if (!VirtualFree(expected,16384,MEM_DECOMMIT)) return 7;
+    if (((int (*)(void))(expected-2))() != 17) return 8;
+    if (VirtualAlloc(expected,16384,MEM_COMMIT,PAGE_EXECUTE_READWRITE) != expected) return 9;
+    memcpy(expected,"\0\0\0\xc3",4);
+    if (((int (*)(void))(expected-2))() != 42) return 10;
+    RemoveVectoredExceptionHandler(h);
+    VirtualFree(p,0,MEM_RELEASE);
+    return 0;
+}
+
 int main(void) {
     int rc = api_fault();
     if (rc) return rc;
     rc = epilogue();
+    if (rc) return rc;
+    rc = fetch();
     if (rc) return rc;
     return 0;
 }

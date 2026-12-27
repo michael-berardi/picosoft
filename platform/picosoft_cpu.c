@@ -1196,7 +1196,7 @@ lookup: {
 }
 
 /* ---- decoder ---- */
-typedef struct Dec { const u8 *p; u8 rex, osz, f2, f3, lock, seg, a32, mod, riprel, m; } Dec;
+typedef struct Dec { const u8 *p; u64 bias; u8 rex, osz, f2, f3, lock, seg, a32, mod, riprel, m; } Dec;
 static i64 imms(Dec *d, u32 sz) {
     switch (sz) {
     case 1: return *(const i8 *)d->p++;
@@ -1311,7 +1311,7 @@ static bool decode_0f(Dec *d, Op *o, u32 sz) {
         bad_op(o);
         return true;
     }
-    if (op >= 0x80 && op <= 0x8F) { i64 rel = imms(d, 4); o->tgt = (u64)d->p + (u64)rel; o->nxt = (u64)d->p; o->id = OP_JCC_0 + (op & 15); return true; }
+    if (op >= 0x80 && op <= 0x8F) { i64 rel = imms(d, 4); o->tgt = ((u64)d->p + d->bias) + (u64)rel; o->nxt = ((u64)d->p + d->bias); o->id = OP_JCC_0 + (op & 15); return true; }
     if (op >= 0xC8 && op <= 0xCF) { o->rm = (op & 7) | (d->rex & 1) << 3; o->sz = sz; fn(o, f_bswap); return false; }
     switch (op) {
     case 0x05: case 0x0B: case 0x34: trap(o, 0xC000001D); return true;
@@ -1461,7 +1461,7 @@ static bool decode_one(Dec *d, Op *o) {
     case 0x69: case 0x6B: modrm(d, o); o->sz = sz; o->imm = (u64)imms(d, op == 0x6B ? 1 : izs);
         if (o->mem || sz == 2) { o->rep = 1; fn(o, f_imul3); } else o->id = OP_IMUL_RI4 + (sz == 8);
         return false;
-    case 0x70 ... 0x7F: { i64 rel = imms(d, 1); o->tgt = (u64)d->p + (u64)rel; o->nxt = (u64)d->p; o->id = OP_JCC_0 + (op & 15); return true; }
+    case 0x70 ... 0x7F: { i64 rel = imms(d, 1); o->tgt = ((u64)d->p + d->bias) + (u64)rel; o->nxt = ((u64)d->p + d->bias); o->id = OP_JCC_0 + (op & 15); return true; }
     case 0x80: case 0x81: case 0x83: {
         modrm(d, o);
         u32 k = o->reg & 7;
@@ -1522,9 +1522,9 @@ static bool decode_one(Dec *d, Op *o) {
     case 0xCD: trap(o, (u8)imms(d, 1) == 0x29 ? 0xC0000409 : 0xC0000005); return true;
     case 0xD7: o->seg = d->seg; fn(o, f_xlat); return false;
     case 0xD8 ... 0xDF: modrm(d, o); o->cc = op & 7; o->reg &= 7; if (!o->mem) o->rm &= 7; o->imm = d->m; fn(o, f_x87); return false;
-    case 0xE0: case 0xE1: case 0xE2: case 0xE3: { i64 rel = imms(d, 1); o->tgt = (u64)d->p + (u64)rel; o->nxt = (u64)d->p; o->cc = op & 3; o->a32 = ps_bias || d->a32; d->a32 = 0; o->id = OP_JLOOP; return true; }
-    case 0xE8: { i64 rel = imms(d, 4); o->tgt = (u64)d->p + (u64)rel; o->nxt = (u64)d->p; o->id = OP_CALL; return true; }
-    case 0xE9: case 0xEB: { i64 rel = imms(d, op == 0xEB ? 1 : 4); o->tgt = (u64)d->p + (u64)rel; o->id = OP_JMP; return true; }
+    case 0xE0: case 0xE1: case 0xE2: case 0xE3: { i64 rel = imms(d, 1); o->tgt = ((u64)d->p + d->bias) + (u64)rel; o->nxt = ((u64)d->p + d->bias); o->cc = op & 3; o->a32 = ps_bias || d->a32; d->a32 = 0; o->id = OP_JLOOP; return true; }
+    case 0xE8: { i64 rel = imms(d, 4); o->tgt = ((u64)d->p + d->bias) + (u64)rel; o->nxt = ((u64)d->p + d->bias); o->id = OP_CALL; return true; }
+    case 0xE9: case 0xEB: { i64 rel = imms(d, op == 0xEB ? 1 : 4); o->tgt = ((u64)d->p + d->bias) + (u64)rel; o->id = OP_JMP; return true; }
     case 0xF4: trap(o, 0xC0000096); return true;
     case 0xF5: o->cc = 4; fn(o, f_flagop); return false;
     case 0xF8: case 0xF9: o->cc = op & 1; fn(o, f_flagop); return false;
@@ -1547,7 +1547,7 @@ static bool decode_one(Dec *d, Op *o) {
             return false;
         }
         if (op == 0xFE) break;
-        o->nxt = (u64)d->p;
+        o->nxt = ((u64)d->p + d->bias);
         if (o->cc == 2) { o->id = o->mem ? OP_CALL_M : OP_CALL_R; return true; }
         if (o->cc == 4) { o->id = o->mem ? OP_JMP_M : OP_JMP_R; return true; }
         if (o->cc == 6) { if (o->mem || d->osz) { o->sz = d->osz ? 2 : WORD; fn(o, f_pushm); } else { o->reg = o->rm; o->id = OP_PUSH_R; } return false; }
@@ -1566,7 +1566,10 @@ typedef struct CodePool {
 } CodePool;
 static CodePool *g_pool;
 static u32 g_pool_id;
-static _Thread_local Op g_fault_op;
+static void f_fetch_fault(Cpu *c, const Op *o) {
+    c->cur = o;
+    ps_throw(c, 0xc0000005, o->imm, 8);
+}
 
 static CodePool *pool_new(u32 gen) {
     CodePool *p = calloc(1, sizeof *p);
@@ -1647,30 +1650,46 @@ static Block *find(Cpu *c, u64 rip) {
         o->h = g_labels[o->id];
         o++;
     } else {
-        if (!ps_is_code(rip)) {
-            g_tls_cache_locked = false;
-            pthread_mutex_unlock(&g_cache_mu);
-            c->rip = rip;
-            g_fault_op.rip = rip;
-            g_fault_op.id = OP_NOP;
-            c->cur = &g_fault_op;
-            ps_throw(c, 0xC0000005, rip, 8);
-        }
         const u8 *p = (const u8 *)rip;
-        u64 page = rip >> 12;
+        u64 limit = ps_code_end(rip);
         for (int n = 0;; n++) {
-            if (((u64)p >> 12) != page) {
-                page = (u64)p >> 12;
-                if (!ps_is_code((u64)p)) { o->tgt = (u64)p; o->id = OP_JMP; o->h = g_labels[OP_JMP]; o++; break; }
-            }
             Dec d = {.p = p, .seg = RZERO};
             memset(o, 0, sizeof *o);
             o->rip = (u64)p;
             o->base = o->idx = o->seg = RZERO;
             if (n == 120) { o->tgt = (u64)p; o->id = OP_JMP; o->h = g_labels[OP_JMP]; o++; break; }
             c->cur = o;
+            /* Near a boundary, pad the decoder's lookahead (including
+             * overlength instructions). Only fault on bytes consumed by
+             * the instruction. Earlier ops in the block must run first. */
+            u8 window[32];
+            const u8 *start = p;
+            if (limit - (u64)p < sizeof window) {
+                u64 avail = limit - (u64)p;
+                while (avail < 15) {
+                    u64 next = ps_code_end(limit);
+                    if (next == limit) break;
+                    limit = next;
+                    avail = limit - (u64)p;
+                }
+                if (avail < sizeof window) {
+                    memset(window, 0, sizeof window);
+                    if (avail) memcpy(window, p, avail);
+                    start = d.p = window;
+                    d.bias = (u64)p - (u64)window;
+                }
+            }
             bool end = decode_one(&d, o);
-            if ((ps_bias && d.a32) || d.p - p > 15) { bad_op(o); end = true; }
+            u64 used = d.p - start;
+            if (used > limit - (u64)p && limit - (u64)p < 15) {
+                o->imm = limit;
+                fn(o, f_fetch_fault);
+                o->h = g_labels[OP_FN];
+                o++;
+                break;
+            }
+            d.p = p + (used <= 15 ? used : 15);
+            if ((ps_bias && d.a32) || used > 15) { bad_op(o); end = true; }
             if (d.riprel) o->disp += (i64)d.p;
             if (d.a32 && o->mem) {
                 Op e = *o;
@@ -2892,6 +2911,12 @@ Module *ps_load(const char *path, bool exe, char *err, size_t errn) {
     for (u32 i = 0; i < nsec; i++) {
         const u8 *s = sec + 40 * i;
         u32 vs = rd32(s + 8), va = rd32(s + 12), rs = rd32(s + 16), rp = rd32(s + 20);
+        if ((rd32(s+36) & 0x20000000) && (vs || rs)) {
+            u32 len = vs ? vs : rs;
+            if (!in_image(m, va, len)) BAD("executable section outside image");
+            m->exec[m->exec_n].lo = va;
+            m->exec[m->exec_n++].hi = va + len;
+        }
         u32 n = vs && vs < rs ? vs : rs;
         if (!n) continue;
         if (rp > flen || n > flen - rp || !in_image(m, va, n)) BAD("%s is cut short or damaged", path);

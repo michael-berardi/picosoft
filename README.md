@@ -2,7 +2,7 @@
 
 PicoSoft runs 64-bit Windows test programs on Apple silicon without Windows, Wine or a virtual machine. It matched the expected output of all 784 programs in Clack’s Windows compatibility suite.
 
-One 1.3 MB executable interprets x86-64 code and runs ARM64 instructions directly on Apple silicon. A new bottle starts with 591 bytes of file contents. No Windows disk image or background service is required.
+One executable under 2 MB interprets x86-64 code and runs ARM64 instructions directly on Apple silicon. A new bottle starts with 591 bytes of file contents. No Windows disk image or background service is required.
 
 | Check | Result |
 | --- | ---: |

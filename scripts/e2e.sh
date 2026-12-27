@@ -1,15 +1,23 @@
 #!/usr/bin/env bash
 # Compiles real Windows programs with MinGW-w64 and Clack, and runs them through the release build.
+[ -n "${BASH_VERSION:-}" ] || exec bash "$0" "$@"
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PS="${PICOSOFT_BIN:-$ROOT/.clack-out/picosoft}"
 CC="${MINGW_CC:-x86_64-w64-mingw32-gcc}"
 CXX="${MINGW_CXX:-x86_64-w64-mingw32-g++}"
 T="$(mktemp -d)"
-trap 'rm -rf "$T"' EXIT
+trap 'if [ -n "${TLS_PID:-}" ]; then kill "$TLS_PID" 2>/dev/null || :; fi; rm -rf "$T"' EXIT
 export PICOSOFT_HOME="$T/home" PICOSOFT_NO_UPDATE_CHECK=1
 W="$ROOT/tests/windows"
-mkdir "$T/w" "$T/gui"
+mkdir "$T/w" "$T/gui" "$T/batch"
+"$CC" -O2 -Wall -Wextra "$W/crypto.c" -o "$T/w/crypto.exe" -lcrypt32 -lbcrypt
+"$CC" -O2 -Wall -Wextra "$W/schannel.c" -o "$T/schannel.exe" -lsecur32 -lcrypt32 -lws2_32
+"$CC" -O2 -Wall -Wextra "$W/dialogs.c" -o "$T/w/dialogs.exe" -lcomdlg32 -lole32 -luuid -lshell32
+"$CC" -O2 -Wall -Wextra "$W/ipc.c" -o "$T/w/ipc.exe"
+"$CC" -O2 -Wall -Wextra -shared -DSERVER "$W/activation.c" -o "$T/w/activation.dll" -lole32 -luuid
+"$CC" -O2 -Wall -Wextra "$W/activation.c" -o "$T/w/activation.exe" -lole32 -luuid -ladvapi32
+"$CC" -O2 -Wall -Wextra "$W/helpers.c" -o "$T/w/helpers.exe" -liphlpapi -ldbghelp -lwinmm -lcomctl32
 "$CC" -O2 -Wall -static "$W/system.c" -o "$T/w/system.exe" -lws2_32 -lbcrypt -ladvapi32
 "$CC" -O0 -static "$W/system.c" -o "$T/w/system_o0.exe" -lws2_32 -lbcrypt -ladvapi32
 "$CC" -O2 -Wall -static "$W/http.c" -o "$T/w/http.exe" -lwinhttp -lws2_32
@@ -32,12 +40,55 @@ walk=-mcrtdll=ucrt; [ "$(uname -s)" = Darwin ] && walk=-DHEAPWALK # glibc cannot
 "$CC" -O2 -Wall -municode -mwindows "$W/window.c" -o "$T/gui/window.exe" -lgdi32
 clack build --release --target x86_64-pc-windows-gnu "$W/language.cl" -o "$T/w/language.exe" >/dev/null
 if command -v go >/dev/null; then
+  GO111MODULE=off GOOS=windows GOARCH=amd64 go build -o "$T/go_https.exe" "$W/go_https.go"
   for a in amd64 arm64; do
     [ "$a" = arm64 ] && [ "$(uname -m)" != arm64 ] && continue
     GO111MODULE=off GOOS=windows GOARCH=$a go build -o "$T/w/go_$a.exe" "$W/program.go"
   done
 fi
 cd "$T/w"
+# A disposable HTTPS chain, generated locally. The guest's ROOT store is process-local.
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=TestRoot -keyout ca.key -out ca.pem -addext basicConstraints=critical,CA:TRUE 2>/dev/null
+openssl req -newkey rsa:2048 -nodes -subj /CN=localhost -keyout server.key -out server.csr 2>/dev/null
+printf '%s\n' 'subjectAltName=DNS:localhost' 'extendedKeyUsage=serverAuth' 'basicConstraints=CA:FALSE' > server.ext
+openssl x509 -req -in server.csr -CA ca.pem -CAkey ca.key -set_serial 2 -days 1 -extfile server.ext -out server.pem 2>/dev/null
+openssl x509 -in ca.pem -outform der -out ca.der
+openssl x509 -in server.pem -outform der -out server.der
+rm -f ca.key server.csr server.ext
+serve_tls() {
+python3 - "$1" <<'PY' &
+import socket,ssl,sys
+ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.load_cert_chain('server.pem','server.key')
+with socket.socket() as server:
+    server.bind(('127.0.0.1',0))
+    server.listen(1)
+    server.settimeout(45)
+    with open(sys.argv[1],'w') as port: print(server.getsockname()[1],file=port)
+    with ctx.wrap_socket(server.accept()[0],server_side=True) as conn:
+        assert conn.recv(4096).startswith(b'GET / ')
+        conn.sendall(b'HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok')
+PY
+TLS_PID=$!
+for i in {1..200}; do [ ! -s "$1" ] || break; sleep 0.02; done
+[ -s "$1" ]
+}
+serve_tls tls.port
+"$PS" test --timeout 15000 "$T/schannel.exe"
+wait "$TLS_PID"
+TLS_PID=
+if [ -f "$T/go_https.exe" ]; then
+  serve_tls go.port
+  "$PS" test --timeout 20000 "$T/go_https.exe"
+  wait "$TLS_PID"
+  TLS_PID=
+fi
+rm -f server.key server.pem tls.port go.port ca.pem
+cp "$W/batch.cmd" "$T/batch/"
+"$PS" cmd-c --bottle-path "$T/home" --cwd "$T/batch" '/c batch.cmd' | tr -d '\r' > "$T/output"
+printf '%s\n' sum=6 fields=3+6 'nested=hello world' item=a item=b dir=folder1 shifted=last > "$T/expected"
+diff -u "$T/expected" "$T/output"
+echo "ok   batch.cmd"
 "$PS" test --timeout 20000 "$T/w"
 
 code=0

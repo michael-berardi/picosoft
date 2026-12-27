@@ -179,4 +179,38 @@ void ps_gui_blit(u64 hwnd, const u32 *px, int w, int h);
 int ps_gui_message_box(const char *text, const char *title, u32 type);
 /* Called by the surface with user input. */
 void ps_gui_event(u64 hwnd, u32 msg, u64 wp, u64 lp);
+
+/* ---- host clipboard, file dialogs & certificate trust ---- */
+char *ps_gui_clip_get(void);
+void ps_gui_clip_set(const char *utf8);
+typedef struct PsFileDlgReq {
+    bool save, multi, pick_folders;
+    const char *title, *dir, *name, *defext;
+    const char *const *filter_exts;
+} PsFileDlgReq;
+size_t ps_gui_file_dialog(const PsFileDlgReq *req, char ***out_paths);
+typedef void (*PsCertCb)(const u8 *der, size_t len, void *ctx);
+#ifdef __linux__
+void *ps_host_crypto(void);
+#endif
+size_t ps_host_root_certs(PsCertCb cb, void *ctx);
+typedef struct PsChainOut { u8 **ders; size_t *lens; size_t n; u32 win_err; } PsChainOut;
+bool ps_host_verify_chain(const u8 *leaf_der, size_t leaf_len,
+                          const u8 *const *extra_ders, const size_t *extra_lens, size_t extra_n,
+                          const u8 *const *anchor_ders, const size_t *anchor_lens, size_t anchor_n,
+                          const char *hostname, i64 verify_time_unix, PsChainOut *out);
+void ps_host_chain_free(PsChainOut *out);
+
+/* A client TLS session driven entirely by SSPI buffers, never a host socket. */
+typedef struct PsTLS {
+    void *ssl, *in, *out;
+    const u8 *input; size_t avail;
+    u8 *wire; size_t used, capacity;
+    PsChainOut peer;
+} PsTLS;
+enum { PS_TLS_HANDSHAKE, PS_TLS_WRITE, PS_TLS_READ, PS_TLS_CLOSE };
+bool ps_tls_open(PsTLS *t, const char *host);
+/* 0: complete, 1: needs more network bytes, 2: closed, -1: error */
+int ps_tls_step(PsTLS *t, int op, u8 *data, size_t *n);
+void ps_tls_close(PsTLS *t);
 #endif

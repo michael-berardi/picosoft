@@ -104,9 +104,8 @@ pub fn parse(line: &str) -> Result<Vec<Step>, String> {
         if end { break; }
         if ch == '&' || ch == '|' {
             let double = next == ch;
-            if ch == '|' && !double { return Err("pipes between commands are not supported by the built-in command shell".to_string()); }
             steps.push(now);
-            now = step(if ch == '|' { "||" } else if double { "&&" } else { "&" });
+            now = step(if ch == '|' { if double { "||" } else { "|" } } else if double { "&&" } else { "&" });
             i += if double { 2 } else { 1 };
             continue;
         }
@@ -134,6 +133,8 @@ pub fn parse(line: &str) -> Result<Vec<Step>, String> {
 }
 
 extern "C" {
+    #[axiom]
+    fn ps_shell_pipe(stages: String, bottle: String, me: String, delayed: i64) -> i64;
     #[axiom]
     fn ps_shell_start(exe: String, line: String, bottle: String, me: String, input: i64, output: i64, errors: i64) -> i64;
 }
@@ -414,6 +415,36 @@ impl Arithmetic {
     }
 }
 
+fn block_end(text: &str) -> Option<usize> {
+    let mut level = 0;
+    let mut quote = false;
+    let mut escape = false;
+    for (i,c) in text.char_indices() {
+        if escape { escape = false; continue; }
+        if c == '"' { quote = !quote; }
+        if quote { continue; }
+        if c == '^' { escape = true; }
+        if c == '(' { level += 1; }
+        if c == ')' { level -= 1; if level == 0 { return Some(i); } }
+    }
+    None
+}
+
+fn wildcard(pattern: &str, value: &str) -> bool {
+    if pattern == "*.*" { return true; }
+    let p: Vec<char> = pattern.to_lowercase().chars().collect();
+    let v: Vec<char> = value.to_lowercase().chars().collect();
+    let (mut i,mut j,mut star,mut retry): (usize,usize,usize,usize) = (0,0,0,0);
+    while j < v.len() {
+        if i < p.len() && (p[i] == '?' || p[i] == v[j]) { i += 1; j += 1; }
+        else if i < p.len() && p[i] == '*' { i += 1; star = i; retry = j; }
+        else if star > 0 { retry += 1; j = retry; i = star; }
+        else { return false; }
+    }
+    while i < p.len() && p[i] == '*' { i += 1; }
+    i == p.len()
+}
+
 impl Shell {
     fn host(&self, p: &str) -> String {
         let rooted = (p.starts_with("\\") || p.starts_with("/")) && !p.starts_with("\\\\") && !p.starts_with("//");
@@ -558,6 +589,14 @@ impl Shell {
                 if more.starts_with(|c: char| "&|<>^".contains(c)) { line.push('^'); }
                 line.push_str(more.as_str());
             }
+            let kind = first_of(line.trim_start_matches('@')).0.to_lowercase();
+            if kind == "if" || kind == "for" || kind.starts_with("(") {
+                while at < lines.len() && line.contains('(') && block_end(format!("({})",line).as_str()).is_none() {
+                    let next = self.fill(lines[at].trim(), &own);
+                    at += 1;
+                    line.push('\n'); line.push_str(next.as_str());
+                }
+            }
             if own.echo && !line.starts_with("@") { print!("\r\n{}>{}\r\n", here(self.drive.as_str()), line); }
             self.line(line.trim_start_matches('@'), &mut own);
             if own.next == END_BATCH || own.next == END_ALL { break; }
@@ -568,16 +607,174 @@ impl Shell {
         own.code
     }
 
-    /// Runs a line whose variables are filled in.
+    /// Delayed expansion happens on each execution, not when the block was read.
+    fn late(&self, text: &str, st: &State) -> String {
+        if !st.delayed || !text.contains("!") { return text.to_string(); }
+        let parts: Vec<String> = text.split('!').map(|v| v.to_string()).collect();
+        let mut out = parts[0].clone();
+        let mut i: usize = 1;
+        while i + 1 < parts.len() {
+            let (name, how) = match parts[i].split_once(':') { Some((n, h)) => (n.to_string(), h.to_string()), None => (parts[i].clone(), String::new()) };
+            let value = variable(name.as_str(), st.code, self.drive.as_str()).unwrap_or(String::new());
+            out.push_str(portion(value.as_str(), how.as_str()).as_str());
+            out.push_str(parts[i+1].as_str());
+            i += 2;
+        }
+        if i < parts.len() { out.push_str(parts[i].as_str()); }
+        out
+    }
+
     fn line(&self, text: &str, st: &mut State) {
-        let (word, _) = first_of(text);
-        if word.to_lowercase() == "if" { self.condition(text, st); return; }
-        // Nothing in a remark is a command.
+        let text = text.trim_start().trim_start_matches('@').to_string();
+        let (word, _) = first_of(text.as_str());
         if word.to_lowercase() == "rem" { st.last = 0; return; }
-        let steps = match parse(text) { Ok(s) => s, Err(e) => { self.stop(e.as_str(), st); return; } };
-        for s in &steps {
-            if (s.join == "&&" && st.last != 0) || (s.join == "||" && st.last == 0) { continue; }
-            if !self.one(s, st) { break; }
+        // Split only at the top level: the commands in an IF or FOR body
+        // are parsed when that branch or iteration is reached.
+        let mut start: usize = 0;
+        let mut join = String::new();
+        let mut stages: Vec<String> = Vec::new();
+        let mut depth = 0;
+        let mut quoted = false;
+        let mut escaped = false;
+        for (i,ch) in format!("{}\n",text).char_indices() {
+            if i < start { continue; }
+            if escaped { escaped = false; continue; }
+            if ch == '"' { quoted = !quoted; continue; }
+            if quoted { continue; }
+            if ch == '^' { escaped = true; continue; }
+            if ch == '(' { depth += 1; }
+            if ch == ')' && depth > 0 { depth -= 1; }
+            if depth != 0 || (ch != '&' && ch != '|' && ch != '\n') { continue; }
+            if ch == '&' && i > 0 && text.as_bytes()[i-1] == b'>' { continue; }
+            let double = i+1 < text.len() && text.as_bytes()[i+1] == ch as u8;
+            let command = text[start..i].trim_start().to_string();
+            start = i + if double { 2 } else { 1 };
+            if ch == '|' && !double { stages.push(command); continue; }
+            if !((join == "&&" && st.last != 0) || (join == "||" && st.last == 0)) {
+                if !stages.is_empty() {
+                    stages.push(command);
+                    let _ = std::io::stdout().flush();
+                    st.last = unsafe { ps_shell_pipe(stages.join("\n"), self.bottle.clone(), self.me.clone(), if st.delayed { 1 } else { 0 }) } as i32;
+                    st.code = st.last;
+                } else if !command.is_empty() { self.simple(command.as_str(), st); }
+            }
+            stages = Vec::new();
+            if st.next != ON { return; }
+            join = if double { if ch == '|' { "||" } else { "&&" } } else { "" }.to_string();
+        }
+        if quoted || depth != 0 { self.stop("unclosed quotation mark or block",st); }
+    }
+
+    fn simple(&self, text: &str, st: &mut State) {
+        let text = text.trim_start_matches('@').to_string();
+        let (word, rest) = first_of(text.as_str());
+        if word.to_lowercase() == "if" { self.condition(text.as_str(), st); return; }
+        if word.to_lowercase() == "for" { self.each(rest.as_str(), st); return; }
+        if text.starts_with("(") {
+            if let Some(i) = block_end(text.as_str()) { self.line(&text[1..i], st); }
+            return;
+        }
+        let mut steps = match parse(text.as_str()) { Ok(s) => s, Err(e) => { self.stop(e.as_str(), st); return; } };
+        for s in &mut steps {
+            if st.delayed {
+                s.raw = self.late(s.raw.as_str(), st);
+                s.out = self.late(s.out.as_str(), st);
+                s.input = self.late(s.input.as_str(), st);
+                s.err = self.late(s.err.as_str(), st);
+                s.words = s.words.iter().map(|w| self.late(w.as_str(), st)).collect::<Vec<String>>();
+            }
+            if !self.one(s, st) { return; }
+        }
+    }
+
+    fn each(&self, text: &str, st: &mut State) {
+        let Some(open) = text.find('(') else { self.stop("for: missing list",st); return; };
+        let Some(close) = block_end(&text[open..]) else { self.stop("for: incomplete list",st); return; };
+        let close = open+close;
+        let (action,body) = first_of(&text[close+1..]);
+        let head = arguments(&text[..open]);
+        let n = head.len();
+        if n < 2 || head[n-1].to_lowercase() != "in" || !head[n-2].starts_with("%") || action.to_lowercase() != "do" {
+            self.stop("for: expected %variable in (...) do command",st); return;
+        }
+        let var = head[n-2].clone();
+        let kind = if n > 2 { head[0].to_lowercase() } else { String::new() };
+        let list = self.late(text[open+1..close].trim(), st);
+        let values = arguments(list.as_str());
+        if kind == "/l" {
+            if values.len() != 3 { self.stop("for /l: expected (start,step,end)",st); return; }
+            let mut i = values[0].parse::<i32>().unwrap_or(0) as i64;
+            let step = values[1].parse::<i32>().unwrap_or(0) as i64;
+            let end = values[2].parse::<i32>().unwrap_or(0) as i64;
+            if step == 0 { self.stop("for /l: zero step",st); return; }
+            while (step > 0 && i <= end) || (step < 0 && i >= end) {
+                self.line(body.replace(var.as_str(), format!("{}",i).as_str()).as_str(),st);
+                if st.next != ON { return; }
+                i += step;
+            }
+            return;
+        }
+        let mut rows: Vec<String> = Vec::new();
+        let mut delim = " \t".to_string();
+        let mut token = "1".to_string();
+        let mut skip: usize = 0;
+        if kind == "/f" {
+            let mut usebackq = false;
+            if n > 3 {
+                for opt in head[1].trim_matches('"').split_whitespace() {
+                    if let Some(d) = opt.strip_prefix("delims=") { delim = d.to_string(); }
+                    if let Some(t) = opt.strip_prefix("tokens=") { token = t.to_string(); }
+                    if let Some(k) = opt.strip_prefix("skip=") { skip = k.parse::<usize>().unwrap_or(0); }
+                    if opt == "usebackq" { usebackq = true; }
+                }
+            }
+            let source = if list.len() >= 2 && ((usebackq && list.starts_with("`")) || (!usebackq && list.starts_with("'"))) {
+                let cmd = format!("/c {}", &list[1..list.len()-1]);
+                let mut sub = std::process::Command::new(self.me.as_str());
+                sub.args(["cmd-c", "--bottle-path", self.bottle.as_str(), "--cwd", ".", cmd.as_str()]);
+                match sub.output() { Ok(o) => String::from_utf8_lossy(&o.stdout).to_string(), Err(_) => String::new() }
+            } else if list.len() >= 2 && ((!usebackq && list.starts_with("\"")) || (usebackq && list.starts_with("'"))) {
+                list[1..list.len()-1].to_string()
+            } else {
+                let mut s = String::new();
+                for v in &values {
+                    if let Ok(data) = std::fs::read_to_string(self.device(v.trim_matches('"')).as_str()) { s.push_str(data.as_str()); s.push('\n'); }
+                }
+                s
+            };
+            rows = source.split('\n').skip(skip).map(|v| v.trim_end_matches('\r').to_string()).filter(|v| !v.is_empty() && !v.starts_with(";")).collect::<Vec<String>>();
+        } else {
+            for v in &values {
+                let raw = v.trim_matches('"').to_string();
+                if !raw.contains('*') && !raw.contains('?') { rows.push(v.clone()); continue; }
+                let at = raw.rfind(|c: char| c == '\\' || c == '/').map(|i| i+1).unwrap_or(0);
+                let dir = if at == 0 { ".".to_string() } else { self.host(&raw[..at]) };
+                if let Ok(entries) = std::fs::read_dir(dir.as_str()) {
+                    for entry in entries.filter_map(|e| e.ok()) {
+                        let name = entry.file_name().to_string_lossy().to_string();
+                        if entry.path().is_dir() == (kind == "/d") && wildcard(&raw[at..],name.as_str()) { rows.push(format!("{}{}",&raw[..at],name)); }
+                    }
+                }
+            }
+        }
+        for row in &rows {
+            let mut command = body.clone();
+            if kind == "/f" {
+                let fields: Vec<String> = row.split(|ch: char| delim.contains(ch)).filter(|v| !v.is_empty()).map(|v| v.to_string()).collect();
+                if fields.is_empty() { continue; }
+                let mut index = var.as_bytes()[var.len()-1];
+                let mut last: usize = 0;
+                for t in token.split(',') {
+                    let at = t.parse::<usize>().unwrap_or(0);
+                    let value = if t == "*" { if last == 0 { row.trim_start().to_string() } else { fields[last..].join(" ") } } else if at > 0 && at <= fields.len() { last = at; fields[at-1].clone() } else { String::new() };
+                    command = command.replace(format!("%{}", index as char).as_str(),value.as_str());
+                    index += 1;
+                }
+            } else {
+                command = command.replace(format!("%~{}",var.trim_start_matches('%')).as_str(),row.trim_matches('"')).replace(var.as_str(),row.as_str());
+            }
+            self.line(command.as_str(),st);
+            if st.next != ON { return; }
         }
     }
 
@@ -589,7 +786,9 @@ impl Shell {
     }
 
     fn condition(&self, text: &str, st: &mut State) {
-        if self.delays(text, st) { return; }
+        let cut = text.find('(').unwrap_or(text.len());
+        let expanded = format!("{}{}",self.late(&text[..cut],st),&text[cut..]);
+        let text = expanded.as_str();
         let (_, mut rest) = first_of(text);
         let (mut not, mut fold) = (false, false);
         loop {
@@ -611,7 +810,14 @@ impl Shell {
                 (if fold { a.to_lowercase() == b.to_lowercase() } else { a == b }, body)
             }
         };
-        if body.starts_with("(") { self.stop("blocks in parentheses are not supported by the built-in command shell", st); return; }
+        if body.starts_with("(") {
+            if let Some(end) = block_end(body.as_str()) {
+                let (word,other) = first_of(&body[end+1..]);
+                if is != not { self.line(&body[1..end],st); }
+                else if word.to_lowercase() == "else" { self.line(other.as_str(),st); }
+            }
+            return;
+        }
         if is != not { self.line(body.trim_start_matches('@'), st); }
     }
 
@@ -663,23 +869,10 @@ impl Shell {
         Some(0)
     }
 
-    /// !NAME! after `setlocal enabledelayedexpansion`: stops, as the text would be used unchanged.
-    fn delays(&self, text: &str, st: &mut State) -> bool {
-        if !st.delayed || !text.contains("!") { return false; }
-        self.stop("delayed expansion (!NAME!) is not supported by the built-in command shell", st);
-        true
-    }
-
     /// Runs one command. False: nothing after it on its line runs.
     fn one(&self, s: &Step, st: &mut State) -> bool {
         if s.words.is_empty() { return true; }
         let name = s.words[0].to_lowercase().trim_start_matches('@').to_string();
-        if name.starts_with("(") || name == "for" {
-            self.stop(if name == "for" { "`for` is not supported by the built-in command shell" } else { "blocks in parentheses are not supported by the built-in command shell" }, st);
-            return false;
-        }
-        if name == "if" { self.condition(s.raw.trim_start(), st); return st.next == ON; }
-        if self.delays(format!("{}{}{}{}", s.raw, s.out, s.input, s.err).as_str(), st) { return false; }
         let rest: Vec<String> = s.words[1..].to_vec();
         let is_switch = |w: &str| {
             let l = w.to_lowercase();
@@ -726,6 +919,28 @@ impl Shell {
             "cd" | "chdir" => {
                 if has(1) { attempt(std::env::set_current_dir(self.host(files[0].as_str()).as_str()).is_ok()) }
                 else { say(s, format!("{}\r\n", here(self.drive.as_str())), self.drive.as_str()) }
+            }
+            "find" | "findstr" | "more" => {
+                let mut input = String::new();
+                if s.input.is_empty() {
+                    loop {
+                        let mut line = String::new();
+                        if std::io::stdin().read_line(&mut line).unwrap_or(0) == 0 { break; }
+                        input.push_str(line.as_str());
+                    }
+                } else { input = std::fs::read_to_string(self.device(s.input.as_str()).as_str()).unwrap_or(String::new()); }
+                let ignore = rest.iter().any(|w| w.to_lowercase() == "/i");
+                let invert = rest.iter().any(|w| w.to_lowercase() == "/v");
+                let needle = rest.iter().find(|w| !w.starts_with("/")).cloned().unwrap_or(String::new());
+                let mut out = String::new();
+                for line in input.lines() {
+                    if name == "more" || (if ignore { line.to_lowercase().contains(needle.to_lowercase().as_str()) } else { line.contains(needle.as_str()) }) != invert {
+                        out.push_str(line.trim_end_matches('\r')); out.push_str("\r\n");
+                    }
+                }
+                let empty = out.is_empty();
+                let result = say(s,out,self.drive.as_str());
+                if empty && name != "more" { 1 } else { result }
             }
             "type" => {
                 if !has(1) { attempt(false) } else {
@@ -818,8 +1033,9 @@ pub fn run(line: &str, bottle: &str, me: &str) -> i32 {
         return 1;
     };
     let text = unquote(text.as_str(), s, |p| shell.find(p).is_some());
-    let text = expand(text.as_str(), false, |n| variable(n, 0, shell.drive.as_str()));
+    let text = if line.starts_with("/pipe ") { text } else { expand(text.as_str(), false, |n| variable(n, 0, shell.drive.as_str())) };
     let mut st = State { code: 0, last: 0, next: ON, label: String::new(), echo: true, depth: 0, args: vec![String::new()], file: String::new(), locals: Vec::new(), delayed: false };
+    st.delayed = line.to_lowercase().starts_with("/v:on ") || line.to_lowercase().starts_with("/pipe /v:on ");
     shell.line(text.as_str(), &mut st);
     let _ = std::io::stdout().flush();
     if st.next == ON { st.last } else { st.code }
@@ -834,7 +1050,7 @@ fn splits_commands_and_redirections() {
     assert_eq!(s[1].words[1], "q & r".to_string());
     assert!(s[1].merge && s[1].append && s[1].out == "log");
     assert_eq!(s[2].join, "||".to_string());
-    assert!(parse("a | b").is_err());
+    assert_eq!(parse("a | b").unwrap()[1].join,"|".to_string());
     assert!(parse("\"a").is_err());
 }
 
@@ -911,8 +1127,8 @@ fn batch_files_keep_setlocal_to_themselves() {
     let (code, out, _) = tried("local", "set PS_L=1\ncall :sub\necho %PS_L% %PS_L_NEW%.>>OUT\nsetlocal\nset PS_L=3\nendlocal\nendlocal\necho %PS_L%.>>OUT\nmkdir DIR/in\nsetlocal enableextensions\ncd DIR/in\nendlocal\nif not exist DIR/in/x cd>>OUT\nexit /b 4\n:sub\nsetlocal\nset PS_L=2\nset PS_L_NEW=x\necho %PS_L%.>>OUT\nexit /b 0\n");
     assert_eq!(code, 4);
     assert!(out.starts_with("2.|1 .|1.|") && !out.contains("\\in|"));
-    let (code, out, ended) = tried("delayed", "setlocal enabledelayedexpansion\necho a>OUT\necho !PS_L!>>OUT\necho never>>OUT\n");
-    assert!(code == 1 && ended && out == "a|");
+    let (code, out, ended) = tried("delayed", "setlocal enabledelayedexpansion\necho a>OUT\necho !PS_L!>>OUT\necho next>>OUT\n");
+    assert!(code == 0 && !ended && out == "a|1|next|");
     let (code, out, ended) = tried("ask", "echo a>OUT\nset /p PS_L=name?\necho never>>OUT\n");
     assert!(code == 1 && ended && out == "a|");
 }

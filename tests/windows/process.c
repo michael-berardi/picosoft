@@ -85,8 +85,8 @@ int main(int argc, char **argv) {
     CHECK(start("ps a.bat", "\"ps a.bat\" one \"two & three\" go", NULL, 0) == 300 && !strcmp(got, want));
     CHECK(start(NULL, "\"ps a.bat\" one \"two & three\" go", NULL, 0) == 300 && !strcmp(got, want));
     CHECK(start(NULL, "cmd.exe /e:ON /v:OFF /d /c \"\"ps a.bat\" one \"two & three\" go\"", NULL, 0) == 300 && !strcmp(got, want));
-    put("ps_b.cmd", "@echo off\r\nfor %%i in (1 2) do echo %%i\r\necho never\r\n");
-    CHECK(start("ps_b.cmd", NULL, NULL, 0) == 1 && strstr(got, "`for` is not supported") && !strstr(got, "never"));
+    put("ps_b.cmd", "@echo off\r\nfor %%i in (1 2) do echo %%i\r\necho done\r\n");
+    CHECK(start("ps_b.cmd", NULL, NULL, 0) == 0 && !strcmp(got, "1\r\n2\r\ndone\r\n"));
     remove("ps a.bat"); remove("ps_b.cmd");
 
     /* A path that begins with a slash is on the current drive. */

@@ -1,6 +1,7 @@
 /* PicoSoft host surface for macOS: Core Text for text, Cocoa windows for --gui. */
 #import <Cocoa/Cocoa.h>
 #import <CoreText/CoreText.h>
+#import <Security/Security.h>
 #include <pthread.h>
 #include "../picosoft_platform.h"
 
@@ -354,3 +355,328 @@ int ps_gui_loop(void) {
     }
     return 0;
 }
+
+/* ---- clipboard (NSPasteboard, --gui only) ---- */
+char *ps_gui_clip_get(void) {
+    @autoreleasepool {
+        __block char *res = NULL;
+        void (^read_pb)(void) = ^{
+            NSPasteboard *pb = [NSPasteboard generalPasteboard];
+            NSString *str = [pb stringForType:NSPasteboardTypeString];
+            if (str) res = strdup([str UTF8String]);
+        };
+        if ([NSThread isMainThread]) read_pb(); else dispatch_sync(dispatch_get_main_queue(), read_pb);
+        return res;
+    }
+}
+
+void ps_gui_clip_set(const char *utf8) {
+    @autoreleasepool {
+        NSString *s = utf8 ? [NSString stringWithUTF8String:utf8] : nil;
+        void (^write_pb)(void) = ^{
+            NSPasteboard *pb = [NSPasteboard generalPasteboard];
+            [pb clearContents];
+            if (s) [pb setString:s forType:NSPasteboardTypeString];
+        };
+        if ([NSThread isMainThread]) write_pb(); else dispatch_sync(dispatch_get_main_queue(), write_pb);
+    }
+}
+
+/* ---- native file dialogs (NSOpenPanel / NSSavePanel, --gui only) ---- */
+size_t ps_gui_file_dialog(const PsFileDlgReq *req, char ***out_paths) {
+    *out_paths = NULL;
+    if (!req) return 0;
+    @autoreleasepool {
+        NSString *title = req->title && req->title[0] ? [NSString stringWithUTF8String:req->title] : nil;
+        NSString *dir = req->dir && req->dir[0] ? [NSString stringWithUTF8String:req->dir] : nil;
+        NSString *name = req->name && req->name[0] ? [NSString stringWithUTF8String:req->name] : nil;
+        NSMutableArray<NSString *> *exts = nil;
+        if (req->filter_exts && req->filter_exts[0]) {
+            exts = [NSMutableArray array];
+            for (size_t i = 0; req->filter_exts[i]; i++) {
+                NSString *e = [NSString stringWithUTF8String:req->filter_exts[i]];
+                if (e.length) [exts addObject:e];
+            }
+        }
+        __block char **paths = NULL;
+        __block size_t count = 0;
+        void (^run_panel)(void) = ^{
+            NSSavePanel *panel = req->save ? [NSSavePanel savePanel] : [NSOpenPanel openPanel];
+            if (title) panel.title = title;
+            if (dir) panel.directoryURL = [NSURL fileURLWithPath:dir isDirectory:YES];
+            if (name) panel.nameFieldStringValue = name;
+            panel.canCreateDirectories = YES;
+            if (!req->save) {
+                NSOpenPanel *op = (NSOpenPanel *)panel;
+                op.allowsMultipleSelection = req->multi ? YES : NO;
+                op.canChooseDirectories = req->pick_folders ? YES : NO;
+                op.canChooseFiles = req->pick_folders ? NO : YES;
+            }
+            if (exts && exts.count > 0) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+                panel.allowedFileTypes = exts;
+#pragma clang diagnostic pop
+            }
+            [NSApp activateIgnoringOtherApps:YES];
+            if ([panel runModal] == NSModalResponseOK) {
+                if (!req->save) {
+                    NSOpenPanel *op = (NSOpenPanel *)panel;
+                    NSArray<NSURL *> *urls = op.URLs;
+                    if (urls.count > 0) {
+                        paths = calloc(urls.count, sizeof(char *));
+                        for (NSURL *u in urls) {
+                            const char *p = u.fileSystemRepresentation;
+                            if (p) paths[count++] = strdup(p);
+                        }
+                    }
+                } else if (panel.URL) {
+                    const char *p = panel.URL.fileSystemRepresentation;
+                    if (p) {
+                        paths = calloc(1, sizeof(char *));
+                        paths[0] = strdup(p);
+                        count = 1;
+                    }
+                }
+            }
+        };
+        if ([NSThread isMainThread]) run_panel(); else dispatch_sync(dispatch_get_main_queue(), run_panel);
+        *out_paths = paths;
+        return count;
+    }
+}
+
+/* ---- macOS System Root Certificates & SecTrust chain verification ---- */
+size_t ps_host_root_certs(PsCertCb cb, void *ctx) {
+    if (!cb) return 0;
+    size_t n = 0;
+    CFArrayRef anchors = NULL;
+    if (SecTrustCopyAnchorCertificates(&anchors) == errSecSuccess && anchors) {
+        CFIndex count = CFArrayGetCount(anchors);
+        for (CFIndex i = 0; i < count; i++) {
+            SecCertificateRef cert = (SecCertificateRef)CFArrayGetValueAtIndex(anchors, i);
+            CFDataRef der = cert ? SecCertificateCopyData(cert) : NULL;
+            if (der) {
+                cb((const u8 *)CFDataGetBytePtr(der), (size_t)CFDataGetLength(der), ctx);
+                CFRelease(der);
+                n++;
+            }
+        }
+        CFRelease(anchors);
+    }
+    return n;
+}
+
+void ps_host_chain_free(PsChainOut *out) {
+    if (!out) return;
+    for (size_t i = 0; i < out->n; i++) free(out->ders[i]);
+    free(out->ders);
+    free(out->lens);
+    memset(out, 0, sizeof *out);
+}
+
+static u32 map_sec_error(CFErrorRef err, SecTrustResultType res) {
+    if (err) {
+        CFIndex code = CFErrorGetCode(err);
+        /* Common Security.framework OSStatus / errSec* codes */
+        if (code == errSecCertificateExpired || code == -67818) return 0x800B0101u; /* CERT_E_EXPIRED */
+        if (code == errSecHostNameMismatch || code == -67602) return 0x800B010Fu;   /* CERT_E_CN_NO_MATCH */
+        if (code == errSecCertificateRevoked || code == -67820) return 0x800B010Cu; /* CERT_E_REVOKED */
+        if (code == errSecNotTrusted || code == -67843) return 0x800B0109u;         /* CERT_E_UNTRUSTEDROOT */
+        if (code == errSecInvalidRoot || code == -67842) return 0x800B0109u;        /* CERT_E_UNTRUSTEDROOT */
+        if (code == -67844) return 0x800B0109u;
+        CFStringRef desc = CFErrorCopyDescription(err);
+        if (desc) {
+            char buf[256] = "";
+            CFStringGetCString(desc, buf, sizeof buf, kCFStringEncodingUTF8);
+            CFRelease(desc);
+            if (strcasestr(buf, "hostname") || strcasestr(buf, "name")) return 0x800B010Fu;
+            if (strcasestr(buf, "expired") || strcasestr(buf, "temporal")) return 0x800B0101u;
+            if (strcasestr(buf, "revoked")) return 0x800B010Cu;
+        }
+    }
+    if (res == kSecTrustResultDeny) return 0x800B010Cu;
+    return 0x800B0109u; /* CERT_E_UNTRUSTEDROOT */
+}
+
+bool ps_host_verify_chain(const u8 *leaf_der, size_t leaf_len,
+                          const u8 *const *extra_ders, const size_t *extra_lens, size_t extra_n,
+                          const u8 *const *anchor_ders, const size_t *anchor_lens, size_t anchor_n,
+                          const char *hostname, i64 verify_time_unix, PsChainOut *out) {
+    memset(out, 0, sizeof *out);
+    if (!leaf_der || !leaf_len) { out->win_err = 0x800B010Au; return false; }
+    CFMutableArrayRef certs = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
+    CFDataRef ld = CFDataCreate(NULL, leaf_der, (CFIndex)leaf_len);
+    SecCertificateRef lc = ld ? SecCertificateCreateWithData(NULL, ld) : NULL;
+    if (ld) CFRelease(ld);
+    if (!lc) { CFRelease(certs); out->win_err = 0x800B010Au; return false; }
+    CFArrayAppendValue(certs, lc);
+    CFRelease(lc);
+    for (size_t i = 0; i < extra_n; i++) {
+        if (!extra_ders[i] || !extra_lens[i]) continue;
+        CFDataRef ed = CFDataCreate(NULL, extra_ders[i], (CFIndex)extra_lens[i]);
+        SecCertificateRef ec = ed ? SecCertificateCreateWithData(NULL, ed) : NULL;
+        if (ed) CFRelease(ed);
+        if (ec) { CFArrayAppendValue(certs, ec); CFRelease(ec); }
+    }
+    SecPolicyRef policy = NULL;
+    if (hostname && hostname[0]) {
+        CFStringRef hs = CFStringCreateWithCString(NULL, hostname, kCFStringEncodingUTF8);
+        policy = SecPolicyCreateSSL(true, hs);
+        if (hs) CFRelease(hs);
+    } else {
+        policy = SecPolicyCreateBasicX509();
+    }
+    SecTrustRef trust = NULL;
+    OSStatus st = SecTrustCreateWithCertificates(certs, policy, &trust);
+    CFRelease(certs);
+    if (policy) CFRelease(policy);
+    if (st != errSecSuccess || !trust) { out->win_err = 0x800B010Au; return false; }
+    SecTrustSetNetworkFetchAllowed(trust, false);
+    if (verify_time_unix > 0) {
+        CFDateRef dt = CFDateCreate(NULL, (CFAbsoluteTime)(verify_time_unix - 978307200LL));
+        if (dt) { SecTrustSetVerifyDate(trust, dt); CFRelease(dt); }
+    }
+    if (anchor_n > 0) {
+        CFMutableArrayRef anc = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
+        for (size_t i = 0; i < anchor_n; i++) {
+            if (!anchor_ders[i] || !anchor_lens[i]) continue;
+            CFDataRef ad = CFDataCreate(NULL, anchor_ders[i], (CFIndex)anchor_lens[i]);
+            SecCertificateRef ac = ad ? SecCertificateCreateWithData(NULL, ad) : NULL;
+            if (ad) CFRelease(ad);
+            if (ac) { CFArrayAppendValue(anc, ac); CFRelease(ac); }
+        }
+        if (CFArrayGetCount(anc) > 0) {
+            SecTrustSetAnchorCertificates(trust, anc);
+            SecTrustSetAnchorCertificatesOnly(trust, false);
+        }
+        CFRelease(anc);
+    }
+    CFErrorRef err = NULL;
+    bool ok = SecTrustEvaluateWithError(trust, &err);
+    SecTrustResultType tres = kSecTrustResultInvalid;
+    SecTrustGetTrustResult(trust, &tres);
+    out->win_err = ok ? 0 : map_sec_error(err, tres);
+    if (err) CFRelease(err);
+
+    /* Extract built certificate chain */
+    if (@available(macOS 12.0, *)) {
+        CFArrayRef chain = SecTrustCopyCertificateChain(trust);
+        if (chain) {
+            CFIndex cn = CFArrayGetCount(chain);
+            if (cn > 0) {
+                out->ders = calloc((size_t)cn, sizeof(u8 *));
+                out->lens = calloc((size_t)cn, sizeof(size_t));
+                for (CFIndex i = 0; i < cn; i++) {
+                    SecCertificateRef c = (SecCertificateRef)CFArrayGetValueAtIndex(chain, i);
+                    CFDataRef d = c ? SecCertificateCopyData(c) : NULL;
+                    if (d) {
+                        size_t l = (size_t)CFDataGetLength(d);
+                        out->ders[out->n] = malloc(l);
+                        memcpy(out->ders[out->n], CFDataGetBytePtr(d), l);
+                        out->lens[out->n] = l;
+                        out->n++;
+                        CFRelease(d);
+                    }
+                }
+            }
+            CFRelease(chain);
+        }
+    } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        CFIndex cn = SecTrustGetCertificateCount(trust);
+        if (cn > 0) {
+            out->ders = calloc((size_t)cn, sizeof(u8 *));
+            out->lens = calloc((size_t)cn, sizeof(size_t));
+            for (CFIndex i = 0; i < cn; i++) {
+                SecCertificateRef c = SecTrustGetCertificateAtIndex(trust, i);
+                CFDataRef d = c ? SecCertificateCopyData(c) : NULL;
+                if (d) {
+                    size_t l = (size_t)CFDataGetLength(d);
+                    out->ders[out->n] = malloc(l);
+                    memcpy(out->ders[out->n], CFDataGetBytePtr(d), l);
+                    out->lens[out->n] = l;
+                    out->n++;
+                    CFRelease(d);
+                }
+            }
+        }
+#pragma clang diagnostic pop
+    }
+    CFRelease(trust);
+    if (out->n == 0) {
+        out->ders = calloc(1, sizeof(u8 *));
+        out->lens = calloc(1, sizeof(size_t));
+        out->ders[0] = malloc(leaf_len);
+        memcpy(out->ders[0], leaf_der, leaf_len);
+        out->lens[0] = leaf_len;
+        out->n = 1;
+    }
+    return ok;
+}
+
+/* Secure Transport's nonblocking callbacks let the guest own the transport.
+ * The caller verifies the chain with the same policies as crypt32. */
+#import <Security/SecureTransport.h>
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+static OSStatus tls_read(SSLConnectionRef ref, void *buf, size_t *size) {
+    PsTLS *t=(PsTLS *)ref;
+    size_t want=*size, n=want<t->avail ? want : t->avail;
+    if (n) { memcpy(buf,t->input,n); t->input+=n; t->avail-=n; }
+    *size=n;
+    return n==want ? noErr : errSSLWouldBlock;
+}
+static OSStatus tls_write(SSLConnectionRef ref, const void *buf, size_t *size) {
+    PsTLS *t=(PsTLS *)ref;
+    if (*size>t->capacity-t->used) return errSSLBufferOverflow;
+    memcpy(t->wire+t->used,buf,*size); t->used+=*size;
+    return noErr;
+}
+bool ps_tls_open(PsTLS *t, const char *host) {
+    SSLContextRef ssl=SSLCreateContext(NULL,kSSLClientSide,kSSLStreamType);
+    t->ssl=ssl;
+    return ssl && !SSLSetProtocolVersionMin(ssl,kTLSProtocol12) && !SSLSetIOFuncs(ssl,tls_read,tls_write) &&
+        !SSLSetConnection(ssl,t) && (!*host || !SSLSetPeerDomainName(ssl,host,strlen(host))) &&
+        !SSLSetSessionOption(ssl,kSSLSessionOptionBreakOnServerAuth,true);
+}
+int ps_tls_step(PsTLS *t, int op, u8 *data, size_t *n) {
+    SSLContextRef ssl=t->ssl;
+    OSStatus status;
+    if (op==PS_TLS_READ) status=SSLRead(ssl,data,*n,n);
+    else if (op==PS_TLS_WRITE) status=SSLWrite(ssl,data,*n,n);
+    else if (op==PS_TLS_CLOSE) status=SSLClose(ssl);
+    else {
+        status=SSLHandshake(ssl);
+        if (status==errSSLPeerAuthCompleted) {
+            SecTrustRef trust=NULL;
+            if (SSLCopyPeerTrust(ssl,&trust) || !trust) return -1;
+            SecTrustSetNetworkFetchAllowed(trust,false);
+            ps_host_chain_free(&t->peer);
+            CFIndex count=SecTrustGetCertificateCount(trust);
+            t->peer.ders=calloc(count,sizeof(u8 *)); t->peer.lens=calloc(count,sizeof(size_t));
+            for (CFIndex i=0;i<count;i++) {
+                CFDataRef d=SecCertificateCopyData(SecTrustGetCertificateAtIndex(trust,i));
+                if (!d) break;
+                size_t len=CFDataGetLength(d);
+                u8 *copy=malloc(len);
+                if (copy) {
+                    memcpy(copy,CFDataGetBytePtr(d),len);
+                    t->peer.ders[i]=copy; t->peer.lens[i]=len; t->peer.n++;
+                }
+                CFRelease(d);
+                if (!copy) break;
+            }
+            CFRelease(trust);
+            if (t->peer.n!=(size_t)count || !count) return -1;
+            status=SSLHandshake(ssl);
+        }
+    }
+    if (!status || (op==PS_TLS_READ && *n && status==errSSLWouldBlock)) return 0;
+    if (status==errSSLWouldBlock) return 1;
+    if (status==errSSLClosedGraceful) return 2;
+    return -1;
+}
+void ps_tls_close(PsTLS *t) { if (t->ssl) CFRelease(t->ssl); }
+#pragma clang diagnostic pop

@@ -6,7 +6,7 @@ Unreleased. **16 fixed, 33 left.** Each numbered row tracks one finding or relat
 
 01. Fixed — CPU identification: no MMX, leaf 7 respects subleaf, logical CPU count and feature queries corrected. Incomplete AVX families stay hidden.
 02. Fixed — split atomic and decoder cache locks released on fault.
-03. Left — invalid pointers inside arbitrary API locks: comprehensive fault-safe marshalling/cleanup still needed.
+03. Left — Interpreter fault recovery unwinds host mutex and rwlock acquisitions to the callback boundary (getenv regression). Resource cleanup, partial mutations and native API faults still need safe marshalling.
 04. Fixed — UWOP_EPILOG slot length and dynamic x64 function tables.
 05. Left — x64 fault inside epilogue: prologue reversal is not epilogue emulation.
 06. Fixed — guest mapping trims use actual host pages; linked jumps and compiled loops check generation.

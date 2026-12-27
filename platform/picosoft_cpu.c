@@ -1998,6 +1998,7 @@ void ps_cpu_free(Cpu *c) {
 static void on_fault(Cpu *c);
 static __attribute__((noinline)) void run(Cpu *c) {
     Frame f;
+    f.lock_floor = ps_lock_depth();
     f.top = c->r[RSP];
     f.prev = c->frame;
     f.link = c->link;
@@ -2006,6 +2007,7 @@ static __attribute__((noinline)) void run(Cpu *c) {
     int k = _setjmp(f.jb);
     c = ps_cpu;
     c->frame = &f;
+    if (k) ps_drop_locks(f.lock_floor);
     if (k == 2) on_fault(c);
     c->live = 1;
     interp(c);

@@ -82,6 +82,7 @@ extern const ApiDef __start_psapi[], __stop_psapi[];
 extern char **environ;
 
 Options ps_opt;
+#include "picosoft_locks.inc"
 void ps_api_table(const ApiDef **b, const ApiDef **e) { *b = api_begin; *e = api_end; }
 
 #define API(name) static u64 api_##name(Cpu *c); SECT const ApiDef def_##name = {#name, api_##name}; static u64 api_##name(__attribute__((unused)) Cpu *c)
@@ -3544,8 +3545,8 @@ API(_fileno) { GFile *f = gf(A(0)); return (u32)f->fd; }
 ALIAS(fileno, _fileno)
 API(setvbuf) { LOCKF(0); f_flush(f); f->mode = I(2) == 0 ? 0 : I(2) == 0x40 ? 0 : 2; UNLOCKF; return 0; }
 API(setbuf) { LOCKF(0); f_flush(f); f->mode = A(1) ? 0 : 2; UNLOCKF; return 0; }
-API(_lock_file) { pthread_mutex_lock(&gf(A(0))->m); return 0; }
-API(_unlock_file) { pthread_mutex_unlock(&gf(A(0))->m); return 0; }
+API(_lock_file) { (pthread_mutex_lock)(&gf(A(0))->m); return 0; }
+API(_unlock_file) { (pthread_mutex_unlock)(&gf(A(0))->m); return 0; }
 API(__acrt_iob_func) { return (u64)g_iob[U(0) < 3 ? U(0) : 0]; }
 API(__iob_func) { (void)c; return (u64)g_iob; }
 API(remove) { char *p = host_path(c, str_in(c, false, A(0))); RETE(unlink(p)); }

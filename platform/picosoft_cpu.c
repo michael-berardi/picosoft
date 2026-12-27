@@ -2703,7 +2703,7 @@ _Noreturn void ps_jump32(Cpu *c, u32 eip, u32 esp, u32 ebp, u32 eax) {
     c->r[RBP] = ebp;
     c->r[RAX] = eax;
     Frame *f = c->frame;
-    while (f->prev && host(esp) > f->top) { pool_release(f->pool); f = f->prev; }
+    while (f->prev && esp > (u32)f->top) { pool_release(f->pool); f = f->prev; }
     c->frame = f;
     ps_drop_locks(f->lock_floor);
     ps_drop_temps(c, f->temp_floor);

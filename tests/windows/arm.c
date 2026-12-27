@@ -10,6 +10,7 @@ API unsigned WaitForSingleObject(U, unsigned);
 API unsigned GetExitCodeThread(U, unsigned *);
 API void SetLastError(unsigned);
 API unsigned GetLastError(void);
+API int IsProcessorFeaturePresent(unsigned);
 API void *RtlLookupFunctionEntry(U, U *, void *);
 API U RtlVirtualUnwind(unsigned, U, U, void *, void *, U *, U *, void *);
 API void *AddVectoredExceptionHandler(unsigned, int (*)(unsigned **));
@@ -80,5 +81,10 @@ void entry(void) {
     register U priv __asm__("x0") = 0;
     __asm__ volatile("mrs x0, SCTLR_EL1" : "+r"(priv));
     if (priv != 0x55aa) ExitProcess(10);
+    unsigned pf34 = *(volatile unsigned char *)0x7FFE0296;
+    if (!!pf34 != !!IsProcessorFeaturePresent(34)) ExitProcess(11);
+    U midr = 0;
+    __asm__ volatile("mrs %0, MIDR_EL1" : "=r"(midr));
+    if (!midr) ExitProcess(12);
     ExitProcess(0);
 }

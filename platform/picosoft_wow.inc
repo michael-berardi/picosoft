@@ -840,6 +840,48 @@ u64 ps_api32(Cpu *c, const char *name, ApiFn fn, u32 *pop) {
         if (a[0]) ps_free32(PTR(0));
         return 0;
     }
+    if (IS(qsort) || IS(qsort_s)) {
+        /* In-place heapsort keeps every compared element inside the 32-bit guest array. */
+        bool has_ctx = IS(qsort_s);
+        u8 *base = PTR(0);
+        u32 n = a[1], sz = a[2], cmp = a[3], ctx = has_ctx ? a[4] : 0;
+        if (base && n > 1 && sz) {
+            u8 *tmp = need(malloc(sz));
+            for (u32 start = n / 2; start-- > 0; ) {
+                u32 root = start;
+                while (root * 2 + 1 < n) {
+                    u32 child = root * 2 + 1;
+                    if (child + 1 < n) {
+                        u32 pa = (u32)(u64)(base + (u64)child * sz), pb = (u32)(u64)(base + (u64)(child + 1) * sz);
+                        i32 cr = has_ctx ? (i32)PS_CALL(c, cmp, ctx, pa, pb) : (i32)PS_CALL(c, cmp, pa, pb);
+                        if (cr < 0) child++;
+                    }
+                    u32 pr = (u32)(u64)(base + (u64)root * sz), pc = (u32)(u64)(base + (u64)child * sz);
+                    i32 cr = has_ctx ? (i32)PS_CALL(c, cmp, ctx, pr, pc) : (i32)PS_CALL(c, cmp, pr, pc);
+                    if (cr < 0) { memcpy(tmp, base + (u64)root * sz, sz); memcpy(base + (u64)root * sz, base + (u64)child * sz, sz); memcpy(base + (u64)child * sz, tmp, sz); root = child; }
+                    else break;
+                }
+            }
+            for (u32 end = n - 1; end > 0; end--) {
+                memcpy(tmp, base, sz); memcpy(base, base + (u64)end * sz, sz); memcpy(base + (u64)end * sz, tmp, sz);
+                u32 root = 0;
+                while (root * 2 + 1 < end) {
+                    u32 child = root * 2 + 1;
+                    if (child + 1 < end) {
+                        u32 pa = (u32)(u64)(base + (u64)child * sz), pb = (u32)(u64)(base + (u64)(child + 1) * sz);
+                        i32 cr = has_ctx ? (i32)PS_CALL(c, cmp, ctx, pa, pb) : (i32)PS_CALL(c, cmp, pa, pb);
+                        if (cr < 0) child++;
+                    }
+                    u32 pr = (u32)(u64)(base + (u64)root * sz), pc = (u32)(u64)(base + (u64)child * sz);
+                    i32 cr = has_ctx ? (i32)PS_CALL(c, cmp, ctx, pr, pc) : (i32)PS_CALL(c, cmp, pr, pc);
+                    if (cr < 0) { memcpy(tmp, base + (u64)root * sz, sz); memcpy(base + (u64)root * sz, base + (u64)child * sz, sz); memcpy(base + (u64)child * sz, tmp, sz); root = child; }
+                    else break;
+                }
+            }
+            free(tmp);
+        }
+        return 0;
+    }
     if (IS(GetProcAddress)) {
         *pop = 8;
         Module *m = mod_of(ptr32(a[0]));

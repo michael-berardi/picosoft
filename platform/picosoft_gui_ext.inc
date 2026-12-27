@@ -2485,7 +2485,7 @@ API(PageSetupDlgW) { t_dlg_err = 0; return 0; }
 
 /* ---- 8. Generic Headless Input Automation (PICOSOFT_HEADLESS_SCRIPT, zero per-app special cases) ---- */
 static void headless_script_step(Cpu *c, u64 now_ns_val) {
-    static bool loaded, done;
+    static bool loaded, done, ctrl_held;
     static char *lines[256];
     static int nlines, cur;
     static u64 next_at;
@@ -2498,16 +2498,17 @@ static void headless_script_step(Cpu *c, u64 now_ns_val) {
         if (!f) { done = true; return; }
         char buf[512];
         while (nlines < 256 && fgets(buf, sizeof buf, f)) {
-            char *p = buf; while (*p == ' ' || *p == '\t') p++;
-            size_t l = strlen(p); while (l && (p[l - 1] == '\r' || p[l - 1] == '\n')) p[--l] = 0;
-            if (!*p || *p == '#') continue;
+            char *p = buf; while (*p == 32 || *p == 9) p++;
+            size_t l = strlen(p); while (l && (p[l - 1] == 13 || p[l - 1] == 10)) p[--l] = 0;
+            if (!*p || *p == 35) continue;
             lines[nlines++] = strdup(p);
         }
         fclose(f);
-        next_at = now_ns_val + 200000000ULL; /* wait 200ms after initial paint */
+        next_at = now_ns_val + 250000000ULL;
     }
-    if (cur >= nlines) { done = true; return; }
     if (now_ns_val < next_at) return;
+    if (ctrl_held) { g_keys[0x11] = 0; g_keys[0xA2] = 0; ctrl_held = false; }
+    if (cur >= nlines) { done = true; return; }
     char *cmd = lines[cur++];
     Wnd *target = wnd(g_focus);
     if (!target) target = wnd(g_active);
@@ -2528,25 +2529,29 @@ static void headless_script_step(Cpu *c, u64 now_ns_val) {
     } else if (!strncmp(cmd, "type ", 5) && target) {
         for (const char *p = cmd + 5; *p; p++) {
             u8 ch = (u8)*p;
-            u32 vk = (ch >= 'a' && ch <= 'z') ? (u32)(ch - 32) : (u32)ch;
-            post(target->owner, (Msg){.h = target->h, .m = 0x100, .w = vk, .l = 1});
             post(target->owner, (Msg){.h = target->h, .m = 0x102, .w = ch, .l = 1});
-            post(target->owner, (Msg){.h = target->h, .m = 0x101, .w = vk, .l = 0xC0000001u});
         }
+        next_at = now_ns_val + 150000000ULL;
+    } else if (!strcmp(cmd, "enter") && target) {
+        post(target->owner, (Msg){.h = target->h, .m = 0x100, .w = 0x0D, .l = 1});
+        post(target->owner, (Msg){.h = target->h, .m = 0x102, .w = 0x0D, .l = 1});
+        post(target->owner, (Msg){.h = target->h, .m = 0x101, .w = 0x0D, .l = 0xC0000001u});
         next_at = now_ns_val + 100000000ULL;
+    } else if (!strcmp(cmd, "esc") && target) {
+        post(target->owner, (Msg){.h = target->h, .m = 0x100, .w = 0x1B, .l = 1});
+        post(target->owner, (Msg){.h = target->h, .m = 0x101, .w = 0x1B, .l = 0xC0000001u});
+        next_at = now_ns_val + 150000000ULL;
     } else if (!strncmp(cmd, "ctrl ", 5) && target) {
         u8 ch = (u8)toupper((u8)cmd[5]);
-        g_keys[0x11] = 0x80; g_keys[0xA2] = 0x80;
+        g_keys[0x11] = 0x80; g_keys[0xA2] = 0x80; ctrl_held = true;
         post(target->owner, (Msg){.h = target->h, .m = 0x100, .w = ch, .l = 1});
         post(target->owner, (Msg){.h = target->h, .m = 0x101, .w = ch, .l = 0xC0000001u});
-        g_keys[0x11] = 0; g_keys[0xA2] = 0;
-        next_at = now_ns_val + 150000000ULL;
+        next_at = now_ns_val + 250000000ULL;
     } else if (!strncmp(cmd, "cmd ", 4) && target) {
         Wnd *top = target; while (top->parent) top = top->parent;
         post(top->owner, (Msg){.h = top->h, .m = 0x111, .w = (u64)atoi(cmd + 4), .l = 0});
-        next_at = now_ns_val + 150000000ULL;
+        next_at = now_ns_val + 200000000ULL;
     } else if (!strncmp(cmd, "dlg ", 4)) {
-        /* Answer active #32770 file dialog or message box: set edt1 (1152) text and click IDOK (1) */
         for (int i = MAXW - 1; i >= 0; i--) {
             Wnd *d = g_wnd[i];
             if (d && !d->dead && d->shown && !strcasecmp(d->cls, "#32770")) {
@@ -2561,15 +2566,17 @@ static void headless_script_step(Cpu *c, u64 now_ns_val) {
                 break;
             }
         }
-        next_at = now_ns_val + 200000000ULL;
-    } else if (!strcmp(cmd, "close") && target) {
-        Wnd *top = target; while (top->parent) top = top->parent;
-        post(top->owner, (Msg){.h = top->h, .m = 0x10, .w = 0, .l = 0});
+        next_at = now_ns_val + 250000000ULL;
+    } else if (!strcmp(cmd, "close")) {
+        for (int i = MAXW - 1; i >= 0; i--) {
+            Wnd *w = g_wnd[i];
+            if (w && !w->dead && !w->parent && w->shown && !msg_only(w))
+                post(w->owner, (Msg){.h = w->h, .m = 0x10, .w = 0, .l = 0});
+        }
         next_at = now_ns_val + 200000000ULL;
     }
     (void)c;
 }
-
 static void dump_gui_tree(Wnd *w) {
     Menu *m = (!w->parent && w->menu) ? menu(w->menu) : NULL;
     fprintf(stderr, "[GUI] top hwnd=%llx cls=%s title=\"%s\" size=%dx%d menu=%llx\n",

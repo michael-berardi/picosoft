@@ -8625,13 +8625,13 @@ static void unpost(Wnd *w) { /* its slot is used again, and the next window must
 }
 static void destroy(Cpu *c, Wnd *w) {
     if (w->dead) return;
-    wext_clear(w);
     for (int i = 0; i < MAXW && !w->parent; i++) { Wnd *o = g_wnd[i]; if (!o || o->dead || o == w || owner_of(o) != w) continue; if (o->owner == c) destroy(c, o); } /* what it owns goes first */
     if (w->dead) return;
     if (!w->parent && w->shown && ps_opt.screenshot && !g_shot_done) { u64 v = w->h; (void)v; bool other = false; for (int i = 0; i < MAXW; i++) if (g_wnd[i] && g_wnd[i] != w && !g_wnd[i]->dead && !g_wnd[i]->parent && g_wnd[i]->shown) other = true; if (!other) snapshot(); }
     call_proc(c, w->proc, w->h, 2, 0, 0);
     for (int i = 0; i < MAXW; i++) if (g_wnd[i] && !g_wnd[i]->dead && g_wnd[i]->parent == w) destroy(c, g_wnd[i]);
     call_proc(c, w->proc, w->h, 0x82, 0, 0);
+    wext_clear(w);
     pthread_mutex_lock(&g_ul); /* a dialog of another thread looks for itself, but only once its owner is gone; until its own end needs this lock, its thread is there */
     w->dead = true;
     pthread_cond_broadcast(&g_uc);
@@ -8747,7 +8747,7 @@ static u64 ctl_proc(Cpu *c) {
         } else {
             fill_cr(&d, 0, 0, cw, ch, edit || list ? 0xFFFFFF : sys_color(15));
             if (edit) { r[0] = 3; r[1] = 2; draw_text(dc, &d, t, (i64)len16(t), r, (w->style & 4 ? 0 : 32) | 0x800); if (g_focus == h) { ps_text_size(&dc->fnt->font, t, (int)len16(t), &tw, &th, &ta); fill_cr(&d, 3 + tw, 2, 4 + tw, 2 + th, 0); } }
-            else if (list) { ps_text_size(&dc->fnt->font, t, 0, &tw, &th, &ta); for (int i = 0; i < w->itemn; i++) { u16 *s = wide_dup(w->items[i]); if (i == w->sel - 1) fill_cr(&d, 0, i * th, cw, (i + 1) * th, 0xD77800); dc->text = i == w->sel - 1 ? 0xFFFFFF : 0; text_at(dc, &d, s, (int)len16(s), 3, i * th, NULL, false); free(s); } }
+            else if (list) { ps_text_size(&dc->fnt->font, t, 0, &tw, &th, &ta); for (int i = 0; w->items && i < w->itemn; i++) { u16 *s = wide_dup(w->items[i] ? w->items[i] : ""); if (i == w->sel - 1) fill_cr(&d, 0, i * th, cw, (i + 1) * th, 0xD77800); dc->text = i == w->sel - 1 ? 0xFFFFFF : 0; text_at(dc, &d, s, (int)len16(s), 3, i * th, NULL, false); free(s); } }
             else draw_text(dc, &d, t, (i64)len16(t), r, 32 | 4);
         }
         free(t);
@@ -8763,12 +8763,15 @@ static u64 ctl_proc(Cpu *c) {
     case 0xF0: return (u64)w->check;
     case 0xF1: w->check = (int)wp; mark(w, false); return 0;
     case 0x30: w->font = wp; mark(w, false); return 0;
-    case 0x180: case 0x143: if (list) { char *t = str_in(c, w->unicode, lp); w->items = need(realloc(w->items, (size_t)(w->itemn + 1) * sizeof *w->items)); w->items[w->itemn++] = strdup(t ? t : ""); mark(w, false); return (u64)(w->itemn - 1); } break;
+    case 0x180: case 0x143: if (list) { bool has_str = !(w->style & 0x30) || (w->style & 0x40); char *t = (has_str && lp > 65535) ? str_in(c, w->unicode, lp) : ""; w->items = need(realloc(w->items, (size_t)(w->itemn + 1) * sizeof *w->items)); w->items[w->itemn++] = strdup(t ? t : ""); mark(w, false); return (u64)(w->itemn - 1); } break;
+    case 0x1A7: if (list) { if (w->items) { for (int i = 0; i < w->itemn; i++) free(w->items[i]); free(w->items); w->items = NULL; } w->itemn = (int)wp; mark(w, false); return 0; } break;
     case 0x186: case 0x14E: if (list) { w->sel = (i32)wp + 1; mark(w, false); return wp; } break;
     case 0x188: case 0x147: if (list) return (u64)(i64)(w->sel - 1); break;
     case 0x18B: case 0x146: if (list) return (u64)w->itemn; break;
-    case 0x184: case 0x14B: if (list) { while (w->itemn) free(w->items[--w->itemn]); w->sel = 0; mark(w, false); return 0; } break;
-    case 0x189: case 0x148: if (list && (i64)wp < w->itemn) { str_cut(w->unicode, lp, 0x7fffffff, w->items[wp]); return str_units(w->unicode, w->items[wp]) - 1; } break;
+    case 0x184: case 0x14B: if (list) { if (w->items) { while (w->itemn) free(w->items[--w->itemn]); free(w->items); w->items = NULL; } w->itemn = 0; w->sel = 0; mark(w, false); return 0; } break;
+    case 0x189: case 0x148: if (list && w->items && (i64)wp < w->itemn && w->items[wp]) { str_cut(w->unicode, lp, 0x7fffffff, w->items[wp]); return str_units(w->unicode, w->items[wp]) - 1; } break;
+    case 0x18A: case 0x149: if (list && w->items && (i64)wp < w->itemn && w->items[wp]) return str_units(w->unicode, w->items[wp]) - 1; break;
+    case 0x1A1: if (list) return 16; break;
     }
     return def_proc(c, h, m, wp, lp, w->unicode);
 }
@@ -9622,23 +9625,27 @@ AW(GetSaveFileName) { return W ? file_dialog(c,P(OpenFile,0),true,true,false) : 
 
 /* Shell COM objects. The vtables contain guest-callable thunks, not host function pointers. */
 typedef struct Guid { u32 a; u16 b,d; u8 e[8]; } Guid;
-enum { CI_UNKNOWN, CI_FACTORY, CI_DIALOG, CI_OPEN, CI_SAVE, CI_ITEM, CI_ARRAY, CI_MODAL, CC_OPEN, CC_SAVE };
+enum { CI_UNKNOWN, CI_FACTORY, CI_DIALOG, CI_OPEN, CI_SAVE, CI_ITEM, CI_ARRAY, CI_MODAL, CC_OPEN, CC_SAVE, CI_CUSTOM, CI_DIALOG2 };
 static const Guid com_ids[] = {
     {0,0,0,{0xc0,0,0,0,0,0,0,0x46}}, {1,0,0,{0xc0,0,0,0,0,0,0,0x46}},
-    {0x42f85136,0xdb7e,0x439c,{0x85,0xf1,0xe4,0x07,0x5d,1,0x35,0xfc}},
+    {0x42f85136,0xdb7e,0x439c,{0x85,0xf1,0xe4,0x07,0x5d,0x13,0x5f,0xc8}},
     {0xd57c7288,0xd4ad,0x4768,{0xbe,2,0x9d,0x96,0x95,0x32,0xd9,0x60}},
     {0x84bccd23,0x5fde,0x4cdb,{0xae,0xa4,0xaf,0x64,0xb8,0x3d,0x78,0xab}},
     {0x43826d1e,0xe718,0x42ee,{0xbc,0x55,0xa1,0xe2,0x61,0xc3,0x7b,0xfe}},
     {0xb63ea76d,0x1f85,0x456f,{0xa1,0x9c,0x48,0x15,0x9e,0xfa,0x85,0x8b}},
     {0xb4db1657,0x70d7,0x485e,{0x8e,0x3e,0x6f,0xcb,0x5a,0x5c,0x18,2}},
     {0xdc1c5a9c,0xe88a,0x4dde,{0xa5,0xa1,0x60,0xf8,0x2a,0x20,0xae,0xf7}},
-    {0xc0b4e2f3,0xba21,0x4773,{0x8d,0xba,0x33,0x5e,0xc9,0x46,0xeb,0x8b}}
+    {0xc0b4e2f3,0xba21,0x4773,{0x8d,0xba,0x33,0x5e,0xc9,0x46,0xeb,0x8b}},
+    {0xe6fdd21a,0x163f,0x4975,{0x9c,0x8c,0xa6,0x9f,0x1b,0xa3,0x70,0x34}},
+    {0x61744fc7,0x85b5,0x4791,{0xa9,0xb0,0x27,0x22,0x76,0x30,0x9b,0x13}}
 };
 static bool com_is(const Guid *g, int id) { return g && !memcmp(g,&com_ids[id],16); }
 typedef struct ShellObj {
     u64 *vt; atomic_uint refs; int kind; bool save;
     u32 flags,index,count; u16 *name,*dir,*title,*ext,*filter;
     char **paths;
+    u64 *cust_vt; struct ShellObj *parent_dlg;
+    u32 ctl_ids[32], ctl_vals[32]; int ctl_n;
 } ShellObj;
 static ShellObj *shell_obj(int kind);
 static void shell_clear(ShellObj *s) {
@@ -9647,21 +9654,30 @@ static void shell_clear(ShellObj *s) {
 }
 static u32 shell_release(ShellObj *s) {
     u32 n = atomic_fetch_sub(&s->refs,1)-1;
-    if (!n) { shell_clear(s); free(s->name); free(s->title); free(s->dir); free(s->ext); free(s->filter); free(s); }
+    if (!n) { if (s->parent_dlg) shell_release(s->parent_dlg); shell_clear(s); free(s->name); free(s->title); free(s->dir); free(s->ext); free(s->filter); free(s); }
     return n;
 }
+static u64 sh_cust_vt[32];
 static u64 shell_qi(ShellObj *s, Guid *iid, ShellObj **out) {
     if (!out) return 0x80004003;
     *out=NULL;
-    if (!com_is(iid,CI_UNKNOWN) && !com_is(iid,s->kind) && !((s->kind==CI_OPEN || s->kind==CI_SAVE) && (com_is(iid,CI_DIALOG)||com_is(iid,CI_MODAL)))) return 0x80004002;
-    atomic_fetch_add(&s->refs,1); *out=s; return 0;
+    ShellObj *base = s->parent_dlg ? s->parent_dlg : s;
+    if ((base->kind==CI_OPEN || base->kind==CI_SAVE) && com_is(iid,CI_CUSTOM)) {
+        ShellObj *cobj = need(calloc(1, sizeof *cobj));
+        cobj->vt = sh_cust_vt; cobj->kind = CI_CUSTOM; cobj->refs = 1; cobj->parent_dlg = base;
+        atomic_fetch_add(&base->refs, 1);
+        *out = cobj; return 0;
+    }
+    if (!com_is(iid,CI_UNKNOWN) && !com_is(iid,base->kind) && !((base->kind==CI_OPEN || base->kind==CI_SAVE) && (com_is(iid,CI_DIALOG)||com_is(iid,CI_DIALOG2)||com_is(iid,CI_MODAL)))) return 0x80004002;
+    atomic_fetch_add(&base->refs,1); *out=base; return 0;
 }
 #define SELF P(ShellObj,0)
 static u64 sh_query(Cpu *c) { return shell_qi(SELF,P(Guid,1),P(ShellObj *,2)); }
 static u64 sh_add(Cpu *c) { return atomic_fetch_add(&SELF->refs,1)+1; }
 static u64 sh_release(Cpu *c) { return shell_release(SELF); }
-static u64 sh_none(Cpu *c) { (void)c; return 0x80004001; }
+static u64 sh_none(Cpu *c) { return 0x80004001; }
 static u64 sh_ok(Cpu *c) { (void)c; return 0; }
+static u64 sh_advise(Cpu *c) { PUT(u32, 2, 1); return 0; }
 static u64 sh_create(Cpu *c) {
     if (A(1)) return 0x80040110;
     ShellObj *s=shell_obj(SELF->save ? CI_SAVE : CI_OPEN);
@@ -9703,7 +9719,7 @@ static u64 sh_show(Cpu *c) {
     u16 *buf=need(calloc(65536,2));
     if (s->name && len16(s->name)<65535) memcpy(buf,s->name,len16(s->name)*2);
     OpenFile o={.size=152,.owner=A(1),.filter=(u64)s->filter,.index=s->index,.file=(u64)buf,.nfile=65536,
-        .dir=(u64)s->dir,.caption=(u64)s->title,.flags=(s->flags & 0x1b0a) | 0x80000,.defext=(u64)s->ext};
+        .dir=(u64)s->dir,.caption=(u64)s->title,.flags=(s->flags & (s->save ? 0x0b0au : 0x1b0au)) | 0x80000,.defext=(u64)s->ext};
     bool ok=file_dialog(c,&o,s->save,true,s->flags & 32);
     if (ok) {
         s->index=o.index;
@@ -9739,8 +9755,35 @@ static u64 sh_display(Cpu *c) {
 static u64 sh_get_folder(Cpu *c) { return SELF->dir ? shell_item(str_in(c,true,(u64)SELF->dir),P(ShellObj *,1)) : 0x80004005; }
 #undef SELF
 static u64 shell_vt[7][32];
+static u64 sh_cust_set_chk(Cpu *c) {
+    ShellObj *s = P(ShellObj, 0); if (s->parent_dlg) s = s->parent_dlg;
+    u32 id = U(1), val = U(2);
+    for (int i = 0; i < s->ctl_n; i++) if (s->ctl_ids[i] == id) { s->ctl_vals[i] = val; return 0; }
+    if (s->ctl_n < 32) { s->ctl_ids[s->ctl_n] = id; s->ctl_vals[s->ctl_n] = val; s->ctl_n++; }
+    return 0;
+}
+static u64 sh_cust_get_chk(Cpu *c) {
+    ShellObj *s = P(ShellObj, 0); if (s->parent_dlg) s = s->parent_dlg;
+    u32 id = U(1), val = 0;
+    for (int i = 0; i < s->ctl_n; i++) if (s->ctl_ids[i] == id) { val = s->ctl_vals[i]; break; }
+    PUT(u32, 2, val); return 0;
+}
+static u64 sh_cust_add_chk(Cpu *c) {
+    ShellObj *s = P(ShellObj, 0); if (s->parent_dlg) s = s->parent_dlg;
+    u32 id = U(1), val = U(3);
+    for (int i = 0; i < s->ctl_n; i++) if (s->ctl_ids[i] == id) { s->ctl_vals[i] = val; return 0; }
+    if (s->ctl_n < 32) { s->ctl_ids[s->ctl_n] = id; s->ctl_vals[s->ctl_n] = val; s->ctl_n++; }
+    return 0;
+}
 static void shell_vtables(void) {
-    const ApiFn dialog[]={sh_show,sh_types,sh_set_index,sh_index,sh_none,sh_none,sh_set_flags,sh_flags,sh_folder,sh_folder,sh_get_folder,sh_result,sh_name,sh_get_name,sh_title,sh_ok,sh_ok,sh_result,sh_none,sh_ext,sh_none,sh_ok,sh_ok,sh_none};
+    sh_cust_vt[0] = ps_thunk_fn(sh_query); sh_cust_vt[1] = ps_thunk_fn(sh_add); sh_cust_vt[2] = ps_thunk_fn(sh_release);
+    for (int i = 3; i < 32; i++) sh_cust_vt[i] = ps_thunk_fn(sh_ok);
+    sh_cust_vt[8] = ps_thunk_fn(sh_cust_add_chk);   /* AddCheckButton */
+    sh_cust_vt[17] = ps_thunk_fn(sh_cust_get_chk);  /* GetCheckButtonState */
+    sh_cust_vt[18] = ps_thunk_fn(sh_cust_set_chk);  /* SetCheckButtonState */
+    sh_cust_vt[25] = ps_thunk_fn(sh_cust_get_chk);  /* GetSelectedControlItem */
+    sh_cust_vt[26] = ps_thunk_fn(sh_cust_set_chk);  /* SetSelectedControlItem */
+    const ApiFn dialog[]={sh_show,sh_types,sh_set_index,sh_index,sh_advise,sh_ok,sh_set_flags,sh_flags,sh_folder,sh_folder,sh_get_folder,sh_result,sh_name,sh_get_name,sh_title,sh_ok,sh_ok,sh_result,sh_none,sh_ext,sh_none,sh_ok,sh_ok,sh_none};
     for (int k=CI_FACTORY;k<=CI_ARRAY;k++) {
         u64 *v=shell_vt[k]; v[0]=ps_thunk_fn(sh_query); v[1]=ps_thunk_fn(sh_add); v[2]=ps_thunk_fn(sh_release);
         for (int i=3;i<32;i++) v[i]=ps_thunk_fn(sh_none);

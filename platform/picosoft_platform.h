@@ -225,6 +225,7 @@ bool ps_host_verify_chain(const u8 *leaf_der, size_t leaf_len,
                           const u8 *const *anchor_ders, const size_t *anchor_lens, size_t anchor_n,
                           const char *hostname, i64 verify_time_unix, PsChainOut *out);
 void ps_host_chain_free(PsChainOut *out);
+bool ps_host_verify_sig(const u8 *cert_der, size_t cert_len, int hash_len, const u8 *data, size_t data_len, const u8 *sig, size_t sig_len);
 
 /* A client TLS session driven entirely by SSPI buffers, never a host socket. */
 typedef struct PsTLS {

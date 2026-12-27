@@ -31,8 +31,9 @@ API(InterlockedCompareExchange) {
 static pthread_mutex_t g_slist_mu = PTHREAD_MUTEX_INITIALIZER;
 API(InterlockedPushEntrySList) {
     u64 *head = P(u64, 0), *item = P(u64, 1);
+    if (!head || !item) return 0;
     pthread_mutex_lock(&g_slist_mu);
-    u64 old = ps_bias ? ptr32(*(u32 *)head) : head[1];
+    u64 old = ps_bias ? ptr32(*(u32 *)head) : head[0];
     if (ps_bias) {
         *(u32 *)item = *(u32 *)head;
         *(u32 *)head = (u32)(u64)item;
@@ -40,28 +41,30 @@ API(InterlockedPushEntrySList) {
         ((u16 *)head)[3]++;
     } else {
         *item = old;
-        head[1] = (u64)item;
-        head[0]++;
+        head[0] = (u64)item;
+        head[1]++;
     }
     pthread_mutex_unlock(&g_slist_mu);
     return old;
 }
 API(InterlockedPopEntrySList) {
     u64 *head = P(u64, 0);
+    if (!head) return 0;
     pthread_mutex_lock(&g_slist_mu);
     u64 item = 0;
     if (ps_bias) {
         u32 p = *(u32 *)head;
-        if (p) { item = ptr32(p); *(u32 *)head = *(u32 *)item; ((u16 *)head)[2]--; ((u16 *)head)[3]++; }
+        if (p) { item = ptr32(p); *(u32 *)head = *(u32 *)item; if (((u16 *)head)[2]) ((u16 *)head)[2]--; ((u16 *)head)[3]++; }
     } else {
-        item = head[1];
-        if (item) { head[1] = *(u64 *)item; head[0]--; }
+        item = head[0];
+        if (item) { head[0] = *(u64 *)item; if (head[1]) head[1]--; }
     }
     pthread_mutex_unlock(&g_slist_mu);
     return item;
 }
 API(InterlockedFlushSList) {
     u64 *head = P(u64, 0);
+    if (!head) return 0;
     pthread_mutex_lock(&g_slist_mu);
     u64 old;
     if (ps_bias) {
@@ -69,16 +72,20 @@ API(InterlockedFlushSList) {
         *(u32 *)head = 0;
         ((u16 *)head)[2] = 0;
     } else {
-        old = head[1];
-        head[1] = 0;
+        old = head[0];
         head[0] = 0;
+        head[1] = 0;
     }
     pthread_mutex_unlock(&g_slist_mu);
     return old;
 }
 API(QueryDepthSList) {
     u64 *head = P(u64, 0);
-    return ps_bias ? ((u16 *)head)[2] : (u16)head[0];
+    if (!head) return 0;
+    pthread_mutex_lock(&g_slist_mu);
+    u16 d = ps_bias ? ((u16 *)head)[2] : (u16)head[1];
+    pthread_mutex_unlock(&g_slist_mu);
+    return d;
 }
 
 API(_get_environ) { (void)c; env_blocks(); *P(u64, 0) = (u64)g_cenv; return 0; }
@@ -89,27 +96,6 @@ static int g_mb_cur_max = 1;
 static long g_timezone_val = 0;
 API(__p___mb_cur_max) { (void)c; return (u64)&g_mb_cur_max; }
 API(__p__timezone) { (void)c; struct timespec t; struct tm l; clock_gettime(CLOCK_REALTIME, &t); localtime_r(&t.tv_sec, &l); g_timezone_val = -(l.tm_gmtoff - (l.tm_isdst > 0 ? 3600 : 0)); return (u64)&g_timezone_val; }
-
-AW(GetDateFormat) {
-    u16 *st = P(u16, 2);
-    struct tm t;
-    if (st) { memset(&t, 0, sizeof t); t.tm_year = st[0] - 1900; t.tm_mon = st[1] - 1; t.tm_mday = st[3]; }
-    else { time_t now = time(NULL); localtime_r(&now, &t); }
-    char buf[64];
-    snprintf(buf, sizeof buf, "%02d/%02d/%04d", t.tm_mon + 1, t.tm_mday, t.tm_year + 1900);
-    if (!A(4) || !U(5)) return str_units(W, buf) + 1;
-    return str_out(W, A(4), U(5), buf) + 1;
-}
-AW(GetTimeFormat) {
-    u16 *st = P(u16, 2);
-    struct tm t;
-    if (st) { memset(&t, 0, sizeof t); t.tm_hour = st[4]; t.tm_min = st[5]; t.tm_sec = st[6]; }
-    else { time_t now = time(NULL); localtime_r(&now, &t); }
-    char buf[64];
-    snprintf(buf, sizeof buf, "%02d:%02d:%02d", t.tm_hour, t.tm_min, t.tm_sec);
-    if (!A(4) || !U(5)) return str_units(W, buf) + 1;
-    return str_out(W, A(4), U(5), buf) + 1;
-}
 
 static u64 bstr_alloc(const void *src, u32 bytes) {
     u8 *p = ps_bias ? need(ps_alloc32((u64)bytes + 16)) : need(malloc((size_t)bytes + 16));
@@ -154,140 +140,15 @@ API(_local_unwind4) { (void)c; return 0; }
 API(_global_unwind2) { (void)c; return 0; }
 API(_seh_longjmp_unwind) { (void)c; return 0; }
 API(_seh_longjmp_unwind4) { (void)c; return 0; }
-API(_CxxThrowException) { (void)c; ps_fatal(0xE06D7363u, "unhandled C++ exception"); }
-API(__CxxFrameHandler) { (void)c; return 1; }
-API(__CxxFrameHandler3) { (void)c; return 1; }
 API(_ftol) { (void)c; return 0; }
 API(_ftol2) { (void)c; return 0; }
 API(_ftol2_sse) { (void)c; return 0; }
 API(_setjmp3) { (void)c; return 0; }
-static u64 api_type_info_dtor(__attribute__((unused)) Cpu *c) { return 0; }
-SECT const ApiDef def_type_info_dtor = {"??1type_info@@UAE@XZ", api_type_info_dtor};
+static u64 api_type_info_dtor32(__attribute__((unused)) Cpu *c) { return 0; }
+SECT const ApiDef def_type_info_dtor32 = {"??1type_info@@UAE@XZ", api_type_info_dtor32};
 
-AW(SHGetFileInfo) {
-    const char *path = str_in(c, W, A(0));
-    u32 fa = U(1), cb = U(3), flags = U(4);
-    u8 *psfi = P(u8, 2);
-    if (!path) return 0;
-    struct stat st;
-    char *hp = host_path(c, path);
-    bool exists = hp && !stat(hp, &st);
-    if (!exists && !(flags & 0x10u)) return 0; /* SHGFI_USEFILEATTRIBUTES */
-    if (flags & 0x2000u) { /* SHGFI_EXETYPE */
-        if (!exists) return 0;
-        u8 hdr[64] = {0};
-        int fd = open(hp, O_RDONLY | O_CLOEXEC);
-        if (fd < 0) return 0;
-        ssize_t n = read(fd, hdr, sizeof hdr);
-        u32 pe = n >= 64 ? *(u32 *)(hdr + 0x3C) : 0;
-        u16 sub = 0;
-        if (n >= 64 && hdr[0] == 'M' && hdr[1] == 'Z' && pe && pread(fd, hdr, 4, pe) == 4 && !memcmp(hdr, "PE\0\0", 4)) {
-            if (pread(fd, &sub, 2, pe + 24 + 68) != 2) sub = 3;
-            close(fd);
-            return sub == 2 ? 0x00044550u : 0x00004550u; /* PE GUI vs console */
-        }
-        close(fd);
-        return 0;
-    }
-    if (psfi && cb) {
-        memset(psfi, 0, cb);
-        u32 attr = exists ? attrs_of(&st, hp) : fa;
-        size_t attr_off = ps_bias ? 8 : 12;
-        size_t name_off = ps_bias ? 12 : 16;
-        if (cb >= attr_off + 4) memcpy(psfi + attr_off, &attr, 4);
-        if ((flags & 0x200u) && cb >= name_off + (W ? 520 : 260)) {
-            const char *base = path;
-            for (const char *q = path; *q; q++) if (*q == '\\' || *q == '/') base = q + 1;
-            str_cut(W, (u64)(psfi + name_off), 260, base);
-        }
-    }
-    return 1;
-}
-AW(FindWindowEx) { (void)c; (void)W; return 0; }
 AW(SetClassLong) { (void)c; (void)W; return 0; }
-AW(GetPrivateProfileString) {
-    char *sec = str_in(c, W, A(0)), *key = str_in(c, W, A(1)), *def = str_in(c, W, A(2)), *file = A(5) ? PATHARG(5) : NULL;
-    u32 cap = U(4);
-    if (!A(3) || !cap) return 0;
-    if (file && sec && key) {
-        FILE *fp = fopen(file, "r");
-        if (fp) {
-            char line[1024];
-            bool in_sec = false;
-            size_t klen = strlen(key);
-            while (fgets(line, sizeof line, fp)) {
-                char *s = line;
-                while (*s == ' ' || *s == '\t') s++;
-                char *e = s + strlen(s);
-                while (e > s && (e[-1] == '\r' || e[-1] == '\n' || e[-1] == ' ' || e[-1] == '\t')) *--e = 0;
-                if (*s == '[') {
-                    char *rb = strchr(s, ']');
-                    if (rb) { *rb = 0; in_sec = !strcasecmp(s + 1, sec); }
-                } else if (in_sec && !strncasecmp(s, key, klen) && s[klen] == '=') {
-                    fclose(fp);
-                    return str_out(W, A(3), cap, s + klen + 1);
-                }
-            }
-            fclose(fp);
-        }
-    }
-    return str_out(W, A(3), cap, def ? def : "");
-}
-AW(WritePrivateProfileString) {
-    char *sec = str_in(c, W, A(0)), *key = str_in(c, W, A(1)), *val = str_in(c, W, A(2)), *file = A(3) ? PATHARG(3) : NULL;
-    if (!file || !sec) return 1;
-    FILE *fp = fopen(file, "a");
-    if (!fp) return fail_errno(c);
-    if (key && val) fprintf(fp, "[%s]\r\n%s=%s\r\n", sec, key, val);
-    fclose(fp);
-    return 1;
-}
 
-static const char *extra_folder(u32 id) {
-    switch (id & 0xff) {
-    case 0x02: return "C:\\users\\user\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs";
-    case 0x0b: return "C:\\users\\user\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu";
-    case 0x16: return "C:\\ProgramData\\Microsoft\\Windows\\Start Menu";
-    case 0x17: return "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs";
-    case 0x19: return "C:\\users\\Public\\Desktop";
-    case 0x29: return "C:\\windows\\SysWOW64";
-    case 0x2b: return "C:\\Program Files\\Common Files";
-    case 0x2c: return "C:\\Program Files (x86)\\Common Files";
-    case 0x00: case 0x10: return "C:\\users\\user\\Desktop";
-    case 0x05: return "C:\\users\\user\\Documents";
-    case 0x1a: return "C:\\users\\user\\AppData\\Roaming";
-    case 0x1c: return "C:\\users\\user\\AppData\\Local";
-    case 0x23: return "C:\\ProgramData";
-    case 0x24: return "C:\\windows";
-    case 0x25: return "C:\\windows\\system32";
-    case 0x26: return "C:\\Program Files";
-    case 0x2a: return "C:\\Program Files (x86)";
-    case 0x28: return "C:\\users\\user";
-    }
-    return NULL;
-}
-API(SHCloneSpecialIDList) {
-    const char *f = extra_folder(U(1));
-    if (!f) return 0;
-    char *h = host_path(c, f);
-    if (h) {
-        for (char *p = h + strlen(g_c) + 1; (p = strchr(p, '/')); p++) { *p = 0; mkdir(h, 0755); *p = '/'; }
-        mkdir(h, 0755);
-    }
-    size_t n = strlen(f) + 1;
-    u8 *pidl = ps_bias ? need(ps_alloc32(n + 8)) : need(calloc(1, n + 8));
-    u16 cb = (u16)(n + 4);
-    memcpy(pidl, &cb, 2);
-    pidl[2] = 0x50; pidl[3] = 0x53; /* PicoSoft PIDL marker */
-    memcpy(pidl + 4, f, n);
-    return (u64)pidl;
-}
-AW(SHGetPathFromIDList) {
-    u8 *pidl = P(u8, 0);
-    if (!pidl || !A(1) || pidl[2] != 0x50 || pidl[3] != 0x53) return 0;
-    str_cut(W, A(1), 260, (const char *)(pidl + 4));
-    return 1;
-}
 API(IIDFromString) {
     char *s = str_in(c, true, A(0));
     u8 *g = P(u8, 1);

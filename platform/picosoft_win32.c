@@ -574,7 +574,7 @@ bool ps_dll_path(const char *name, char *out, size_t n) {
 }
 bool ps_system_dll(const char *name) {
     static const char *const k[] = {"kernel32", "kernelbase", "ntdll", "msvcrt", "ucrtbase", "user32", "gdi32", "advapi32", "shell32", "shfolder", "shlwapi", "ole32", "oleaut32", "comdlg32", "comctl32", "dwmapi", "version",
-        "ws2_32", "wsock32", "bcrypt", "bcryptprimitives", "winhttp", "uxtheme", "userenv", "psapi", "winmm", "secur32", "imm32", "shcore", "rpcrt4", "mswsock", "wer", "iphlpapi", "dbghelp", "crypt32", "ucrtbased", "normaliz", "wldap32", NULL};
+        "ws2_32", "wsock32", "bcrypt", "bcryptprimitives", "winhttp", "uxtheme", "userenv", "psapi", "winmm", "secur32", "imm32", "shcore", "rpcrt4", "mswsock", "wer", "iphlpapi", "dbghelp", "crypt32", "wintrust", "sensapi", "wininet", "msimg32", "ucrtbased", "normaliz", "wldap32", NULL};
     char b[64];
     snprintf(b, sizeof b, "%s", name);
     char *dot = strrchr(b, '.');
@@ -3118,7 +3118,7 @@ AW(FormatMessage) {
 CONST(IsDebuggerPresent, 0) CONST(DebugBreak, 0) CONST(EncodePointer_, 0)
 API(EncodePointer) { return A(0); }
 ALIAS(DecodePointer, EncodePointer)
-API(InitializeSListHead) { memset(P(void, 0), 0, 16); return 0; }
+API(InitializeSListHead) { memset(P(void, 0), 0, ps_bias ? 8 : 16); return 0; }
 
 /* ---- time and system ---- */
 API(GetTickCount64) { (void)c; return now_ns() / 1000000; }
@@ -6102,6 +6102,17 @@ API(CertFindCertificateInStore) {
             bool issuer = (find_type & 0xFFFF) == 4;
             CryptBlob *nb = issuer ? &cc->info_data.issuer : &cc->info_data.subject;
             hit = b->cb == nb->cb && b->pb && nb->pb && !memcmp((const u8 *)b->pb, (const u8 *)nb->pb, b->cb);
+        } else if (compare == 11 && find_para) { /* CERT_FIND_SUBJECT_CERT */
+            WinCertInfo *ci = (WinCertInfo *)find_para;
+            if (ci->issuer.cb == cc->info_data.issuer.cb && ci->issuer.pb && cc->info_data.issuer.pb &&
+                !memcmp((const u8 *)ci->issuer.pb, (const u8 *)cc->info_data.issuer.pb, ci->issuer.cb) &&
+                ci->serial.pb && cc->info_data.serial.pb) {
+                size_t an = ci->serial.cb, bn = cc->info_data.serial.cb;
+                const u8 *ap = (const u8 *)ci->serial.pb, *bp = (const u8 *)cc->info_data.serial.pb;
+                while (an > 1 && ap[an - 1] == 0) an--;
+                while (bn > 1 && bp[bn - 1] == 0) bn--;
+                hit = an == bn && !memcmp(ap, bp, an);
+            }
         } else if (compare == 13 && find_para) { /* EXISTING */
             WinCertContext *ex = (WinCertContext *)find_para;
             hit = !memcmp(cc->sha1, ex->sha1, 20);
@@ -6318,10 +6329,13 @@ API(CryptDecodeObjectEx) {
     }
     return 1;
 }
+typedef struct WinCryptMsg WinCryptMsg;
+static bool wintrust_query_pkcs7_file(const u8 *data, size_t len, u32 expected_content, u32 *out_content_type, WinCertStore **out_store, WinCryptMsg **out_msg);
 API(CryptQueryObject) {
     u32 obj_type = U(0);
     const void *obj = P(void, 1);
-    u32 enc_type = 1, content_type = 1, fmt_type = 1;
+    u32 expected_content = U(2);
+    u32 enc_type = 0x10001u, content_type = 1, fmt_type = 1;
     if (!obj) return fail(c, E_PARAM);
     u8 *data = NULL; size_t len = 0;
     if (obj_type == 2) { /* CERT_QUERY_OBJECT_BLOB */
@@ -6335,11 +6349,22 @@ API(CryptQueryObject) {
         FILE *f = hp ? fopen(hp, "rb") : NULL;
         if (!f) return fail(c, E_NOFILE);
         fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
-        if (sz <= 0 || sz > (16 << 20)) { fclose(f); return fail(c, E_PARAM); }
+        if (sz <= 0 || sz > (256 << 20)) { fclose(f); return fail(c, E_PARAM); }
         data = need(malloc((size_t)sz));
         len = fread(data, 1, (size_t)sz, f);
         fclose(f);
     } else return fail(c, E_PARAM);
+    if (expected_content & 0x500u) {
+        u32 p7_ctype = 0; WinCertStore *p7_st = NULL; WinCryptMsg *p7_msg = NULL;
+        if (wintrust_query_pkcs7_file(data, len, expected_content, &p7_ctype, A(8) ? &p7_st : NULL, A(9) ? &p7_msg : NULL)) {
+            free(data);
+            PUT(u32, 5, enc_type); PUT(u32, 6, p7_ctype); PUT(u32, 7, fmt_type);
+            if (A(8)) *P(u64, 8) = (u64)p7_st;
+            if (A(9)) *P(u64, 9) = (u64)p7_msg;
+            if (A(10)) *P(u64, 10) = 0;
+            return 1;
+        }
+    }
     WinCertContext *ctx = cert_ctx_new(data, len, NULL);
     free(data);
     if (!ctx) return fail(c, 0x80092009u);
@@ -6390,6 +6415,8 @@ AW(CryptStringToBinary) {
     free(buf);
     return 1;
 }
+
+#include "picosoft_wintrust.inc"
 
 /* ==== secur32.dll: SSPI / Schannel & user identity ==== */
 AW(GetUserNameEx) {
@@ -8274,7 +8301,7 @@ ALIAS(TransparentBlt, GdiTransparentBlt)
 DCSET(SetBkMode, bkmode) DCSET(SetTextColor, text) DCSET(SetBkColor, back) DCSET(SetTextAlign, align)
 #define DCGET(N, F) API(N) { Gdi *g = gdi(A(0), G_DC); return g ? (u64)(u32)g->F : 0; }
 DCGET(GetBkMode, bkmode) DCGET(GetTextColor, text) DCGET(GetBkColor, back) DCGET(GetTextAlign, align)
-CONST(SetMapMode, 1) CONST(SetStretchBltMode, 1) CONST(SetROP2, 13) CONST(SetGraphicsMode, 1) CONST(SetBrushOrgEx, 1) CONST(GdiFlush, 1) CONST(SetPolyFillMode, 1) CONST(SetArcDirection, 1) CONST(SelectPalette, 0) CONST(RealizePalette, 0) CONST(GetLayout, 0) CONST(SetLayout, 0)
+CONST(SetMapMode, 1) CONST(SetStretchBltMode, 1) CONST(SetGraphicsMode, 1) CONST(SetBrushOrgEx, 1) CONST(GdiFlush, 1) CONST(SetPolyFillMode, 1) CONST(SetArcDirection, 1) CONST(GetLayout, 0) CONST(SetLayout, 0)
 API(SaveDC) {
     Gdi *g = gdi(A(0), G_DC);
     if (!g) return 0;
@@ -8325,7 +8352,7 @@ static void text_at(Gdi *dc, Dst *d, const u16 *s, int n, int x, int y, const i3
 }
 static const u16 *text_in(Cpu *c, bool w, u64 p, i64 *n) { if (w) { if (*n < 0) *n = p ? (i64)len16((u16 *)p) : 0; return (u16 *)p; } char *s = str_n(c, false, p, *n); u32 k = str_units(true, s); u16 *o = (u16 *)(void *)tmp(c, k * 2); ps_utf8_to_16(s, -1, o, k); *n = k - 1; return o; }
 AW(TextOut) { DC(0); i64 n = I(4); const u16 *s = text_in(c, W, A(3), &n); text_at(dc, &d, s, (int)n, I(1), I(2), NULL, false); dst_close(&d); return 1; }
-AW(ExtTextOut) { DC(0); i64 n = U(6); const u16 *s = n ? text_in(c, W, A(5), &n) : (const u16 *)L""; if (U(3) & 2 && !n && A(4)) { i32 *b = P(i32, 4); fill_cr(&d, b[0], b[1], b[2], b[3], dc->back); } else text_at(dc, &d, s, (int)n, I(1), I(2), P(i32, 4), U(3) & 2); dst_close(&d); return 1; }
+AW(ExtTextOut) { DC(0); i64 n = U(6); const u16 *s = n ? text_in(c, W, A(5), &n) : (const u16 *)u""; i32 *box = P(i32, 4); if ((U(3) & 4) && box) { int cl = box[0] + d.ox, ct = box[1] + d.oy, cr = box[2] + d.ox, cb = box[3] + d.oy; if (cl > d.clip.l) d.clip.l = cl; if (ct > d.clip.t) d.clip.t = ct; if (cr < d.clip.r) d.clip.r = cr; if (cb < d.clip.b) d.clip.b = cb; } if (U(3) & 2 && !n && box) fill_cr(&d, box[0], box[1], box[2], box[3], dc->back); else text_at(dc, &d, s, (int)n, I(1), I(2), box, U(3) & 2); dst_close(&d); return 1; }
 static int draw_text(Gdi *dc, Dst *d, const u16 *s, i64 n, i32 *r, u32 f) {
     PsFont *fn = &dc->fnt->font;
     int lh, a, w, wide = 0, y = r[1], rows = 0;
@@ -8424,8 +8451,27 @@ static u64 send_msg(Cpu *c, Wnd *w, u32 m, u64 wp, u64 lp) {
 }
 static void run_sent(Cpu *c) { for (;;) { pthread_mutex_lock(&g_ul); Queue *q = queue(c); Sent *s = q->sent; if (s) q->sent = s->next; pthread_mutex_unlock(&g_ul); if (!s) return; Wnd *w = wnd(s->m.h); u64 r = w ? call_proc(c, w->proc, w->h, s->m.m, s->m.w, s->m.l) : 0; pthread_mutex_lock(&g_ul); s->r = r; s->done = true; pthread_cond_broadcast(&g_uc); pthread_mutex_unlock(&g_ul); } }
 static void write_png(const char *path, const u32 *px, int w, int h, int stride);
+static void snapshot_with_menubar(Wnd *w);
+static void headless_script_step(Cpu *c, u64 now_ns_val);
+static void wext_clear(Wnd *w);
+static bool ctl_ext_proc(Cpu *c, Wnd *w, u32 m, u64 wp, u64 lp, u64 *out_r);
+static u64 load_menu_res(Module *m, u64 name, bool wide);
+static u64 load_accel_impl(Cpu *c, bool W);
+static u64 is_dialog_msg_impl(Cpu *c);
+static u64 set_scroll_info_impl(Cpu *c);
+static u64 get_scroll_info_impl(Cpu *c);
+static u64 scroll_window_ex_impl(Cpu *c);
+static u64 draw_edge_impl(Cpu *c);
+static u64 draw_focus_rect_impl(Cpu *c);
+static u64 draw_frame_control_impl(Cpu *c);
+static u64 load_image_impl(Cpu *c, bool W);
+static u64 load_bitmap_impl(Cpu *c, bool W);
+static u64 draw_icon_impl(Cpu *c, Gdi *dc, int x, int y, Gdi *ico, int w, int h);
+static u64 set_menu_item_info_impl(Cpu *c, bool W);
+static u64 ux_open_theme(Cpu *c);
+static u64 ux_close_theme(Cpu *c);
 static void snapshot(void) { /* the frontmost visible window */
-    for (int i = MAXW - 1; i >= 0; i--) { Wnd *w = g_wnd[i]; if (!w || w->dead || w->parent || !w->shown || w->state == 1 || !w->bm.px) continue; free(g_shot); g_shot = need(malloc((size_t)w->bm.w * (size_t)w->bm.h * 4)); memcpy(g_shot, w->bm.px, (size_t)w->bm.w * (size_t)w->bm.h * 4); g_shot_w = w->bm.w; g_shot_h = w->bm.h; return; }
+    for (int i = MAXW - 1; i >= 0; i--) { Wnd *w = g_wnd[i]; if (!w || w->dead || w->parent || !w->shown || w->state == 1 || !w->bm.px) continue; snapshot_with_menubar(w); return; }
 }
 static void shot_write(void) { if (ps_opt.screenshot && !g_shot_done) { g_shot_done = true; if (!g_shot) snapshot(); if (g_shot) write_png(ps_opt.screenshot, g_shot, g_shot_w, g_shot_h, g_shot_w); else fprintf(stderr, "picosoft: the program showed no window, so there is no screenshot\n"); } }
 static bool msg_only(const Wnd *w) { return w->parent_h == (u64)-3; }
@@ -8451,7 +8497,8 @@ static int next_msg(Cpu *c, Msg *o, Wnd *only, u32 lo, u32 hi, bool take, bool w
         for (int i = 0; i < MAXW; i++) { Wnd *w = g_wnd[i]; if (w && !w->dead && w->dirty && w->owner == c && visible(w) && (!only || only == w) && !(lo && (lo > 15 || hi < 15))) { *o = (Msg){.h = w->h, .m = 0x0F, .time = (u32)(t / 1000000)}; return 1; } }
         for (int i = 0; i < 64; i++) { Timer *k = &g_timers[i]; if (!k->used || k->owner != c) continue; if (t >= k->due) { if (take) k->due = t + (u64)(k->ms ? k->ms : 1) * 1000000; *o = (Msg){.h = k->h, .m = 0x113, .w = k->id, .l = k->proc, .time = (u32)(t / 1000000)}; return 1; } if (k->due < due) due = k->due; }
         if (!wait) return -1;
-        if (ps_opt.headless && ps_opt.screenshot) { /* nobody will click: take the picture once things are quiet, then close */
+        if (ps_opt.headless && getenv("PICOSOFT_HEADLESS_SCRIPT")) { headless_script_step(c, t); if (due == ~0ull || t + 50000000ULL < due) due = t + 50000000ULL; }
+        if (ps_opt.headless && ps_opt.screenshot && !getenv("PICOSOFT_HEADLESS_SCRIPT")) { /* nobody will click: take the picture once things are quiet, then close */
             if (!idle) idle = t;
             if (due == ~0ull || t - idle > 500000000) {
                 if (!g_closing) { g_closing = true; snapshot(); shot_write(); for (int i = 0; i < MAXW; i++) if (g_wnd[i] && !g_wnd[i]->dead && !g_wnd[i]->parent) post(g_wnd[i]->owner, (Msg){.h = g_wnd[i]->h, .m = 0x10}); continue; }
@@ -8509,7 +8556,10 @@ API(TranslateMessage) { return P(Msg, 0)->m == 0x100; }
 static u64 dispatch(Cpu *c, const Msg *m) { if (m->m == 0x113 && m->l) { PS_CALL(c, m->l, m->h, 0x113, m->w, m->time); return 0; } Wnd *w = wnd(m->h); return w ? call_proc(c, w->proc, w->h, m->m, m->w, m->l) : 0; }
 API(DispatchMessageW) { return dispatch(c, P(Msg, 0)); }
 ALIAS(DispatchMessageA, DispatchMessageW)
-CONST(LoadAcceleratorsW, 0) CONST(IsDialogMessageW, 0) CONST(IsDialogMessageA, 0) CONST(GetQueueStatus, 0) CONST(GetMessageTime, 0) CONST(GetMessagePos, 0) CONST(GetMessageExtraInfo, 0)
+AW(LoadAccelerators) { return load_accel_impl(c, W); }
+API(IsDialogMessageW) { return is_dialog_msg_impl(c); }
+ALIAS(IsDialogMessageA, IsDialogMessageW)
+CONST(GetQueueStatus, 0) CONST(GetMessageTime, 0) CONST(GetMessagePos, 0) CONST(GetMessageExtraInfo, 0)
 API(PostQuitMessage) { Queue *q = queue(c); pthread_mutex_lock(&g_ul); q->quit = true; q->code = I(0); pthread_cond_broadcast(&g_uc); pthread_mutex_unlock(&g_ul); return 0; }
 API(PostMessageW) { u64 h = A(0); if (!h) return post(c, (Msg){.m = U(1), .w = A(2), .l = A(3)}); if ((u32)h == 0xffff) { for (int i = 0; i < MAXW; i++) if (g_wnd[i] && !g_wnd[i]->dead && !g_wnd[i]->parent && !msg_only(g_wnd[i])) post(g_wnd[i]->owner, (Msg){.h = g_wnd[i]->h, .m = U(1), .w = A(2), .l = A(3)}); return 1; } Wnd *w = wnd(h); return w ? post(w->owner, (Msg){.h = h, .m = U(1), .w = A(2), .l = A(3)}) : fail(c, 1400); }
 ALIAS(PostMessageA, PostMessageW)
@@ -8533,11 +8583,11 @@ ALIAS(CallWindowProcA, CallWindowProcW)
 static Class *cls_find(const char *n, u64 atom) { for (Class *k = g_classes; k; k = k->next) if (n ? !strcasecmp(k->name, n) : k->atom == atom) return k; return NULL; }
 static u64 ctl_proc(Cpu *c);
 static void cls_builtin(void) {
-    static const char *const n[] = {"BUTTON", "STATIC", "EDIT", "LISTBOX", "COMBOBOX", "SCROLLBAR", "#32770", "msctls_statusbar32", "msctls_progress32", "SysListView32", "SysTreeView32", "SysTabControl32", "ToolbarWindow32", "tooltips_class32", "msctls_trackbar32", "RichEdit20W", "SysLink"};
+    static const char *const n[] = {"BUTTON", "STATIC", "EDIT", "LISTBOX", "COMBOBOX", "SCROLLBAR", "#32770", "msctls_statusbar32", "msctls_progress32", "SysListView32", "SysTreeView32", "SysTabControl32", "ToolbarWindow32", "tooltips_class32", "msctls_trackbar32", "RichEdit20W", "RichEdit50W", "RICHEDIT", "SysLink", "ReBarWindow32", "ComboBoxEx32", "SysHeader32", "msctls_updown32", "msctls_hotkey32"};
     static bool done;
     if (done) return;
     done = true;
-    for (size_t i = 0; i < sizeof n / sizeof *n; i++) { Class *k = need(calloc(1, sizeof *k)); k->name = strdup(n[i]); k->proc = ps_thunk_fn(ctl_proc); k->atom = 0x8000 + (u32)i; k->ctl = true; k->brush = 16; k->next = g_classes; g_classes = k; }
+    for (size_t i = 0; i < sizeof n / sizeof *n; i++) { Class *k = need(calloc(1, sizeof *k)); k->name = strdup(n[i]); k->proc = ps_thunk_fn(ctl_proc); k->atom = 0x8000 + (u32)i; k->ctl = true; k->brush = 16; if (!strcmp(n[i], "#32770")) k->extra = 48; k->next = g_classes; g_classes = k; }
 }
 static u64 cls_add(Cpu *c, bool w, const u8 *p, bool ex) { /* WNDCLASSEX has a size first and a small icon last */
     static u32 atom = 0xC000;
@@ -8630,7 +8680,7 @@ static u64 create(Cpu *c, bool wide, u32 ex, u64 cn, u64 name, u32 style, int x,
     w->style = style & ~0x31000000u; w->ex = ex; w->proc = k->proc; w->cls = strdup(k->name); w->cls_brush = k->brush; w->icon = k->icon;
     w->owner = c; w->owner_tid = tid(c); w->unicode = wide;
     w->parent = style & 0x40000000 && parent != (u64)-3 ? wnd(parent) : NULL;
-    w->parent_h = parent; w->menu = menu ? menu : (w->parent ? 0 : k->menu > 65535 ? 0 : 0);
+    w->parent_h = parent; w->menu = menu ? menu : (!w->parent && k->menu ? load_menu_res(k->inst ? mod_of(k->inst) : ps_exe, k->menu, wide) : 0);
     w->extran = k->extra; w->extra = need(calloc(1, k->extra + 8));
     char *t = str_in(c, wide, name);
     w->text = strdup(t ? t : "");
@@ -8674,6 +8724,7 @@ static void destroy(Cpu *c, Wnd *w) {
     call_proc(c, w->proc, w->h, 2, 0, 0);
     for (int i = 0; i < MAXW; i++) if (g_wnd[i] && !g_wnd[i]->dead && g_wnd[i]->parent == w) destroy(c, g_wnd[i]);
     call_proc(c, w->proc, w->h, 0x82, 0, 0);
+    wext_clear(w);
     pthread_mutex_lock(&g_ul); /* a dialog of another thread looks for itself, but only once its owner is gone; until its own end needs this lock, its thread is there */
     w->dead = true;
     pthread_cond_broadcast(&g_uc);
@@ -8752,6 +8803,8 @@ static u64 ctl_proc(Cpu *c) {
     u32 m = U(1), ty;
     Wnd *w = wnd(h);
     if (!w) return 0;
+    u64 ext_r = 0;
+    if (ctl_ext_proc(c, w, m, wp, lp, &ext_r)) return ext_r;
     bool btn = !strcasecmp(w->cls, "BUTTON"), edit = !strcasecmp(w->cls, "EDIT") || !strncasecmp(w->cls, "RichEdit", 8), list = !strcasecmp(w->cls, "LISTBOX") || !strcasecmp(w->cls, "COMBOBOX"), label = !strcasecmp(w->cls, "STATIC");
     ty = w->style & 15;
     switch (m) {
@@ -8768,7 +8821,7 @@ static u64 ctl_proc(Cpu *c) {
         i32 r[4] = {0, 0, cw, ch};
         Gdi pen = {.type = G_PEN, .color = 0x8A8A8A, .width = 1};
         dc->bkmode = 1;
-        if (btn && (ty == 7)) { fill_cr(&d, 0, 0, cw, ch, sys_color(15)); outline(&d, 0, 7, cw, ch, &pen); ps_text_size(&dc->fnt->font, t, (int)len16(t), &tw, &th, &ta); fill_cr(&d, 8, 0, 12 + tw, th, sys_color(15)); text_at(dc, &d, t, (int)len16(t), 10, 0, NULL, false); }
+        if (btn && (ty == 7)) { outline(&d, 0, 7, cw, ch, &pen); ps_text_size(&dc->fnt->font, t, (int)len16(t), &tw, &th, &ta); fill_cr(&d, 8, 0, 12 + tw, th, sys_color(15)); text_at(dc, &d, t, (int)len16(t), 10, 0, NULL, false); }
         else if (btn && ty >= 2) {
             bool radio = ty == 4 || ty == 9;
             int s = 13, y = (ch - s) / 2;
@@ -8787,7 +8840,7 @@ static u64 ctl_proc(Cpu *c) {
         } else {
             fill_cr(&d, 0, 0, cw, ch, edit || list ? 0xFFFFFF : sys_color(15));
             if (edit) { r[0] = 3; r[1] = 2; draw_text(dc, &d, t, (i64)len16(t), r, (w->style & 4 ? 0 : 32) | 0x800); if (g_focus == h) { ps_text_size(&dc->fnt->font, t, (int)len16(t), &tw, &th, &ta); fill_cr(&d, 3 + tw, 2, 4 + tw, 2 + th, 0); } }
-            else if (list) { ps_text_size(&dc->fnt->font, t, 0, &tw, &th, &ta); for (int i = 0; i < w->itemn; i++) { u16 *s = wide_dup(w->items[i]); if (i == w->sel - 1) fill_cr(&d, 0, i * th, cw, (i + 1) * th, 0xD77800); dc->text = i == w->sel - 1 ? 0xFFFFFF : 0; text_at(dc, &d, s, (int)len16(s), 3, i * th, NULL, false); free(s); } }
+            else if (list) { ps_text_size(&dc->fnt->font, t, 0, &tw, &th, &ta); for (int i = 0; w->items && i < w->itemn; i++) { u16 *s = wide_dup(w->items[i] ? w->items[i] : ""); if (i == w->sel - 1) fill_cr(&d, 0, i * th, cw, (i + 1) * th, 0xD77800); dc->text = i == w->sel - 1 ? 0xFFFFFF : 0; text_at(dc, &d, s, (int)len16(s), 3, i * th, NULL, false); free(s); } }
             else draw_text(dc, &d, t, (i64)len16(t), r, 32 | 4);
         }
         free(t);
@@ -8803,12 +8856,15 @@ static u64 ctl_proc(Cpu *c) {
     case 0xF0: return (u64)w->check;
     case 0xF1: w->check = (int)wp; mark(w, false); return 0;
     case 0x30: w->font = wp; mark(w, false); return 0;
-    case 0x180: case 0x143: if (list) { char *t = str_in(c, w->unicode, lp); w->items = need(realloc(w->items, (size_t)(w->itemn + 1) * sizeof *w->items)); w->items[w->itemn++] = strdup(t ? t : ""); mark(w, false); return (u64)(w->itemn - 1); } break;
+    case 0x180: case 0x143: if (list) { bool has_str = !(w->style & 0x30) || (w->style & 0x40); char *t = (has_str && lp > 65535) ? str_in(c, w->unicode, lp) : ""; w->items = need(realloc(w->items, (size_t)(w->itemn + 1) * sizeof *w->items)); w->items[w->itemn++] = strdup(t ? t : ""); mark(w, false); return (u64)(w->itemn - 1); } break;
+    case 0x1A7: if (list) { if (w->items) { for (int i = 0; i < w->itemn; i++) free(w->items[i]); free(w->items); w->items = NULL; } w->itemn = (int)wp; mark(w, false); return 0; } break;
     case 0x186: case 0x14E: if (list) { w->sel = (i32)wp + 1; mark(w, false); return wp; } break;
     case 0x188: case 0x147: if (list) return (u64)(i64)(w->sel - 1); break;
     case 0x18B: case 0x146: if (list) return (u64)w->itemn; break;
-    case 0x184: case 0x14B: if (list) { while (w->itemn) free(w->items[--w->itemn]); w->sel = 0; mark(w, false); return 0; } break;
-    case 0x189: case 0x148: if (list && (i64)wp < w->itemn) { str_cut(w->unicode, lp, 0x7fffffff, w->items[wp]); return str_units(w->unicode, w->items[wp]) - 1; } break;
+    case 0x184: case 0x14B: if (list) { if (w->items) { while (w->itemn) free(w->items[--w->itemn]); free(w->items); w->items = NULL; } w->itemn = 0; w->sel = 0; mark(w, false); return 0; } break;
+    case 0x189: case 0x148: if (list && w->items && (i64)wp < w->itemn && w->items[wp]) { str_cut(w->unicode, lp, 0x7fffffff, w->items[wp]); return str_units(w->unicode, w->items[wp]) - 1; } break;
+    case 0x18A: case 0x149: if (list && w->items && (i64)wp < w->itemn && w->items[wp]) return str_units(w->unicode, w->items[wp]) - 1; break;
+    case 0x1A1: if (list) return 16; break;
     }
     return def_proc(c, h, m, wp, lp, w->unicode);
 }
@@ -8859,7 +8915,7 @@ API(IsWindowVisible) { Wnd *w = wnd(A(0)); return w && visible(w); }
 API(IsWindowEnabled) { Wnd *w = wnd(A(0)); return w && !(w->style & 0x08000000); }
 static bool enable(Cpu *c, Wnd *w, bool on) { bool was = w->style & 0x08000000; w->style = on ? w->style & ~0x08000000u : w->style | 0x08000000; if (!on && g_capture == w->h) g_capture = 0; mark(w, false); if (was == on) send_msg(c, w, 0x0A, on, 0); return was; }
 API(EnableWindow) { Wnd *w = wnd(A(0)); return w && enable(c, w, I(1)); }
-CONST(SetForegroundWindow, 1) CONST(BringWindowToTop, 1) CONST(FlashWindowEx, 1) CONST(SetLayeredWindowAttributes, 1) CONST(DragAcceptFiles, 0) CONST(ScrollWindowEx, 1) CONST(SetScrollInfo, 0) CONST(GetScrollInfo, 0) CONST(SetWindowRgn, 1) CONST(DrawEdge, 1) CONST(DrawFocusRect, 1) CONST(DrawFrameControl, 1)
+CONST(SetForegroundWindow, 1) CONST(BringWindowToTop, 1) CONST(FlashWindowEx, 1) CONST(SetLayeredWindowAttributes, 1) CONST(DragAcceptFiles, 0) API(ScrollWindowEx) { return scroll_window_ex_impl(c); } API(SetScrollInfo) { return set_scroll_info_impl(c); } API(GetScrollInfo) { return get_scroll_info_impl(c); } CONST(SetWindowRgn, 1) API(DrawEdge) { return draw_edge_impl(c); } API(DrawFocusRect) { return draw_focus_rect_impl(c); } API(DrawFrameControl) { return draw_frame_control_impl(c); }
 API(GetParent) { Wnd *w = wnd(A(0)); return w ? w->parent ? w->parent->h : wnd(w->parent_h) ? w->parent_h : 0 : 0; }
 API(IsIconic) { Wnd *w = wnd(A(0)); return w && w->state == 1; }
 API(IsZoomed) { Wnd *w = wnd(A(0)); return w && w->state == 2; }
@@ -9057,8 +9113,11 @@ AW(EnumDisplaySettings) { u8 *p = P(u8, 2); u32 v[5] = {32, 1920, 1080, 0, 60}; 
 static u64 icon_new(void) { Gdi *g = gnew(G_ICON); g->stock = true; return gdi_add(g); }
 AW(LoadIcon) { static u64 h; return h ? h : (h = icon_new()); }
 AW(LoadCursor) { static u64 h; return h ? h : (h = icon_new()); }
-AW(LoadImage) { if (U(2) != 0) return aw_LoadIcon(c, W); return fail(c, 1814); }
-CONST(LoadBitmapW, 0) CONST(LoadBitmapA, 0) CONST(SetCursor, 0) CONST(GetCursor, 0) CONST(DestroyIcon, 1) CONST(DestroyCursor, 1) CONST(DrawIcon, 1) CONST(DrawIconEx, 1)
+AW(LoadImage) { return load_image_impl(c, W); }
+AW(LoadBitmap) { return load_bitmap_impl(c, W); }
+CONST(SetCursor, 0) CONST(GetCursor, 0) CONST(DestroyIcon, 1) CONST(DestroyCursor, 1)
+API(DrawIcon) { return draw_icon_impl(c, gdi(A(0), G_DC), I(1), I(2), gdi(A(3), G_ICON), 0, 0); }
+API(DrawIconEx) { return draw_icon_impl(c, gdi(A(0), G_DC), I(1), I(2), gdi(A(3), G_ICON), I(4), I(5)); }
 API(CreateIconIndirect) { (void)c; return icon_new(); }
 /* The image is checked but not kept: icons are not drawn. */
 API(CreateIconFromResourceEx) { u8 *p = P(u8, 0); u32 n = U(1), z = 0; if (p && n >= 4) memcpy(&z, p, 4); if (!(n >= 40 && z == 40) && !(n >= 33 && !memcmp(p, "\x89PNG\r\n\x1a\n\0\0\0\rIHDR", 16))) return fail(c, E_PARAM); return icon_new(); }
@@ -9075,7 +9134,12 @@ API(GetMenuItemCount) { Menu *m = menu(A(0)); return m ? (u32)m->n : (u32)-1; }
 API(GetSubMenu) { Menu *m = menu(A(0)); return m && U(1) < (u32)m->n ? m->it[U(1)].sub : 0; }
 API(SetMenu) { Wnd *w = wnd(A(0)); if (!w) return 0; w->menu = A(1); size_msgs(c, w, false, true); return 1; }
 API(GetMenu) { Wnd *w = wnd(A(0)); return w && !w->parent ? w->menu : 0; }
-CONST(GetSystemMenu, 0) CONST(TrackPopupMenu, 0) CONST(TrackPopupMenuEx, 0) CONST(EnableMenuItem, 0) CONST(CheckMenuItem, 0) CONST(CheckMenuRadioItem, 1) CONST(DrawMenuBar, 1) CONST(LoadMenuW, 0) CONST(LoadMenuA, 0) CONST(SetMenuItemInfoW, 1) CONST(ModifyMenuW, 1) CONST(DeleteMenu, 1) CONST(InsertMenuW, 1)
+API(GetSystemMenu) { static u64 sm; if (!sm) sm = api_CreateMenu(c); return sm; }
+CONST(TrackPopupMenu, 0) CONST(TrackPopupMenuEx, 0) CONST(EnableMenuItem, 0) CONST(CheckMenuItem, 0) CONST(CheckMenuRadioItem, 1)
+API(DrawMenuBar) { Wnd *w = wnd(A(0)); if (w) mark(w, false); return w != NULL; }
+AW(LoadMenu) { return load_menu_res(A(0) ? mod_of(A(0)) : ps_exe, A(1), W); }
+AW(SetMenuItemInfo) { return set_menu_item_info_impl(c, W); }
+CONST(ModifyMenuW, 1) CONST(DeleteMenu, 1) CONST(InsertMenuW, 1)
 /* A headless message box is still a window to the calling program. Give
  * other threads a chance to read and dismiss it; in unattended runs retain
  * the previous default response rather than hanging on a modal dialog. */
@@ -9147,7 +9211,7 @@ API(InflateRect) { i32 *r = P(i32, 0); r[0] -= I(1); r[2] += I(1); r[1] -= I(2);
 API(PtInRect) { i32 *r = P(i32, 0), x = (i32)A(1), y = (i32)(A(1) >> 32); return x >= r[0] && x < r[2] && y >= r[1] && y < r[3]; }
 API(IsRectEmpty) { i32 *r = P(i32, 0); return r[0] >= r[2] || r[1] >= r[3]; }
 API(EqualRect) { return !memcmp(P(void, 0), P(void, 1), 16); }
-CONST(InitCommonControls, 0) CONST(InitCommonControlsEx, 1) CONST(DwmSetWindowAttribute, 0) CONST(DwmExtendFrameIntoClientArea, 0) CONST(SetWindowTheme, 0) CONST(Shell_NotifyIconW, 1) CONST(Shell_NotifyIconA, 1) CONST(SetCurrentProcessExplicitAppUserModelID, 0) CONST(SHAppBarMessage, 0) CONST(OpenThemeData, 0) CONST(CloseThemeData, 0) CONST(IsThemeActive, 0)
+CONST(InitCommonControls, 0) CONST(InitCommonControlsEx, 1) CONST(DwmSetWindowAttribute, 0) CONST(DwmExtendFrameIntoClientArea, 0) CONST(SetWindowTheme, 0) CONST(Shell_NotifyIconW, 1) CONST(Shell_NotifyIconA, 1) CONST(SetCurrentProcessExplicitAppUserModelID, 0) CONST(SHAppBarMessage, 0) API(OpenThemeData) { return ux_open_theme(c); } API(CloseThemeData) { return ux_close_theme(c); } CONST(IsThemeActive, 1)
 API(DwmIsCompositionEnabled) { PUT(u32, 0, 1); return 0; }
 void ps_gui_event(u64 h, u32 m, u64 wp, u64 lp) { /* from the host's window: find the control it is meant for */
     Wnd *w = wnd(h);
@@ -9654,23 +9718,27 @@ AW(GetSaveFileName) { return W ? file_dialog(c,P(OpenFile,0),true,true,false) : 
 
 /* Shell COM objects. The vtables contain guest-callable thunks, not host function pointers. */
 typedef struct Guid { u32 a; u16 b,d; u8 e[8]; } Guid;
-enum { CI_UNKNOWN, CI_FACTORY, CI_DIALOG, CI_OPEN, CI_SAVE, CI_ITEM, CI_ARRAY, CI_MODAL, CC_OPEN, CC_SAVE };
+enum { CI_UNKNOWN, CI_FACTORY, CI_DIALOG, CI_OPEN, CI_SAVE, CI_ITEM, CI_ARRAY, CI_MODAL, CC_OPEN, CC_SAVE, CI_CUSTOM, CI_DIALOG2 };
 static const Guid com_ids[] = {
     {0,0,0,{0xc0,0,0,0,0,0,0,0x46}}, {1,0,0,{0xc0,0,0,0,0,0,0,0x46}},
-    {0x42f85136,0xdb7e,0x439c,{0x85,0xf1,0xe4,0x07,0x5d,1,0x35,0xfc}},
+    {0x42f85136,0xdb7e,0x439c,{0x85,0xf1,0xe4,0x07,0x5d,0x13,0x5f,0xc8}},
     {0xd57c7288,0xd4ad,0x4768,{0xbe,2,0x9d,0x96,0x95,0x32,0xd9,0x60}},
     {0x84bccd23,0x5fde,0x4cdb,{0xae,0xa4,0xaf,0x64,0xb8,0x3d,0x78,0xab}},
     {0x43826d1e,0xe718,0x42ee,{0xbc,0x55,0xa1,0xe2,0x61,0xc3,0x7b,0xfe}},
     {0xb63ea76d,0x1f85,0x456f,{0xa1,0x9c,0x48,0x15,0x9e,0xfa,0x85,0x8b}},
     {0xb4db1657,0x70d7,0x485e,{0x8e,0x3e,0x6f,0xcb,0x5a,0x5c,0x18,2}},
     {0xdc1c5a9c,0xe88a,0x4dde,{0xa5,0xa1,0x60,0xf8,0x2a,0x20,0xae,0xf7}},
-    {0xc0b4e2f3,0xba21,0x4773,{0x8d,0xba,0x33,0x5e,0xc9,0x46,0xeb,0x8b}}
+    {0xc0b4e2f3,0xba21,0x4773,{0x8d,0xba,0x33,0x5e,0xc9,0x46,0xeb,0x8b}},
+    {0xe6fdd21a,0x163f,0x4975,{0x9c,0x8c,0xa6,0x9f,0x1b,0xa3,0x70,0x34}},
+    {0x61744fc7,0x85b5,0x4791,{0xa9,0xb0,0x27,0x22,0x76,0x30,0x9b,0x13}}
 };
 static bool com_is(const Guid *g, int id) { return g && !memcmp(g,&com_ids[id],16); }
 typedef struct ShellObj {
     u64 *vt; atomic_uint refs; int kind; bool save;
     u32 flags,index,count; u16 *name,*dir,*title,*ext,*filter;
     char **paths;
+    u64 *cust_vt; struct ShellObj *parent_dlg;
+    u32 ctl_ids[32], ctl_vals[32]; int ctl_n;
 } ShellObj;
 static ShellObj *shell_obj(int kind);
 static void shell_clear(ShellObj *s) {
@@ -9679,21 +9747,30 @@ static void shell_clear(ShellObj *s) {
 }
 static u32 shell_release(ShellObj *s) {
     u32 n = atomic_fetch_sub(&s->refs,1)-1;
-    if (!n) { shell_clear(s); free(s->name); free(s->title); free(s->dir); free(s->ext); free(s->filter); free(s); }
+    if (!n) { if (s->parent_dlg) shell_release(s->parent_dlg); shell_clear(s); free(s->name); free(s->title); free(s->dir); free(s->ext); free(s->filter); free(s); }
     return n;
 }
+static u64 sh_cust_vt[32];
 static u64 shell_qi(ShellObj *s, Guid *iid, ShellObj **out) {
     if (!out) return 0x80004003;
     *out=NULL;
-    if (!com_is(iid,CI_UNKNOWN) && !com_is(iid,s->kind) && !((s->kind==CI_OPEN || s->kind==CI_SAVE) && (com_is(iid,CI_DIALOG)||com_is(iid,CI_MODAL)))) return 0x80004002;
-    atomic_fetch_add(&s->refs,1); *out=s; return 0;
+    ShellObj *base = s->parent_dlg ? s->parent_dlg : s;
+    if ((base->kind==CI_OPEN || base->kind==CI_SAVE) && com_is(iid,CI_CUSTOM)) {
+        ShellObj *cobj = need(calloc(1, sizeof *cobj));
+        cobj->vt = sh_cust_vt; cobj->kind = CI_CUSTOM; cobj->refs = 1; cobj->parent_dlg = base;
+        atomic_fetch_add(&base->refs, 1);
+        *out = cobj; return 0;
+    }
+    if (!com_is(iid,CI_UNKNOWN) && !com_is(iid,base->kind) && !((base->kind==CI_OPEN || base->kind==CI_SAVE) && (com_is(iid,CI_DIALOG)||com_is(iid,CI_DIALOG2)||com_is(iid,CI_MODAL)))) return 0x80004002;
+    atomic_fetch_add(&base->refs,1); *out=base; return 0;
 }
 #define SELF P(ShellObj,0)
 static u64 sh_query(Cpu *c) { return shell_qi(SELF,P(Guid,1),P(ShellObj *,2)); }
 static u64 sh_add(Cpu *c) { return atomic_fetch_add(&SELF->refs,1)+1; }
 static u64 sh_release(Cpu *c) { return shell_release(SELF); }
-static u64 sh_none(Cpu *c) { (void)c; return 0x80004001; }
+static u64 sh_none(Cpu *c) { return 0x80004001; }
 static u64 sh_ok(Cpu *c) { (void)c; return 0; }
+static u64 sh_advise(Cpu *c) { PUT(u32, 2, 1); return 0; }
 static u64 sh_create(Cpu *c) {
     if (A(1)) return 0x80040110;
     ShellObj *s=shell_obj(SELF->save ? CI_SAVE : CI_OPEN);
@@ -9735,7 +9812,7 @@ static u64 sh_show(Cpu *c) {
     u16 *buf=need(calloc(65536,2));
     if (s->name && len16(s->name)<65535) memcpy(buf,s->name,len16(s->name)*2);
     OpenFile o={.size=152,.owner=A(1),.filter=(u64)s->filter,.index=s->index,.file=(u64)buf,.nfile=65536,
-        .dir=(u64)s->dir,.caption=(u64)s->title,.flags=(s->flags & 0x1b0a) | 0x80000,.defext=(u64)s->ext};
+        .dir=(u64)s->dir,.caption=(u64)s->title,.flags=(s->flags & (s->save ? 0x0b0au : 0x1b0au)) | 0x80000,.defext=(u64)s->ext};
     bool ok=file_dialog(c,&o,s->save,true,s->flags & 32);
     if (ok) {
         s->index=o.index;
@@ -9771,8 +9848,35 @@ static u64 sh_display(Cpu *c) {
 static u64 sh_get_folder(Cpu *c) { return SELF->dir ? shell_item(str_in(c,true,(u64)SELF->dir),P(ShellObj *,1)) : 0x80004005; }
 #undef SELF
 static u64 shell_vt[7][32];
+static u64 sh_cust_set_chk(Cpu *c) {
+    ShellObj *s = P(ShellObj, 0); if (s->parent_dlg) s = s->parent_dlg;
+    u32 id = U(1), val = U(2);
+    for (int i = 0; i < s->ctl_n; i++) if (s->ctl_ids[i] == id) { s->ctl_vals[i] = val; return 0; }
+    if (s->ctl_n < 32) { s->ctl_ids[s->ctl_n] = id; s->ctl_vals[s->ctl_n] = val; s->ctl_n++; }
+    return 0;
+}
+static u64 sh_cust_get_chk(Cpu *c) {
+    ShellObj *s = P(ShellObj, 0); if (s->parent_dlg) s = s->parent_dlg;
+    u32 id = U(1), val = 0;
+    for (int i = 0; i < s->ctl_n; i++) if (s->ctl_ids[i] == id) { val = s->ctl_vals[i]; break; }
+    PUT(u32, 2, val); return 0;
+}
+static u64 sh_cust_add_chk(Cpu *c) {
+    ShellObj *s = P(ShellObj, 0); if (s->parent_dlg) s = s->parent_dlg;
+    u32 id = U(1), val = U(3);
+    for (int i = 0; i < s->ctl_n; i++) if (s->ctl_ids[i] == id) { s->ctl_vals[i] = val; return 0; }
+    if (s->ctl_n < 32) { s->ctl_ids[s->ctl_n] = id; s->ctl_vals[s->ctl_n] = val; s->ctl_n++; }
+    return 0;
+}
 static void shell_vtables(void) {
-    const ApiFn dialog[]={sh_show,sh_types,sh_set_index,sh_index,sh_none,sh_none,sh_set_flags,sh_flags,sh_folder,sh_folder,sh_get_folder,sh_result,sh_name,sh_get_name,sh_title,sh_ok,sh_ok,sh_result,sh_none,sh_ext,sh_none,sh_ok,sh_ok,sh_none};
+    sh_cust_vt[0] = ps_thunk_fn(sh_query); sh_cust_vt[1] = ps_thunk_fn(sh_add); sh_cust_vt[2] = ps_thunk_fn(sh_release);
+    for (int i = 3; i < 32; i++) sh_cust_vt[i] = ps_thunk_fn(sh_ok);
+    sh_cust_vt[8] = ps_thunk_fn(sh_cust_add_chk);   /* AddCheckButton */
+    sh_cust_vt[17] = ps_thunk_fn(sh_cust_get_chk);  /* GetCheckButtonState */
+    sh_cust_vt[18] = ps_thunk_fn(sh_cust_set_chk);  /* SetCheckButtonState */
+    sh_cust_vt[25] = ps_thunk_fn(sh_cust_get_chk);  /* GetSelectedControlItem */
+    sh_cust_vt[26] = ps_thunk_fn(sh_cust_set_chk);  /* SetSelectedControlItem */
+    const ApiFn dialog[]={sh_show,sh_types,sh_set_index,sh_index,sh_advise,sh_ok,sh_set_flags,sh_flags,sh_folder,sh_folder,sh_get_folder,sh_result,sh_name,sh_get_name,sh_title,sh_ok,sh_ok,sh_result,sh_none,sh_ext,sh_none,sh_ok,sh_ok,sh_none};
     for (int k=CI_FACTORY;k<=CI_ARRAY;k++) {
         u64 *v=shell_vt[k]; v[0]=ps_thunk_fn(sh_query); v[1]=ps_thunk_fn(sh_add); v[2]=ps_thunk_fn(sh_release);
         for (int i=3;i<32;i++) v[i]=ps_thunk_fn(sh_none);
@@ -9827,6 +9931,9 @@ API(CoCreateInstance) {
     hr=PS_CALL(c,vt[3],factory,outer,iid,out);
     PS_CALL(c,vt[2],factory); return hr;
 }
+
+#include "picosoft_gui_ext.inc"
+#include "picosoft_win32_ext.inc"
 
 /* ==== HTTP through the host's libcurl, loaded when first used ====
  * A request is driven by whoever waits for it: the calling thread, or for an asynchronous session a thread of the request, which

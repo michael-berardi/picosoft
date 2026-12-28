@@ -1,6 +1,6 @@
 # Contributing
 
-Needs Clack 0.10.7, and MinGW-w64 for the end-to-end tests. Before a pull request:
+Needs Clack 0.10.10, and MinGW-w64 for the end-to-end tests. Before a pull request:
 
 ```sh
 clack build --release . && clack test . && clack verify --strict . && scripts/e2e.sh

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.2 (2026-12-28)
+
+- Rebuild release binaries for macOS (Apple Silicon) and Debian 13 ARM64 with Clack 0.10.10.
+- Update source build and Linux test harness references to Clack 0.10.10.
+
 ## 0.2.1 (2026-12-28)
 
 - Rebuild release binaries for macOS ARM64 and Debian 13 ARM64 with Clack 0.10.7.

@@ -1,6 +1,6 @@
 # PicoSoft 0.2.0 candidate checks
 
-Code: `8bd6ce9`. Host: Apple M5 Max, macOS 27.0.1 ARM64, Clack 0.10.4 release build. All application tests were headless. A pass describes only the listed operation, not the whole application. No comparison against Wine or CrossOver was made.
+Code: `8bd6ce9`. Host: Apple M5 Max, macOS 27.0.1 ARM64, Clack 0.10.4 release build. <!-- audit: older clack --> All application tests were headless. A pass describes only the listed operation, not the whole application. No comparison against Wine or CrossOver was made.
 
 | Windows program | Machine | Operation | Result |
 |---|---|---|---|
@@ -37,7 +37,7 @@ The i686 editor previously read a null object at `0x44671a` (`mov 0x44(%esi), %e
 
 `clack build --release .`, `clack test .`, `clack verify --strict .` and `scripts/e2e.sh` succeeded on macOS: 34 unit tests, 87 proved, 832 runtime checked, 0 unproved, 34 directory programs. The standalone ARM64 fixture, PE32 GUI and COM file dialogs, HTTPS, JIT-off, screenshot, timeout, CLI and Authenticode checks also passed.
 
-`scripts/test-linux.sh` through Linack on Debian 13 ARM64, Clack 0.10.3, used the prebuilt local test image and passed 34 unit checks, 33 directory programs and the separate ARM64 Go test. The standalone ARM64 fixture was skipped there (LLVM COFF tools unavailable). MinGW warned about the `%la` scanf test in `core.c` and a thread-environment-block intrinsic; both programs passed. A separate Linack check of the standard MinGit distribution passed `sh.exe -c "echo ok"`, local clone and guest `git fsck` on Linux, with the same MSYS2 warnings. The rest of the downloaded application matrix was not repeated there.
+`scripts/test-linux.sh` through Linack on Debian 13 ARM64, Clack 0.10.3, <!-- audit: older clack --> used the prebuilt local test image and passed 34 unit checks, 33 directory programs and the separate ARM64 Go test. The standalone ARM64 fixture was skipped there (LLVM COFF tools unavailable). MinGW warned about the `%la` scanf test in `core.c` and a thread-environment-block intrinsic; both programs passed. A separate Linack check of the standard MinGit distribution passed `sh.exe -c "echo ok"`, local clone and guest `git fsck` on Linux, with the same MSYS2 warnings. The rest of the downloaded application matrix was not repeated there.
 
 ## Measurements
 

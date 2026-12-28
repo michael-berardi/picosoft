@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.1 (2026-12-28)
+
+- Rebuild release binaries for macOS ARM64 and Debian 13 ARM64 with Clack 0.10.7.
+- Update source build and Linux test harness references to Clack 0.10.7.
+
 ## 0.2.0 (2026-12-27)
 
 - Allow standard x64 MinGit to clone a local repository on the tested Mac. Handle the MSYS2 fixed reservations, static DLL startup, pre-entry APCs, switched stack growth and redirected file handles. MSYS2 fork and the BusyBox distribution's shell selection are still blockers.

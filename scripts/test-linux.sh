@@ -3,7 +3,7 @@
 # On a Mac it does so in a new Linack microVM; on Linux, right here.
 # Usage: CLACK_SOURCE=<Clack checkout> scripts/test-linux.sh [folder with more .exe files that must end with 0]
 # Options for the microVM: LINACK, LINUX_PLATFORM (linux/arm64), LINUX_CPUS (4), LINUX_MEMORY (4G), LINUX_IMAGE_TAG.
-# CLACK_REF (v0.10.11) names the version of Clack. The finished image is kept for the next run.
+# CLACK_REF (v0.10.12) names the version of Clack. The finished image is kept for the next run.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 MORE=""
@@ -12,7 +12,7 @@ if [ -n "${1:-}" ]; then MORE="$(cd "$1" && pwd)"; fi
 if [ "$(uname -s)" != Linux ]; then
   LINACK="${LINACK:-linack}"
   PLATFORM="${LINUX_PLATFORM:-linux/arm64}"
-  REF="${CLACK_REF:-v0.10.11}"
+  REF="${CLACK_REF:-v0.10.12}"
   TAG="${LINUX_IMAGE_TAG:-picosoft-test:$REF}"
   : "${CLACK_SOURCE:?name a Clack checkout in CLACK_SOURCE}"
   VM=(--platform "$PLATFORM" --cpus "${LINUX_CPUS:-4}" --memory "${LINUX_MEMORY:-4G}")

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.5 (2027-01-01)
+
+- Rebuild release binaries for macOS (Apple Silicon) and Debian 13 ARM64 with Clack 0.10.13 (fixing borrowed-view use-after-free in `splitn`/`rsplitn` and view-returning calls) and verify Linux builds in Linack 0.2.9.
+- Update source build and Linux test harness references to Clack 0.10.13.
+
 ## 0.2.4 (2026-12-29)
 
 - Rebuild release binaries for macOS (Apple Silicon) and Debian 13 ARM64 with Clack 0.10.12 and verify Linux builds in Linack 0.2.8.

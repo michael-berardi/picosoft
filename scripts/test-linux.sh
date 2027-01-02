@@ -3,7 +3,7 @@
 # On a Mac it does so in a new Linack microVM; on Linux, right here.
 # Usage: CLACK_SOURCE=<Clack checkout> scripts/test-linux.sh [folder with more .exe files that must end with 0]
 # Options for the microVM: LINACK, LINUX_PLATFORM (linux/arm64), LINUX_CPUS (4), LINUX_MEMORY (4G), LINUX_IMAGE_TAG.
-# CLACK_REF (v0.11.0) names the version of Clack. The finished image is kept for the next run.
+# CLACK_REF (v0.12.0) names the version of Clack. The finished image is kept for the next run.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 MORE=""
@@ -12,7 +12,7 @@ if [ -n "${1:-}" ]; then MORE="$(cd "$1" && pwd)"; fi
 if [ "$(uname -s)" != Linux ]; then
   LINACK="${LINACK:-linack}"
   PLATFORM="${LINUX_PLATFORM:-linux/arm64}"
-  REF="${CLACK_REF:-v0.11.0}"
+  REF="${CLACK_REF:-v0.12.0}"
   TAG="${LINUX_IMAGE_TAG:-picosoft-test:$REF}"
   : "${CLACK_SOURCE:?name a Clack checkout in CLACK_SOURCE}"
   VM=(--platform "$PLATFORM" --cpus "${LINUX_CPUS:-4}" --memory "${LINUX_MEMORY:-4G}")
@@ -24,7 +24,7 @@ FROM debian:13
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends build-essential ca-certificates openssl libcurl4-openssl-dev python3 gcc-mingw-w64-i686-posix gcc-mingw-w64-x86-64-posix g++-mingw-w64-x86-64-posix golang-go && rm -rf /var/lib/apt/lists/*
 COPY clack.tar /tmp/clack.tar
-RUN tar -xf /tmp/clack.tar -C /opt && rm /tmp/clack.tar && cd /opt/clack && ./build.sh && ln -s /opt/clack/build/clack /usr/local/bin/clack
+RUN tar -xf /tmp/clack.tar -C /opt && rm /tmp/clack.tar && cd /opt/clack && CFLAGS="-O2 -std=c11 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -pthread" ./build.sh && ln -s /opt/clack/build/clack /usr/local/bin/clack
 D
   "$LINACK" build "${VM[@]}" -t "$TAG" "$CTX"
   SHARE=(-v "$ROOT:/src:ro")
